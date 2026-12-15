@@ -1,5 +1,9 @@
 local M = {}
 
+-- The namespaced URI API was added in Neovim 0.13.
+local uri_from_buf = vim.uri and vim.uri.from_buf or vim.uri_from_bufnr
+local uri_to_buf = vim.uri and vim.uri.to_buf or vim.uri_to_bufnr
+
 -- Whether the custom `gazm/target` notification handler is installed.
 -- Module-local so it is re-registered if the plugin is reloaded.
 local target_handler_installed = false
@@ -15,7 +19,7 @@ local function buf_uri(bufnr)
     if vim.api.nvim_buf_get_name(bufnr) == '' then
         return nil
     end
-    return vim.uri_from_bufnr(bufnr)
+    return uri_from_buf(bufnr)
 end
 
 -- Apply the stored map entry to a buffer's `b:` variables (idempotent).
@@ -62,7 +66,7 @@ function M.init(opts)
                 target = params.target or '',
                 cpu = params.cpu or '',
             }
-            local bufnr = vim.uri_to_bufnr(params.uri)
+            local bufnr = uri_to_buf(params.uri)
             if vim.api.nvim_buf_is_loaded(bufnr) then
                 apply_map_to_buf(bufnr)
                 vim.cmd('redrawstatus')
@@ -82,38 +86,38 @@ function M.init(opts)
         target_handler_installed = true
     end
 
-    local ok, lspconfig = pcall(require, 'lspconfig')
+    local lsp_opts = opts.lsp
+    local command = lsp_opts.command
+    if vim.fn.executable(command) ~= 1 then
+        vim.notify("gazm: LSP executable unavailable: " .. command, vim.log.levels.WARN)
+        return
+    end
 
-    if ok then
-        local lsp_opts = opts.lsp
+    local config = {
+        cmd = { command, 'lsp', lsp_opts.config },
+        filetypes = { 'gazm' },
+        on_attach = lsp_opts.on_attach,
+    }
 
-        local configs = require("lspconfig.configs")
-        local util = require('lspconfig/util')
-        local cmd = { lsp_opts.command, 'lsp', lsp_opts.config }
-
-        if not configs.gazm then
-            configs.gazm = {
-                default_config = {
-                    cmd = cmd,
-                    filetypes = { 'gazm' },
-                    root_dir = util.root_pattern(lsp_opts.root_pattern),
-                    settings = {},
-                },
-            }
-        end
-
-        lspconfig.gazm.setup {
-            cmd = cmd,
-            filetypes = { 'gazm' },
-            root_dir = util.root_pattern(lsp_opts.root_pattern),
-            on_attach = function(client, bufnr)
-                if lsp_opts.on_attach then
-                    lsp_opts.on_attach(client, bufnr)
-                end
-            end,
-        }
+    if vim.lsp.config and vim.lsp.enable then
+        config.root_markers = { lsp_opts.root_pattern }
+        vim.lsp.config('gazm', config)
+        vim.lsp.enable('gazm')
     else
-        vim.notify("gazm: nvim-lspconfig is not installed; LSP disabled", vim.log.levels.WARN)
+        -- Neovim 0.10 supports vim.lsp.start but lacks vim.lsp.config.
+        local group = vim.api.nvim_create_augroup('GazmLsp', { clear = true })
+        vim.api.nvim_create_autocmd('FileType', {
+            group = group,
+            pattern = 'gazm',
+            callback = function(args)
+                local root = vim.fs.root(args.buf, lsp_opts.root_pattern)
+                    or vim.fs.dirname(vim.api.nvim_buf_get_name(args.buf))
+                vim.lsp.start(vim.tbl_extend('force', config, {
+                    name = 'gazm',
+                    root_dir = root,
+                }), { bufnr = args.buf })
+            end,
+        })
     end
 end
 
