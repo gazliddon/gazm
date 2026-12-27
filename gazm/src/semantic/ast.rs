@@ -152,8 +152,7 @@ impl<T> Ast<T> {
 
     /// Iterate over the root node and all descendants in depth-first order.
     ///
-    /// This is intended for read-only queries. Mutation passes should use
-    /// [`Self::descendant_ids`] first, then mutate nodes by ID.
+    /// Use a cursor for value edits and snapshot IDs for structural edits.
     pub fn descendants(&self) -> impl Iterator<Item = AstNodeRef<'_, T>> {
         self.tree.root().descendants()
     }
@@ -193,7 +192,7 @@ pub struct AstCtx<'a> {
     pub docs: HashMap<AstNodeId, String>,
 }
 
-/// Depth first iteration of all node ids
+/// Snapshot IDs in depth-first order before structural edits.
 pub fn iter_ids_recursive(node: AstNodeRef<'_>) -> impl Iterator<Item = AstNodeId> {
     let ids: ThinVec<_> = node.descendants().map(|node| node.id()).collect();
     ids.into_iter()
@@ -211,10 +210,6 @@ fn iter_items_recursive(node: AstNodeRef<'_>) -> impl Iterator<Item = (AstNodeId
 #[allow(dead_code)]
 fn iter_values_recursive(node: AstNodeRef<'_>) -> impl Iterator<Item = (AstNodeId, &ItemWithPos)> {
     node.descendants().map(|node| (node.id(), node.value()))
-}
-
-fn get_ids_recursive(node: AstNodeRef<'_>) -> ThinVec<AstNodeId> {
-    iter_ids_recursive(node).collect()
 }
 
 impl<'a> AstCtx<'a> {
@@ -270,7 +265,8 @@ impl<'a> AstCtx<'a> {
 
             let mut scopes = self.get_root_scope_tracker();
 
-            for node_id in iter_ids_recursive(self.get_tree().root()) {
+            let mut cursor = self.get_tree().root().cursor();
+            while let Some(node_id) = cursor.next(self.get_tree()) {
                 let node = self.get_tree().get(node_id).unwrap();
 
                 match &node.value().item {
@@ -318,14 +314,15 @@ impl<'a> AstCtx<'a> {
     fn gather_docs(&mut self) -> Result<(), Diagnostic> {
         let mut doc_map: HashMap<AstNodeId, String> = HashMap::new();
 
-        for id in iter_ids_recursive(self.get_tree().root()) {
-            let node = self.get_tree().get(id).unwrap();
-
+        let mut docs = ThinVec::new();
+        for node in self.ast_tree.descendants() {
             if let AstNodeKind::Doc(text, ..) = &node.value().item {
-                let parent_id = node.parent().unwrap().id();
-                doc_map.insert(parent_id, text.to_string());
-                self.get_tree_mut().detach(id);
+                doc_map.insert(node.parent().unwrap().id(), text.to_string());
+                docs.push(node.id());
             }
+        }
+        for id in docs {
+            self.get_tree_mut().detach(id);
         }
 
         self.docs = doc_map;
@@ -399,11 +396,15 @@ impl<'a> AstCtx<'a> {
             use AstNodeKind::{MacroCall, MacroCallProcessed, ScopeId};
 
             // Detach all of the MacroDef nodes
-            let detached = self
+            let detached: ThinVec<_> = self
                 .ast_tree
-                .detach_nodes_filter(iter_ids_recursive(self.get_tree().root()), |nref| {
-                    matches!(nref.value().item, AstNodeKind::MacroDef(..))
-                });
+                .descendants()
+                .filter(|node| matches!(node.value().item, AstNodeKind::MacroDef(..)))
+                .map(|node| node.id())
+                .collect();
+            for &id in &detached {
+                self.get_tree_mut().detach(id);
+            }
 
             let mdefs: HashMap<String, (AstNodeId, Vec<String>)> = detached
                 .into_iter()
@@ -484,9 +485,8 @@ impl<'a> AstCtx<'a> {
                     .get(macro_id)
                     .expect("macro body node should exist");
                 let mut loop_indexes: Vec<String> = vec![];
-                for node_id in get_ids_recursive(macro_body) {
-                    let item = &self.get_tree().get(node_id).unwrap().value().item;
-                    match item {
+                for node in macro_body.descendants() {
+                    match &node.value().item {
                         AstNodeKind::Repeat { index: Some(name) }
                         | AstNodeKind::For { index: name } => loop_indexes.push(name.clone()),
                         _ => {}
@@ -604,9 +604,8 @@ impl<'a> AstCtx<'a> {
             // self.ctx.asm_out.symbols.set_root();
 
             // let mut symbols = self.symbols.clone();
-            let tree = self.get_tree();
-
-            for id in iter_ids_recursive(tree.root()) {
+            let mut cursor = self.get_tree().root().cursor();
+            while let Some(id) = cursor.next(self.get_tree()) {
                 let item = &self.get_tree().get(id).unwrap().value().item;
 
                 if let StructDef(name) = item {
@@ -682,7 +681,8 @@ impl<'a> AstCtx<'a> {
 
         let scopes = self.get_root_scope_tracker();
 
-        for node_id in iter_ids_recursive(self.get_tree().root()) {
+        let mut cursor = self.get_tree().root().cursor();
+        while let Some(node_id) = cursor.next(self.get_tree()) {
             let item = &self.ast_tree.as_ref().get(node_id).unwrap().value().item;
 
             if let Scope(scope) = item {
@@ -870,12 +870,9 @@ impl<'a> AstCtx<'a> {
     ) -> Result<(), Diagnostic> {
         use AstNodeKind::*;
 
-        let root_node = self.get_tree().get(id).unwrap();
-
-        let nodes = get_ids_recursive(root_node);
-
-        for node_id in &nodes {
-            let tree_node = self.get_tree().get(*node_id).unwrap();
+        let mut cursor = self.get_tree().get(id).unwrap().cursor();
+        while let Some(node_id) = cursor.next(self.get_tree()) {
+            let tree_node = self.get_tree().get(node_id).unwrap();
             let parent_is_import = tree_node
                 .parent()
                 .is_some_and(|p| matches!(p.value().item, AstNodeKind::Import));
@@ -895,7 +892,7 @@ impl<'a> AstCtx<'a> {
                 // bindings.
                 Repeat { index: Some(name) } | For { index: name } => {
                     let name = name.clone();
-                    if let Err(diag) = self.create_symbol(&name, *node_id, &scopes) {
+                    if let Err(diag) = self.create_symbol(&name, node_id, &scopes) {
                         if self.get_reader(&scopes).get_symbol_info(&name).is_err()
                             && self.ctx.asm_out.errors.push(diag)
                         {
@@ -907,14 +904,14 @@ impl<'a> AstCtx<'a> {
                 // The argument of `sizeof(Name)` is a struct name, not a
                 // symbol reference — leave it as text so the evaluator can
                 // resolve it to a scope.
-                Label(_) if is_sizeof_arg(self.get_tree(), *node_id) => {}
+                Label(_) if is_sizeof_arg(self.get_tree(), node_id) => {}
 
                 // Convert any label in tree to a label reference
                 Label(LabelDefinition::Text(name)) => {
-                    match self.resolve_label_text(name, &scopes, *node_id) {
+                    match self.resolve_label_text(name, &scopes, node_id) {
                         Ok(symbol_id) => {
                             self.ast_tree
-                                .alter_node(*node_id, |ipos| ipos.item = Label(symbol_id.into()));
+                                .alter_node(node_id, |ipos| ipos.item = Label(symbol_id.into()));
                         }
                         Err(diag) => {
                             if self.ctx.asm_out.errors.push(diag) {
@@ -925,10 +922,10 @@ impl<'a> AstCtx<'a> {
                 }
 
                 Label(LabelDefinition::TextScoped(name)) => {
-                    match self.resolve_label_text(name, &scopes, *node_id) {
+                    match self.resolve_label_text(name, &scopes, node_id) {
                         Ok(symbol_id) => {
                             self.ast_tree
-                                .alter_node(*node_id, |ipos| ipos.item = Label(symbol_id.into()));
+                                .alter_node(node_id, |ipos| ipos.item = Label(symbol_id.into()));
                         }
                         Err(diag) => {
                             if self.ctx.asm_out.errors.push(diag) {
@@ -958,9 +955,8 @@ impl<'a> AstCtx<'a> {
             interesting_mess!("Scoping macro labels");
 
             for mac_nodes in self.macro_defs.clone().into_iter() {
-                let node = self.get_tree().get(mac_nodes).unwrap();
-
-                for node_id in get_ids_recursive(node).into_iter() {
+                let mut cursor = self.get_tree().get(mac_nodes).unwrap().cursor();
+                while let Some(node_id) = cursor.next(self.get_tree()) {
                     let value = self.get_tree().get(node_id).unwrap().value();
 
                     if let Label(LabelDefinition::TextScoped(name)) = &value.item {
@@ -992,7 +988,8 @@ impl<'a> AstCtx<'a> {
             use AstNodeKind::*;
             let mut scopes = self.get_root_scope_tracker();
 
-            for node_id in iter_ids_recursive(self.get_tree().root()) {
+            let mut cursor = self.get_tree().root().cursor();
+            while let Some(node_id) = cursor.next(self.get_tree()) {
                 let value = self.ast_tree.as_ref().get(node_id).unwrap().value();
                 match &value.item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
@@ -1042,7 +1039,8 @@ impl<'a> AstCtx<'a> {
 
             let mut scopes = self.get_root_scope_tracker();
 
-            for node_id in iter_ids_recursive(self.get_tree().root()) {
+            let mut cursor = self.get_tree().root().cursor();
+            while let Some(node_id) = cursor.next(self.get_tree()) {
                 match &self.get_tree().get(node_id).unwrap().value().item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
 

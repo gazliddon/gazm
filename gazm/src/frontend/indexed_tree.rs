@@ -206,19 +206,45 @@ impl<'a, T> NodeRef<'a, T> {
 
     /// Stack-free preorder including self. Never follow this root's sibling.
     pub fn descendants(self) -> impl Iterator<Item = Self> + 'a {
-        std::iter::successors(Some(self), move |node| {
-            if let Some(first) = node.first_child() {
-                return Some(first);
+        let mut cursor = self.cursor();
+        std::iter::from_fn(move || cursor.next(self.tree).map(|id| self.tree.node(id)))
+    }
+
+    pub(crate) fn cursor(self) -> DfsCursor {
+        DfsCursor {
+            root: self.id,
+            next: Some(self.id),
+        }
+    }
+}
+
+/// Preorder walk that borrows the tree for only one step at a time.
+/// Use the same tree throughout. Values may change between steps, but
+/// snapshot the relevant IDs first if the pass changes tree links.
+pub(crate) struct DfsCursor {
+    root: NodeId,
+    next: Option<NodeId>,
+}
+
+impl DfsCursor {
+    pub(crate) fn next<T>(&mut self, tree: &IndexedTree<T>) -> Option<NodeId> {
+        let id = self.next?;
+        self.next = self.successor(tree, id);
+        Some(id)
+    }
+
+    fn successor<T>(&self, tree: &IndexedTree<T>, mut id: NodeId) -> Option<NodeId> {
+        if let Some(child) = tree.links[id.index()].first {
+            return Some(child);
+        }
+        while id != self.root {
+            let links = &tree.links[id.index()];
+            if let Some(next) = links.next {
+                return Some(next);
             }
-            let mut current = *node;
-            while current.id != self.id {
-                if let Some(next) = current.next_sibling() {
-                    return Some(next);
-                }
-                current = current.parent()?;
-            }
-            None
-        })
+            id = links.parent?;
+        }
+        None
     }
 }
 
@@ -229,6 +255,30 @@ mod tests {
 
     fn walk(root: NodeRef<'_, char>) -> String {
         root.descendants().map(|n| *n.value()).collect()
+    }
+
+    #[test]
+    fn cursor_allows_value_changes_and_stops_at_subtree_boundary() {
+        let mut tree = IndexedTree::new('r');
+        let root = tree.root().id();
+        let branch = tree.append(root, 'a');
+        tree.append(root, 'z');
+        let child = tree.append(branch, 'b');
+        tree.append(child, 'c');
+        tree.append(branch, 'd');
+        let mut cursor = tree.get(branch).unwrap().cursor();
+        let mut seen = String::new();
+        while let Some(id) = cursor.next(&tree) {
+            let value = tree.value_mut(id);
+            seen.push(*value);
+            value.make_ascii_uppercase();
+        }
+        assert_eq!(seen, "abcd");
+        assert_eq!(cursor.next(&tree), None);
+        assert_eq!(walk(tree.root()), "rABCDz");
+        tree.detach(branch);
+        assert_eq!(walk(tree.get(branch).unwrap()), "ABCD");
+        assert_eq!(walk(tree.root()), "rz");
     }
 
     #[test]
