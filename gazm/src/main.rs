@@ -333,12 +333,12 @@ mod test {
         }
     }
 
-    // TODO Reinstate this test and make circular includes error
-    // #[test]
-    fn test_circ() {
-        let opts = make_opts("assets/test_src/circular_inc.gazm");
-        let mut asm = Assembler::new(opts.clone()).unwrap();
-        let res = asm.assemble();
-        assert!(res.is_ok());
+    #[test]
+    fn circular_include_is_diagnosed() {
+        let mut opts = make_opts("assets/test_src/circular_inc.gazm");
+        opts.assemble_dir = Some(PathBuf::from("assets/test_src"));
+        let mut asm = Assembler::new(opts).unwrap();
+        let error = asm.assemble().unwrap_err();
+        assert!(error.to_string().contains("Circular include"), "{error:?}");
     }
 }

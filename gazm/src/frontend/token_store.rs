@@ -14,6 +14,8 @@ use thin_vec::ThinVec;
 pub struct TokenStore {
     pub(crate) names: super::LabelNames,
     pub tokens: HashMap<PathBuf, TokenizeResult>,
+    /// Recomputed during dependency discovery for the current assembly.
+    pub(crate) include_paths: HashMap<PathBuf, PathBuf>,
 }
 
 /// Cache containing tokenized versions of source files

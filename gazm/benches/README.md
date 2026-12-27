@@ -1,7 +1,8 @@
 # Measuring assembly
 
-Run from the workspace root. The two built-in workloads cover a small 6809
-routine and a macro with 128 calls, each emitting 32 indexed words. To include
+Run from the workspace root. The built-in workloads cover a small 6809
+routine, a macro with 128 calls, and 1, 16 or 128 occurrences of one file
+in distinct scopes. Each included file emits 32 copies of its own address. To include
 the Stargate main and sound boards, point GAZM_STARGATE at a local project
 with gazm.toml and known-good roms/01 through roms/12 and roms/sound.bin.
 Verify these before the first run and keep the same files for comparisons.
@@ -21,8 +22,22 @@ Open target/criterion/report/index.html for plots when available.
 
 Cold includes constructing and dropping a fresh assembler. The OS file cache
 and process-wide tables may be warm. Cached reassembles unchanged sources on
-an existing assembler, so it models a full cache hit, not a one-file edit.
-Both run synchronously in check mode with in-memory output. They exclude
+an existing assembler. The edit benchmark alternates a trailing newline
+on the lexicographically first included leaf in memory and runs assemble()
+with cache validation. It includes text replacement. Phase and heap
+measurements cover the cold and cached cases.
+Each workload runs with the serial frontend and the Rayon frontend.
+For example, `stargate/cold` keeps the original serial name and
+`stargate/rayon/cold` enables parallel lexing and parsing. Use the filter
+`stargate/` for both or `stargate/rayon/` for Rayon alone. Save a new
+baseline before comparing Rayon runs. To compare against an older serial
+baseline, filter with `^stargate/(cold|cached)$`. Set `RAYON_NUM_THREADS`
+to fix the pool size. The preflight warms the pool outside the timed loop.
+With a full cache hit there may be no parsing work to distribute.
+
+Cargo bench uses release optimisations with debug symbols in this workspace.
+The separate `final` profile enables fat LTO. All runs use check mode with
+in-memory output. They exclude
 configuration parsing, file writes and loading reference binaries. Every
 assembly must succeed. The preflight compares every output chunk byte for
 byte for both paths outside the timed iterations.
@@ -38,21 +53,27 @@ GAZM_DHAT_DIR="$PWD/target/profiles" cargo bench -p gazm --bench heap
 ```
 
 GAZM_PHASES requires a new filename and records 21 separate samples per
-case and mode. Times are milliseconds. The CLI also supports
+case, frontend and mode. Rayon case names include `/rayon`. The `threads`
+field records pool capacity, not the number of busy workers. Times are
+milliseconds. DHAT filenames use `-rayon` before the mode for parallel runs. The CLI also supports
 `gazm -v --timings history.jsonl build gazm.toml` for per-target measurements
-including output. Top-level stages include root cloning, root AST conversion
-and lookup construction. Lexing includes read_source and lex_parse. Semantic
-analysis includes inline_includes (including conversion of included trees)
-and the remaining semantic passes. Compiling includes sizing and emission.
+including output. Lexing includes read_source and lex_parse. The latter
+includes indexing the parsed file on the worker. AST conversion attaches
+cached file trees and constructs occurrence links. Older builds charged
+indexing to AST conversion or inline_includes. Compare total times.
+Compiling includes sizing and emission.
 Do not sum parent and child timings together. The CLI total covers timed
 stages, excluding setup and teardown.
 
 DHAT uses a separate executable. Total bytes include repeated allocations
 and reallocations. Peak counts live allocations made during the measured
 operation, excluding the pre-existing cache. Counts include cached frontend
-nodes, the nodes in the root clone, all semantic arena slots (including
+nodes, all semantic arena slots (including
 detached nodes), reachable semantic nodes and plan entries. Inline plan bytes
 exclude vector spare capacity, bindings, and any other heap-backed payloads.
+The syntax_bytes and view_bytes counters report vector capacity in cached
+file trees and the assembly view respectively. These exclude nested heap
+payloads and count each file once, regardless of include frequency.
 
 ## Expression evaluation
 

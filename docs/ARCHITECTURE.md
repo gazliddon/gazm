@@ -15,7 +15,7 @@ CLI / gazm.toml
   Parser (shared frontend + CPU frontend)
         |
         v
-  Semantic AST + include expansion
+  Shared file trees + assembly view
         |
         v
   Assembler (scopes, symbols, sizing, fixups)
@@ -34,8 +34,16 @@ makes the config directory the assembly working directory.
   infrastructure.
 - `cpu6800/`, `cpu6809/`: target-specific token and opcode parsing plus
   encoding/sizing rules.
-- `semantic/`: AST context and recursive include inlining. This is where a
-  source tree becomes a semantically assembled unit.
+- `frontend/tokenize.rs` consumes each temporary parse tree on the parsing
+  worker. TokenStore retains one immutable indexed tree per file snapshot.
+  Include paths are resolved for the current assembly. Dependency discovery
+  schedules each resolved file once, even when several parents request it.
+- `semantic/` builds an assembly view. Each occurrence has a contiguous range
+  of IDs, independent links and a shared reference to its file tree. Each
+  value slot initially references the file. The first semantic edit moves
+  a copy into the view's local arena. A cursor follows occurrence links in
+  source order. Insertion order keeps local label handling file-local.
+  Ancestor checks reject cycles without rejecting repeated includes.
 - `assembler/`: the central `Assembler` type and its compilation pipeline.
   `binary.rs` models memory and output ranges; `scopes.rs` and `scopetracker.rs`
   handle symbol scope; `sizer.rs` walks the AST once and produces a linear

@@ -12,7 +12,7 @@ use crate::{
         GazmErrorKind,
     },
     frontend::{
-        tokenize_async, tokenize_no_async, CpuSpecific, FrontEndError, FrontEndErrorKind, Node,
+        tokenize_async, tokenize_no_async, CpuSpecific, FrontEndError, FrontEndErrorKind,
         TokenStore, TokenizeResult,
     },
     gazmsymbols::SymbolTree,
@@ -556,18 +556,7 @@ impl Assembler {
     fn assemble_project(&mut self) -> GResult<()> {
         self.tokenize_project()?;
         let file = self.get_project_file()?;
-        // Keep the project root tokenization cached for subsequent builds.
-        // The semantic lowering currently needs an owned AST representation,
-        // so it clones the parser tree; retaining this cache avoids reparsing
-        // the root file on every LSP rebuild.
-        let tokes = status("Clone root", |_| {
-            self.token_store
-                .tokens
-                .get(&file)
-                .expect("project file was tokenized")
-                .clone()
-        });
-        self.assemble_tokens(&tokes.node)
+        self.assemble_tokens(&file)
     }
 
     fn to_diagnostic(&self, err: FrontEndError) -> Diagnostic {
@@ -605,8 +594,8 @@ impl Assembler {
         }
     }
 
-    fn assemble_tokens(&mut self, tokens: &Node) -> GResult<()> {
-        let AstCtx { docs, ast_tree, .. } = AstCtx::from_nodes(self, tokens)?;
+    fn assemble_tokens(&mut self, file: &Path) -> GResult<()> {
+        let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, file)?;
 
         status("Compiling", |_| {
             let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;

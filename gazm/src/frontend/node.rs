@@ -112,7 +112,7 @@ impl<I: Clone, C: CtxTrait> BaseNode<I, C> {
     pub fn indexed<T>(&self, project: fn(&Self) -> T) -> super::IndexedTree<T> {
         let mut tree = super::IndexedTree::new(project(self));
         let root = tree.root().id();
-        self.index_children(&mut tree, root, project);
+        self.index_children(&mut tree, root, project, &mut |_, _| {});
         tree
     }
 
@@ -122,19 +122,22 @@ impl<I: Clone, C: CtxTrait> BaseNode<I, C> {
         project: fn(&Self) -> T,
     ) -> super::NodeId {
         let root = tree.orphan(project(self));
-        self.index_children(tree, root, project);
+        self.index_children(tree, root, project, &mut |_, _| {});
         root
     }
 
-    fn index_children<T>(
+    /// Report each child in source order as its indexed ID becomes available.
+    pub(crate) fn index_children<T>(
         &self,
         tree: &mut super::IndexedTree<T>,
         parent: super::NodeId,
         project: fn(&Self) -> T,
+        visit: &mut impl FnMut(&Self, super::NodeId),
     ) {
         for child in &self.children {
             let id = tree.append(parent, project(child));
-            child.index_children(tree, id, project);
+            visit(child, id);
+            child.index_children(tree, id, project, visit);
         }
     }
 }

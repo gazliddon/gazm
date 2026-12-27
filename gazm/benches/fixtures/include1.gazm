@@ -1,0 +1,4 @@
+    org 0
+    scope part0
+    include "shared.gazm"
+    writebin "fixture.bin", 0, 64

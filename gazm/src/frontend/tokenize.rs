@@ -1,8 +1,6 @@
 #![deny(unused_imports)]
 
-use super::{
-    from_item_children_tspan, AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, Node,
-};
+use super::{from_item_tspan, AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, Node};
 
 use crate::{
     assembler::Assembler,
@@ -12,10 +10,12 @@ use crate::{
 };
 
 use grl_sources::{Position, SourceFile};
-use grl_utils::{FResult, FileError, Stack};
+use grl_utils::Stack;
 
+use crate::semantic::{AstNodeId, AstTree, ItemWithPos};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -55,7 +55,9 @@ impl TokenizeRequest {
 
 #[derive(Debug, Clone)]
 pub struct TokenizeResult {
-    pub node: Node,
+    /// Immutable indexed syntax owned by the current source snapshot.
+    pub tree: Arc<AstTree>,
+    pub(crate) includes: Vec<AstNodeId>,
     pub request: TokenizeRequest,
     pub errors: NewErrorCollector<FrontEndError>,
 }
@@ -66,14 +68,11 @@ impl TokenizeResult {
     }
 
     pub fn get_includes(&self) -> Vec<(Position, PathBuf)> {
-        // iter through this node to find includes and put them on the includes stack
-        self.node
+        self.includes
             .iter()
-            .filter_map(|n| {
-                n.node
-                    .item
-                    .unwrap_include()
-                    .map(|path| (n.node.ctx, path.clone()))
+            .map(|&id| {
+                let value = self.tree.get(id).unwrap().value();
+                (value.pos, value.item.unwrap_include().unwrap().clone())
             })
             .collect()
     }
@@ -82,28 +81,60 @@ impl TokenizeResult {
 impl TryInto<TokenizeResult> for TokenizeRequest {
     type Error = FrontEndError;
 
-    fn try_into(mut self) -> Result<TokenizeResult, Self::Error> {
-        let (node, errors) = self.tokenize();
-        Ok(TokenizeResult {
-            node,
-            errors,
-            request: self,
-        })
+    fn try_into(self) -> Result<TokenizeResult, Self::Error> {
+        Ok(self.to_result())
     }
 }
 
 impl TokenizeRequest {
     pub fn to_result(mut self) -> TokenizeResult {
         let (node, errors) = self.tokenize();
+        // Consume parser output on this worker. Only the indexed form survives.
+        fn children(
+            tree: &mut AstTree,
+            parent: AstNodeId,
+            nodes: impl IntoIterator<Item = Node>,
+            includes: &mut Vec<AstNodeId>,
+        ) {
+            for child in nodes {
+                let is_include = matches!(child.item, AstNodeKind::Include(_));
+                let id = tree.append(
+                    parent,
+                    ItemWithPos {
+                        item: child.item,
+                        pos: child.ctx,
+                    },
+                );
+                if is_include {
+                    includes.push(id);
+                }
+                children(tree, id, child.children, includes);
+            }
+        }
+        // Count before moving the parser nodes so both long-lived arenas
+        // can be allocated once without retaining geometric spare capacity.
+        fn count(node: &Node) -> usize {
+            1 + node.children.iter().map(count).sum::<usize>()
+        }
+        let capacity = count(&node);
+        let mut tree = AstTree::with_capacity(
+            ItemWithPos {
+                item: node.item,
+                pos: node.ctx,
+            },
+            capacity,
+        );
+        let root = tree.root().id();
+        let mut includes = Vec::new();
+        children(&mut tree, root, node.children, &mut includes);
         TokenizeResult {
-            node,
+            tree: Arc::new(tree),
+            includes,
             errors,
             request: self,
         }
     }
-}
 
-impl TokenizeRequest {
     pub fn tokenize(&mut self) -> (Node, NewErrorCollector<FrontEndError>) {
         use crate::frontend::{make_tspan, to_tokens_no_comment_with_errors, LexErrorKind};
 
@@ -111,18 +142,19 @@ impl TokenizeRequest {
         // `ENDM` with `\1`..`\N` parameters and `\~label` local labels),
         // which no token-level grammar can express. Expand them on the
         // source text first; the lexer never sees a backslash.
+        // Retain the original snapshot on the request for cache validation.
+        let mut source = &self.source_file;
+        let expanded_file;
         if self.opts.cpu == crate::cpukind::CpuKind::CpuJagrisc {
-            let expanded = crate::cpujrisc::preprocess::expand_jrisc_macros(
-                &self.source_file.get_text().source,
-            );
-            if expanded != self.source_file.get_text().source {
-                let file_id = self.source_file.file_id;
-                self.source_file =
-                    grl_sources::SourceFile::new(self.source_file.file.clone(), &expanded, file_id);
+            let expanded =
+                crate::cpujrisc::preprocess::expand_jrisc_macros(source.get_entire_source());
+            if expanded != source.get_entire_source() {
+                expanded_file = SourceFile::new(&source.file, &expanded, source.file_id);
+                source = &expanded_file;
             }
         }
 
-        let (tokens, lex_errors) = to_tokens_no_comment_with_errors(&self.source_file);
+        let (tokens, lex_errors) = to_tokens_no_comment_with_errors(source);
         let mut final_nodes = vec![];
         let mut errors: NewErrorCollector<FrontEndError> =
             NewErrorCollector::new(self.opts.max_errors);
@@ -135,23 +167,22 @@ impl TokenizeRequest {
                 LexErrorKind::InvalidCharacterLiteral => FrontEndErrorKind::InvalidCharacterLiteral,
             };
             errors.add(FrontEndError::error_pos(
-                self.source_file.get_position(lex_error.span),
+                source.get_position(lex_error.span),
                 kind,
             ));
         }
 
-        let item = AstNodeKind::TokenizedFile(self.source_file.file.clone(), self.parent.clone());
+        let item = AstNodeKind::TokenizedFile(source.file.clone(), self.parent.clone());
         if tokens.is_empty() {
-            let position = self.source_file.get_position(0..0);
+            let position = source.get_position(0..0);
             return (Node::new(item, position), errors);
         }
 
-        let mut span = make_tspan(&tokens, &self.source_file, &self.opts).lift_extra(|extra| {
-            super::ParseContext {
+        let mut span =
+            make_tspan(&tokens, source, &self.opts).lift_extra(|extra| super::ParseContext {
                 names: Some(&self.names),
                 ..extra
-            }
-        });
+            });
 
         let result = GazmParser::parse_all_with_resume(span);
 
@@ -159,12 +190,12 @@ impl TokenizeRequest {
             Err(e) => errors.add_errors(e),
 
             Ok((rest, nodes)) => {
-                final_nodes.extend_from_slice(&nodes);
+                final_nodes = nodes;
                 span = rest;
             }
         }
 
-        let node = from_item_children_tspan(item, &final_nodes, span);
+        let node = from_item_tspan(item, span).with_children_vec(final_nodes);
         (node, errors)
     }
 }
@@ -202,9 +233,9 @@ mod tests {
         };
         let (a, b) = rayon::join(|| parse("a.asm"), || parse("b.asm"));
         let labels = |file: &TokenizeResult| {
-            file.node
-                .iter()
-                .filter_map(|n| match &n.node.item {
+            file.tree
+                .nodes()
+                .filter_map(|n| match &n.value().item {
                     AstNodeKind::Label(LabelDefinition::Text(name)) => Some(Arc::clone(name)),
                     _ => None,
                 })
@@ -305,42 +336,39 @@ pub enum GetTokensResult<'a> {
 }
 
 impl Assembler {
-    fn get_full_paths_with_parent(
-        &self,
-        paths: &[(Position, PathBuf)],
-        parent: &Option<PathBuf>,
-    ) -> FResult<Vec<(Position, PathBuf, Option<PathBuf>)>> {
-        let full_paths = self
-            .get_full_paths(paths)?
-            .into_iter()
-            .map(|(pos, path)| (pos, path, parent.clone()))
-            .collect();
-
-        Ok(full_paths)
-    }
-
-    fn get_full_paths(&self, paths: &[(Position, PathBuf)]) -> FResult<Vec<(Position, PathBuf)>> {
-        let mut seen = HashSet::new();
-        let res: Result<Vec<(Position, PathBuf)>, FileError> = paths
-            .iter()
-            .filter(|path| seen.insert((*path).clone()))
-            .map(|(pos, path)| Ok((*pos, self.get_full_path(path)?)))
-            .collect();
-        res
-    }
-
     fn get_tokens<P: AsRef<Path>>(
         &mut self,
         requested_file: P,
         parent: Option<PathBuf>,
         opt_pos: Option<Position>,
     ) -> Result<GetTokensResult<'_>, FrontEndErrorKind> {
-        let expanded_file = self.get_full_path(&requested_file)?;
+        // The queue contains paths resolved by get_project_file or get_full_path.
+        let expanded_file = requested_file.as_ref();
 
-        if self.get_tokens_from_full_path(&expanded_file).is_some() {
+        if self
+            .get_tokens_from_full_path(expanded_file)
+            .is_some_and(|cached| {
+                let previous = &cached.request.opts;
+                let snapshot = &cached.request.source_file;
+                let grl_sources::AsmSource::FileId(id) = snapshot.file_id else {
+                    return false;
+                };
+                self.sources()
+                    .get_source_file_from_id(id)
+                    .is_ok_and(|current| {
+                        current.file == snapshot.file
+                            && (std::ptr::eq(current.get_text(), snapshot.get_text())
+                                || current.get_entire_source() == snapshot.get_entire_source())
+                    })
+                    && !cached.has_errors()
+                    && previous.cpu == self.opts.cpu
+                    && previous.vars == self.opts.vars
+                    && previous.madmac_compat == self.opts.madmac_compat
+            })
+        {
             // Keep the cached result borrowed.  Cloning it here duplicates the
             // complete token and parser tree on every cache hit.
-            let tokes = self.get_tokens_from_full_path(&expanded_file).unwrap();
+            let tokes = self.get_tokens_from_full_path(expanded_file).unwrap();
             return Ok(GetTokensResult::Tokens(tokes));
         }
 
@@ -399,8 +427,13 @@ where
             return errors.to_result();
         }
     };
-    let mut files_to_tokenize = vec![(Position::default(), project_file, None)];
 
+    // Discover dependencies once per file. The AST builder handles individual
+    // include sites and reports cycles with their source locations.
+    let mut discovered = HashSet::from([project_file.clone()]);
+    let mut paths = std::collections::HashMap::new();
+
+    let mut files_to_tokenize = vec![(Position::default(), project_file, None)];
     // while we have files to tokenize, tokenize those files
     // and add any includes found in a source file to the list of
     // files to tokenize (if we haven't tokenized them before)
@@ -410,7 +443,6 @@ where
             |(mut to_tok, mut incs), (pos, req_file, parent)| {
                 use GetTokensResult::*;
 
-                // TODO: BUG Replace parent with incstack
                 let tokes_res = ctx.get_tokens(req_file, parent.clone(), Some(pos));
 
                 match tokes_res {
@@ -424,12 +456,21 @@ where
                                 crate::messages::record_token_cache_hit();
                                 debug_mess!("TOKES: Got {:?}", tokes.request.get_file_name());
 
-                                let includes = tokes.get_includes();
-                                let paths_res = ctx.get_full_paths_with_parent(&includes, &parent);
-
-                                match paths_res {
-                                    Ok(full_paths) => incs.extend(full_paths),
-                                    Err(k) => errors.add(FrontEndError::error_pos(pos, k)),
+                                for (site, name) in tokes.get_includes() {
+                                    if paths.contains_key(&name) {
+                                        continue;
+                                    }
+                                    match ctx.get_full_path(&name) {
+                                        Ok(path) => {
+                                            if discovered.insert(path.clone()) {
+                                                incs.push((site, path.clone(), parent.clone()));
+                                            }
+                                            paths.insert(name, path);
+                                        }
+                                        Err(error) => {
+                                            errors.add(FrontEndError::error_pos(site, error))
+                                        }
+                                    }
                                 }
                             }
 
@@ -486,6 +527,7 @@ where
 
         files_to_tokenize = incs_to_process;
     }
+    ctx.token_store.include_paths = paths;
     errors.to_result()
 }
 

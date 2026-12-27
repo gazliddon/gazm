@@ -5,6 +5,7 @@ use gazm::{
 };
 use std::{fs, path::PathBuf};
 
+#[derive(Clone)]
 pub struct Case {
     pub name: &'static str,
     pub opts: Opts,
@@ -12,6 +13,23 @@ pub struct Case {
 }
 
 impl Case {
+    // Preserve historic serial names and keep the same workload filter for both.
+    pub fn benchmark_name(&self) -> String {
+        if self.opts.no_async {
+            self.name.to_owned()
+        } else {
+            format!("{}/rayon", self.name)
+        }
+    }
+
+    pub fn threads(&self) -> usize {
+        if self.opts.no_async {
+            1
+        } else {
+            rayon::current_num_threads()
+        }
+    }
+
     pub fn checked(&self) -> Assembler {
         let mut asm = Assembler::new(self.opts.clone()).unwrap();
         asm.assemble().unwrap();
@@ -59,6 +77,21 @@ pub fn cases() -> Vec<Case> {
             expected: vec![("fixture.bin".into(), bytes)],
         });
     }
+    for (name, count) in [("include1", 1), ("include16", 16), ("include128", 128)] {
+        cases.push(Case {
+            name,
+            opts: Opts {
+                project_file: root.join(format!("{name}.gazm")),
+                ..Default::default()
+            },
+            expected: vec![(
+                "fixture.bin".into(),
+                (0..count)
+                    .flat_map(|n: u16| (n * 64).to_be_bytes().repeat(32))
+                    .collect(),
+            )],
+        });
+    }
     if let Some(dir) = std::env::var_os("GAZM_STARGATE") {
         let root = PathBuf::from(dir);
         let cfg = TomlConfig::new_from_file(root.join("gazm.toml")).unwrap();
@@ -90,9 +123,14 @@ pub fn cases() -> Vec<Case> {
             });
         }
     }
-    for case in &mut cases {
-        case.opts.build_type = BuildType::Check;
-        case.opts.no_async = true;
-    }
     cases
+        .into_iter()
+        .flat_map(|mut case| {
+            case.opts.build_type = BuildType::Check;
+            case.opts.no_async = true;
+            let mut parallel = case.clone();
+            parallel.opts.no_async = false;
+            [case, parallel]
+        })
+        .collect()
 }

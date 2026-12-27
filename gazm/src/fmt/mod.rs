@@ -11,8 +11,9 @@ use grl_sources::{AsmSource, SourceFile};
 use crate::{
     cpu6809::frontend::{AddrModeParseType, IndexParseType, NodeKind6809},
     error::GResult,
-    frontend::{AstNodeKind, CpuSpecific, Node, TokenizeRequest},
+    frontend::{AstNodeKind, CpuSpecific, TokenizeRequest},
     opts::Opts,
+    semantic::AstNodeRef,
 };
 
 // Columns are zero-based internally.  This places every opcode at visible
@@ -22,20 +23,19 @@ const COMMENT_COLUMN: usize = 50;
 
 /// Check whether two AST trees are semantically identical, ignoring source
 /// span/location coordinates.
-pub fn ast_semantically_equal(a: &Node, b: &Node) -> bool {
-    let items_match = match (&a.item, &b.item) {
+pub fn ast_semantically_equal(a: AstNodeRef, b: AstNodeRef) -> bool {
+    let items_match = match (&a.value().item, &b.value().item) {
         (AstNodeKind::TokenizedFile(..), AstNodeKind::TokenizedFile(..)) => true,
         (item_a, item_b) => item_a == item_b,
     };
     if !items_match {
         return false;
     }
-    if a.children.len() != b.children.len() {
+    if a.children().count() != b.children().count() {
         return false;
     }
-    a.children
-        .iter()
-        .zip(b.children.iter())
+    a.children()
+        .zip(b.children())
         .all(|(child_a, child_b)| ast_semantically_equal(child_a, child_b))
 }
 
@@ -58,7 +58,9 @@ pub fn format_file(path: &Path, opts: &Opts) -> GResult<()> {
     if !orig_res.has_errors() {
         let source_file_fmt = SourceFile::new(path, &formatted, AsmSource::FromStr);
         let fmt_res = TokenizeRequest::for_single_source_file(source_file_fmt, opts).to_result();
-        if fmt_res.has_errors() || !ast_semantically_equal(&orig_res.node, &fmt_res.node) {
+        if fmt_res.has_errors()
+            || !ast_semantically_equal(orig_res.tree.root(), fmt_res.tree.root())
+        {
             return Err(crate::error::GazmErrorKind::Misc(format!(
                 "Formatter invariant failure for {}: formatted AST differs from original AST",
                 path.display()
@@ -113,9 +115,9 @@ pub fn format_text(source: &str) -> String {
 
     let mut line_modes = HashMap::new();
     if !result.has_errors() {
-        for node_info in result.node.iter() {
-            let item = &node_info.node.item;
-            let line = node_info.node.ctx.line();
+        for node_info in result.tree.nodes() {
+            let item = &node_info.value().item;
+            let line = node_info.value().pos.line();
             if let AstNodeKind::TargetSpecific(CpuSpecific::Cpu6809(NodeKind6809::OpCode(
                 _id,
                 amode,
@@ -355,7 +357,7 @@ mod tests {
             let fmt_file = SourceFile::new("<fmt>", &formatted, AsmSource::FromStr);
             let fmt_res = TokenizeRequest::for_single_source_file(fmt_file, &opts).to_result();
             assert!(
-                super::ast_semantically_equal(&orig_res.node, &fmt_res.node),
+                super::ast_semantically_equal(orig_res.tree.root(), fmt_res.tree.root()),
                 "AST mutated by formatter on input:\n{code}\nFormatted:\n{formatted}"
             );
         }

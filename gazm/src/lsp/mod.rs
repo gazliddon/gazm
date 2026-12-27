@@ -590,10 +590,10 @@ fn document_symbols(text: &str, opts: &Opts) -> Vec<Value> {
     let source = SourceFile::new("<lsp>", text, AsmSource::FromStr);
     let result = TokenizeRequest::for_single_source_file(source, opts).to_result();
     result
-        .node
-        .iter()
+        .tree
+        .nodes()
         .filter_map(|node| {
-            let name = match &node.node.item {
+            let name = match &node.value().item {
                 AstNodeKind::Label(definition)
                 | AstNodeKind::LocalLabel(definition)
                 | AstNodeKind::Assignment(definition)
@@ -604,7 +604,7 @@ fn document_symbols(text: &str, opts: &Opts) -> Vec<Value> {
                 }
                 _ => return None,
             };
-            let position = node.node.ctx;
+            let position = node.value().pos;
             let (line, column) = position.line_col();
             let length = position.range().len().max(name.len());
             Some(json!({

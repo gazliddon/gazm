@@ -1,7 +1,7 @@
 #![forbid(unused_imports)]
 use grl_eval::GetPriority;
 use grl_sources::Position;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use thin_vec::{thin_vec, ThinVec};
 
 use super::{EvalError, EvalErrorEnum};
@@ -11,7 +11,7 @@ use crate::{
     astformat::as_string,
     debug_mess,
     error::{AstError, Diagnostic, GResult, GazmErrorKind},
-    frontend::{AstNodeKind, LabelDefinition, Node},
+    frontend::{AstNodeKind, LabelDefinition, Node, TokenizeResult},
     gazmsymbols::{
         ScopedName, SymbolError, SymbolScopeId, SymbolTree, SymbolTreeReader, SymbolTreeWriter,
     },
@@ -93,6 +93,60 @@ impl Ast {
         Self {
             tree: node.indexed(ItemWithPos::new),
         }
+    }
+
+    fn index_file(&mut self, file: &Node, root: AstNodeId, pending: &mut VecDeque<AstNodeId>) {
+        file.index_children(&mut self.tree, root, ItemWithPos::new, &mut |child, id| {
+            if matches!(child.item, AstNodeKind::Include(_)) {
+                pending.push_back(id);
+            }
+        });
+    }
+
+    // Index a whole file before any nested files. rename_locals relies on
+    // contiguous file contents in insertion order. Tree links retain source order.
+    fn resolve_includes(
+        &mut self,
+        ctx: &Assembler,
+        mut pending: VecDeque<AstNodeId>,
+    ) -> GResult<()> {
+        while let Some(id) = pending.pop_front() {
+            let site = self.tree.get(id).unwrap();
+            let AstNodeKind::Include(path) = &site.value().item else {
+                unreachable!()
+            };
+            let resolved;
+            let path = match ctx.token_store.include_paths.get(path) {
+                Some(full) => full,
+                None => {
+                    resolved = ctx.get_full_path(path)?;
+                    &resolved
+                }
+            };
+            let tokens = ctx.get_tokens_from_full_path(path).ok_or_else(|| {
+                ctx.make_user_error(format!("Missing include {}", path.display()), site, true)
+            })?;
+            let file = &tokens.request.source_file;
+            let mut ancestor = site.parent();
+            while let Some(node) = ancestor {
+                if matches!(&node.value().item, AstNodeKind::TokenizedFile(name,_) if name==&file.file)
+                {
+                    return Err(ctx
+                        .make_user_error(
+                            format!("Circular include of {}", path.display()),
+                            site,
+                            true,
+                        )
+                        .into());
+                }
+                ancestor = node.parent();
+            }
+
+            let root = self.tree.attach_file(&tokens.tree);
+            pending.extend(tokens.includes.iter().map(|id| id.in_instance(root)));
+            self.replace_node(id, root);
+        }
+        Ok(())
     }
 
     pub fn create_ast_node(&mut self, node: &Node) -> AstNodeId {
@@ -202,32 +256,54 @@ pub fn iter_refs_recursive<'a>(node: AstNodeRef<'a>) -> impl Iterator<Item = Ast
     node.descendants()
 }
 
-fn iter_items_recursive(node: AstNodeRef<'_>) -> impl Iterator<Item = (AstNodeId, &AstNodeKind)> {
-    node.descendants()
-        .map(|node| (node.id(), &node.value().item))
-}
-
 #[allow(dead_code)]
 fn iter_values_recursive(node: AstNodeRef<'_>) -> impl Iterator<Item = (AstNodeId, &ItemWithPos)> {
     node.descendants().map(|node| (node.id(), node.value()))
 }
 
 impl<'a> AstCtx<'a> {
-    pub fn new(tree: Ast, ctx: &'a mut Assembler) -> GResult<Self> {
+    pub fn new(mut tree: Ast, ctx: &'a mut Assembler) -> GResult<Self> {
+        let pending = tree
+            .descendants()
+            .filter(|node| matches!(node.value().item, AstNodeKind::Include(_)))
+            .map(|node| node.id())
+            .collect();
+        tree.resolve_includes(ctx, pending)?;
+        Self::process_tree(tree, ctx)
+    }
+
+    pub(crate) fn from_file(ctx: &'a mut Assembler, file: &std::path::Path) -> GResult<Self> {
+        let tree = status("AST conversion", |_| {
+            let tokens: &TokenizeResult = ctx
+                .get_tokens_from_full_path(file)
+                .expect("project file was tokenized");
+            let mut tree = Ast::new(AstTree::from_file(&tokens.tree));
+            tree.resolve_includes(ctx, tokens.includes.iter().copied().collect())?;
+            Ok::<_, GazmErrorKind>(tree)
+        })?;
+        Self::process_tree(tree, ctx)
+    }
+
+    pub fn from_nodes(ctx: &'a mut Assembler, node: &Node) -> GResult<Self> {
+        status("AST conversion", |_| {
+            let mut tree = Ast::new(AstTree::new(ItemWithPos::new(node)));
+            let root = tree.tree.root().id();
+            let mut pending = VecDeque::new();
+            tree.index_file(node, root, &mut pending);
+            tree.resolve_includes(ctx, pending)?;
+            Ok::<_, GazmErrorKind>(tree)
+        })
+        .and_then(|tree| Self::process_tree(tree, ctx))
+    }
+
+    fn process_tree(tree: Ast, ctx: &'a mut Assembler) -> GResult<Self> {
         let mut ret = Self::base(tree, ctx);
         ret.process()?;
         Ok(ret)
     }
 
-    pub fn from_nodes(ctx: &'a mut Assembler, node: &Node) -> GResult<Self> {
-        let tree = status("AST conversion", |_| Ast::from_node(node));
-        let r = Self::new(tree, ctx)?;
-        Ok(r)
-    }
-
     fn process(&mut self) -> GResult<()> {
         status("Semantic analysis", |_| {
-            crate::messages::phase("inline_includes", || self.inline_includes())?;
             crate::messages::phase("gather_docs", || self.gather_docs())?;
             crate::messages::phase("create_scopes", || self.create_scopes())?;
             crate::messages::phase("rename_locals", || self.rename_locals());
@@ -337,56 +413,6 @@ impl<'a> AstCtx<'a> {
             macro_defs: thin_vec![],
             docs: Default::default(),
         }
-    }
-
-    /// Find all of the includes in this AST and replace with the
-    /// with inlines included files tokens
-    fn inline_includes(&mut self) -> Result<(), Diagnostic> {
-        info("Inlining include files", |_| {
-            // Loop over the ast until we have replaced all of the includes
-            // each include can have includes in it as well
-            let mut num_of_included_files = 0;
-            loop {
-                let tree = self.get_tree();
-                // Get all of the include ids
-                let include_ids: Vec<_> = iter_items_recursive(tree.root())
-                    .filter_map(|(id, item)| {
-                        item.unwrap_include()
-                            .map(|p| (id, self.ctx.get_full_path(p).unwrap()))
-                    })
-                    .collect();
-
-                num_of_included_files += include_ids.len();
-
-                if include_ids.is_empty() {
-                    if num_of_included_files == 0 {
-                        debug_mess!("No includes files to inline");
-                    } else {
-                        debug_mess!("Finished inlining {num_of_included_files} include(s)");
-                    }
-                    break;
-                }
-
-                // Go through the ids and get the tokens to insert into this AST
-                for (id, actual_file) in include_ids {
-                    if let Some(tokens) = self.ctx.get_tokens_from_full_path(&actual_file) {
-                        debug_mess!("Inlining {} - HAD TOKENS", actual_file.to_string_lossy());
-                        let new_node_id = self.ast_tree.create_ast_node(&tokens.node);
-                        self.ast_tree.replace_node(id, new_node_id);
-                    } else {
-                        let files = self.ctx.token_store.get_files();
-
-                        panic!(
-                            "Can't find include tokens for {}\nFiles Searched:\n{:?}",
-                            actual_file.to_string_lossy(),
-                            files
-                        )
-                    }
-                }
-            }
-
-            Ok(())
-        })
     }
 
     pub fn process_macros_definitions(&mut self) -> Result<(), Diagnostic> {
@@ -523,7 +549,9 @@ impl<'a> AstCtx<'a> {
             // resets it. Reuse the prefix buffer for /global/local or /local.
             let names = &self.ctx.token_store.names;
             let mut prefix = String::new();
-            for v in self.ast_tree.as_mut().values_mut() {
+            let tree = &mut self.ast_tree.tree;
+            for id in tree.ids() {
+                let v = tree.get(id).unwrap().value();
                 let mut qualify = |label: &LabelDefinition| {
                     label.map_string(|name| {
                         let len = prefix.len();
@@ -534,18 +562,23 @@ impl<'a> AstCtx<'a> {
                         qualified
                     })
                 };
-                match &v.item {
+                let replacement = match &v.item {
                     AssignmentFromPc(Text(name)) => {
                         prefix.clear();
                         prefix.push('/');
                         prefix.push_str(name);
+                        continue;
                     }
-                    LocalAssignmentFromPc(label) => v.item = AssignmentFromPc(qualify(label)),
-                    LocalAssignment(label) => v.item = Assignment(qualify(label)),
-                    LocalLabel(label) => v.item = Label(qualify(label)),
-                    TokenizedFile(..) => prefix.clear(),
-                    _ => (),
-                }
+                    LocalAssignmentFromPc(label) => AssignmentFromPc(qualify(label)),
+                    LocalAssignment(label) => Assignment(qualify(label)),
+                    LocalLabel(label) => Label(qualify(label)),
+                    TokenizedFile(..) => {
+                        prefix.clear();
+                        continue;
+                    }
+                    _ => continue,
+                };
+                tree.value_mut(id).item = replacement;
             }
         });
     }
@@ -1234,6 +1267,139 @@ mod generic_tests {
         assert_eq!(labels[0].as_ref(), "/first/loop");
         assert_eq!(labels[3].as_ref(), "/second/loop");
         assert_eq!(labels[4].as_ref(), "/loop");
+    }
+
+    #[test]
+    fn nested_includes_preserve_order_and_have_independent_scopes() {
+        use crate::{assembler::Assembler, opts::Opts};
+        let dir = std::env::temp_dir().join(format!("gazm-includes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root.gazm");
+        let outer = dir.join("outer.gazm");
+        let inner = dir.join("inner.gazm");
+        std::fs::write(
+            &root,
+            r#"
+            org 0
+            scope first
+            include "outer.gazm"
+            scope second
+            include "outer.gazm"
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            &outer,
+            r#"
+            fcb 1
+            include "inner.gazm"
+            fcb 3
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&inner, "HERE: fcb 2\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            project_file: root.clone(),
+            assemble_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let verify = |asm: &Assembler| {
+            assert_eq!(
+                asm.get_binary().get_bytes(0, 6).unwrap(),
+                &[1, 2, 3, 1, 2, 3]
+            );
+            for (name, expected) in [("::first::HERE", 1), ("::second::HERE", 4)] {
+                assert_eq!(
+                    asm.get_symbols()
+                        .get_symbol_info_from_name(name)
+                        .unwrap()
+                        .value,
+                    Some(expected)
+                );
+            }
+        };
+        let (result, _, report) = crate::messages::capture(|| asm.assemble());
+        result.unwrap();
+        assert_eq!(report.token_cache_misses, 3);
+        verify(&asm);
+        let snapshot = |asm: &Assembler, path: &std::path::Path| {
+            std::sync::Arc::clone(&asm.token_store.get_tokens(path).unwrap().tree)
+        };
+        let original = snapshot(&asm, &inner);
+        let parent = snapshot(&asm, &outer);
+        asm.reassemble().unwrap();
+        verify(&asm);
+        assert!(std::sync::Arc::ptr_eq(&original, &snapshot(&asm, &inner)));
+        asm.sources_mut()
+            .replace_source_file(&inner, "HERE: fcb 7\n")
+            .unwrap();
+        let (result, _, report) = crate::messages::capture(|| asm.reassemble());
+        result.unwrap();
+        assert_eq!(report.token_cache_misses, 1);
+        assert_eq!(
+            asm.get_binary().get_bytes(0, 6).unwrap(),
+            &[1, 7, 3, 1, 7, 3]
+        );
+        assert!(std::sync::Arc::ptr_eq(&parent, &snapshot(&asm, &outer)));
+        assert!(!std::sync::Arc::ptr_eq(&original, &snapshot(&asm, &inner)));
+        asm.opts.vars.set_var("PROJECT_CHANGE", "1");
+        let (result, _, report) = crate::messages::capture(|| asm.reassemble());
+        result.unwrap();
+        assert_eq!(report.token_cache_misses, 3);
+        for path in [root, outer, inner] {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn diamond_includes_share_the_leaf_and_reject_an_indirect_cycle() {
+        use crate::{assembler::Assembler, messages, opts::Opts};
+        let dir = std::env::temp_dir().join(format!("gazm-diamond-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root.gazm");
+        let leaf = dir.join("leaf.gazm");
+        let mut files = vec![root.clone(), leaf.clone()];
+        std::fs::write(
+            &root,
+            "    org 0\n    include \"left.gazm\"\n    include \"right.gazm\"\n",
+        )
+        .unwrap();
+        for side in ["left", "right"] {
+            let branch = dir.join(format!("{side}.gazm"));
+            std::fs::write(&branch, "    include \"depth0.gazm\"\n").unwrap();
+            files.push(branch);
+        }
+        for depth in 0..32 {
+            let path = dir.join(format!("depth{depth}.gazm"));
+            let next = if depth == 31 {
+                "leaf.gazm".to_owned()
+            } else {
+                format!("depth{}.gazm", depth + 1)
+            };
+            std::fs::write(&path, format!("    include \"{next}\"\n")).unwrap();
+            files.push(path);
+        }
+        std::fs::write(&leaf, "    fcb 9\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            project_file: root,
+            assemble_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (result, _, report) = messages::capture(|| asm.assemble());
+        result.unwrap();
+        assert_eq!(report.token_cache_misses as usize, files.len());
+        assert_eq!(asm.get_binary().get_bytes(0, 2).unwrap(), &[9, 9]);
+        asm.replace_file_contents(&leaf, "    include \"left.gazm\"\n")
+            .unwrap();
+        let error = asm.reassemble().unwrap_err();
+        assert!(error.to_string().contains("Circular include"), "{error:?}");
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

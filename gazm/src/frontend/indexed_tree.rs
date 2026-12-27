@@ -1,6 +1,6 @@
 //! Indexed form of a parsed tree. Slots never move logically or get reused.
 //! A detached subtree remains addressable, e.g. through a macro definition ID.
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::Arc};
 
 /// IDs are local to a tree. The nonzero encoding keeps Option<NodeId> compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -10,6 +10,10 @@ impl NodeId {
     fn at(index: usize) -> Self {
         Self(NonZeroU32::new((index + 1).try_into().expect("tree exceeds u32 capacity")).unwrap())
     }
+    pub(crate) fn in_instance(self, root: Self) -> Self {
+        Self::at(root.index() + self.index())
+    }
+
     fn index(self) -> usize {
         self.0.get() as usize - 1
     }
@@ -26,18 +30,55 @@ struct Links {
     last: Option<NodeId>,
 }
 
+impl Links {
+    fn shifted(self, base: usize) -> Self {
+        let shift = |id: NodeId| NodeId::at(base + id.index());
+        Self {
+            parent: self.parent.map(shift),
+            prev: self.prev.map(shift),
+            next: self.next.map(shift),
+            first: self.first.map(shift),
+            last: self.last.map(shift),
+        }
+    }
+}
+
+// Plain trees use dense values. In an assembly view every occurrence has
+// independent links and a slot pointing into a file or the local edit arena.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Slot {
+    File(u32),
+    Local(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Instance<T> {
+    base: usize,
+    file: Arc<IndexedTree<T>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedTree<T> {
     values: Vec<T>,
     links: Vec<Links>,
+    slots: Vec<Slot>,
+    instances: Vec<Instance<T>>,
 }
 
 impl<T> IndexedTree<T> {
     pub fn new(root: T) -> Self {
-        Self {
-            values: vec![root],
-            links: vec![Links::default()],
-        }
+        Self::with_capacity(root, 1)
+    }
+
+    pub(crate) fn with_capacity(root: T, nodes: usize) -> Self {
+        let mut tree = Self {
+            values: Vec::with_capacity(nodes),
+            links: Vec::with_capacity(nodes),
+            slots: Vec::new(),
+            instances: Vec::new(),
+        };
+        tree.orphan(root);
+        tree
     }
 
     pub fn root(&self) -> NodeRef<'_, T> {
@@ -45,7 +86,7 @@ impl<T> IndexedTree<T> {
     }
 
     pub fn get(&self, id: NodeId) -> Option<NodeRef<'_, T>> {
-        self.values.get(id.index()).map(|_| self.node(id))
+        self.links.get(id.index()).map(|_| self.node(id))
     }
 
     fn node(&self, id: NodeId) -> NodeRef<'_, T> {
@@ -53,20 +94,89 @@ impl<T> IndexedTree<T> {
     }
 
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = NodeRef<'_, T>> {
-        (0..self.values.len()).map(|i| self.node(NodeId::at(i)))
+        (0..self.links.len()).map(|i| self.node(NodeId::at(i)))
     }
 
-    /// Insertion order, including detached nodes, for local label resolution.
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.values.iter_mut()
+    /// Heap capacity of this tree's arenas, excluding nested payloads and
+    /// shared file trees. The heap benchmark counts each cached file once.
+    pub fn arena_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<T>()
+            + self.links.capacity() * std::mem::size_of::<Links>()
+            + self.slots.capacity() * std::mem::size_of::<Slot>()
+            + self.instances.capacity() * std::mem::size_of::<Instance<T>>()
     }
 
-    pub(crate) fn value_mut(&mut self, id: NodeId) -> &mut T {
-        &mut self.values[id.index()]
+    /// Includes detached nodes. File-local labels follow insertion order.
+    pub(crate) fn ids(&self) -> impl ExactSizeIterator<Item = NodeId> + use<T> {
+        (0..self.links.len()).map(NodeId::at)
+    }
+
+    pub(crate) fn from_file(file: &Arc<Self>) -> Self {
+        let mut tree = Self {
+            values: Vec::new(),
+            links: Vec::new(),
+            slots: Vec::new(),
+            instances: Vec::new(),
+        };
+        tree.attach_file(file);
+        tree
+    }
+
+    /// Attach a new occurrence of a cached file. IDs remain dense and
+    /// stable for all consumers including the emission plan and lookup.
+    pub(crate) fn attach_file(&mut self, file: &Arc<Self>) -> NodeId {
+        assert!(file.slots.is_empty(), "expected an unmodified file tree");
+        let base = self.links.len();
+        if base != 0 && self.slots.is_empty() {
+            self.slots
+                .extend((0..base).map(|i| Slot::Local(i.try_into().unwrap())));
+        }
+        let instance = self.instances.len().try_into().unwrap();
+        self.instances.push(Instance {
+            base,
+            file: Arc::clone(file),
+        });
+        self.slots
+            .resize(base + file.links.len(), Slot::File(instance));
+        self.links
+            .extend(file.links.iter().map(|links| links.shifted(base)));
+        NodeId::at(base)
+    }
+
+    fn value(&self, id: NodeId) -> &T {
+        match self.slots.get(id.index()) {
+            None => &self.values[id.index()],
+            Some(Slot::Local(i)) => &self.values[*i as usize],
+            Some(Slot::File(i)) => {
+                let instance = &self.instances[*i as usize];
+                &instance.file.values[id.index() - instance.base]
+            }
+        }
+    }
+
+    pub(crate) fn value_mut(&mut self, id: NodeId) -> &mut T
+    where
+        T: Clone,
+    {
+        let i = match self.slots.get(id.index()) {
+            None => id.index(),
+            Some(Slot::Local(i)) => *i as usize,
+            Some(Slot::File(_)) => {
+                let i = self.values.len();
+                self.values.push(self.value(id).clone());
+                self.slots[id.index()] = Slot::Local(i.try_into().unwrap());
+                i
+            }
+        };
+        &mut self.values[i]
     }
 
     pub(crate) fn orphan(&mut self, value: T) -> NodeId {
-        let id = NodeId::at(self.values.len());
+        let id = NodeId::at(self.links.len());
+        if !self.slots.is_empty() {
+            self.slots
+                .push(Slot::Local(self.values.len().try_into().unwrap()));
+        }
         self.values.push(value);
         self.links.push(Links::default());
         id
@@ -185,7 +295,7 @@ impl<'a, T> NodeRef<'a, T> {
     }
 
     pub fn value(self) -> &'a T {
-        &self.tree.values[self.id.index()]
+        self.tree.value(self.id)
     }
 
     pub fn parent(self) -> Option<Self> {
@@ -255,6 +365,27 @@ mod tests {
 
     fn walk(root: NodeRef<'_, char>) -> String {
         root.descendants().map(|n| *n.value()).collect()
+    }
+
+    #[test]
+    fn occurrences_share_syntax_until_their_own_first_write() {
+        let mut syntax = IndexedTree::new('f');
+        let local = syntax.append(syntax.root().id(), 'a');
+        let file = Arc::new(syntax);
+        let mut view = IndexedTree::from_file(&file);
+        let second = view.attach_file(&file);
+        let other = local.in_instance(second);
+        assert!(std::ptr::eq(view.value(local), view.value(other)));
+        *view.value_mut(other) = 'x';
+        *view.value_mut(other) = 'y';
+        assert_eq!(view.values.len(), 1);
+        assert_eq!(walk(view.root()), "fa");
+        assert_eq!(walk(view.get(second).unwrap()), "fy");
+        view.detach(other);
+        assert_eq!(walk(view.get(second).unwrap()), "f");
+        assert_eq!(walk(file.root()), "fa");
+        drop(file);
+        assert_eq!(walk(view.root()), "fa");
     }
 
     #[test]
