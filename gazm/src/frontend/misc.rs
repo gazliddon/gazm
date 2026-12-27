@@ -6,7 +6,7 @@ use unraveler::{
 
 use super::{
     command_kind, err_nomatch, from_item_child_tspan, from_item_children_tspan, from_item_tspan,
-    get_text, keyword, parse_expr, AstNodeKind, CommandKind, FrontEndError, GazmParser,
+    get_str, keyword, parse_expr, AstNodeKind, CommandKind, FrontEndError, GazmParser,
     LabelDefinition, Node, NumberKind, PResult, ParsedFrom, TSpan, Token, TokenKind,
 };
 
@@ -48,13 +48,16 @@ impl GazmParser {
         }
     }
 
-    pub(crate) fn get_label<F: Fn(String) -> LabelDefinition>(
+    pub(crate) fn get_label<F: Fn(std::sync::Arc<str>) -> LabelDefinition>(
         input: TSpan,
         mut tag_kind: TokenKind,
         to_label_def: F,
     ) -> PResult<Node> {
         let (rest, sp) = tag_kind.parse(input)?;
-        let node = from_item_tspan(AstNodeKind::Label(to_label_def(get_text(sp))), sp);
+        let node = from_item_tspan(
+            AstNodeKind::Label(to_label_def(sp.extra().intern(get_str(&sp)))),
+            sp,
+        );
         Ok((rest, node))
     }
 
@@ -62,10 +65,10 @@ impl GazmParser {
         use TokenKind::{At, LocalIdentifier, Pling};
         use {AstNodeKind::LocalLabel, LabelDefinition::Text};
         if let Ok((rest, span)) = LocalIdentifier.parse(input) {
-            let text = get_text(span);
+            let text = get_str(&span);
             return Ok((
                 rest,
-                from_item_tspan(LocalLabel(Text(text[1..].to_owned())), span),
+                from_item_tspan(LocalLabel(Text(span.extra().intern(&text[1..]))), span),
             ));
         }
         let (rest, (sp, matched)) = ms(preceded(
@@ -73,7 +76,7 @@ impl GazmParser {
             alt((TokenKind::Label, TokenKind::Identifier)),
         ))(input)?;
 
-        let label_def = Text(get_text(matched));
+        let label_def = Text(matched.extra().intern(get_str(&matched)));
         let node = from_item_tspan(LocalLabel(label_def), sp);
         Ok((rest, node))
     }
@@ -83,7 +86,10 @@ impl GazmParser {
         let (rest, sp) = alt((TokenKind::Label, TokenKind::Identifier))(input)?;
         Ok((
             rest,
-            from_item_tspan(AstNodeKind::Label(Text(get_text(sp))), sp),
+            from_item_tspan(
+                AstNodeKind::Label(Text(sp.extra().intern(get_str(&sp)))),
+                sp,
+            ),
         ))
     }
 
@@ -131,8 +137,9 @@ impl<'a> Parser<TSpan<'a>, TSpan<'a>, FrontEndError> for CommandKind {
         // where a parser chooses to match it, so user identifiers with the
         // same spelling keep working elsewhere. Aliases (`db` on the 6502)
         // classify to the same kind as the canonical spelling and match here.
-        let (rest, (matched, text)) = super::ident_and_suffix(i)?;
-        if command_kind(i.extra().cpu_kind.unwrap_or_default(), text.as_ref()) == Some(*self) {
+        let cpu = i.extra().cpu_kind.unwrap_or_default();
+        let (rest, (matched, command)) = super::with_identifier(i, |text| command_kind(cpu, text))?;
+        if command == Some(*self) {
             Ok((rest, matched))
         } else {
             err_nomatch(i)

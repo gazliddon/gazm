@@ -161,7 +161,7 @@ fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
         {
             return None;
         }
-        let base = get_text(sp).to_string();
+        let base = sp.extra().intern(crate::frontend::get_str(&sp));
         (
             rest,
             from_item_tspan(AstNodeKind::Label(LabelDefinition::Text(base)), sp),
@@ -709,7 +709,7 @@ pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
 /// sizer when widening a bare absolute).
 pub fn symbol_node(text: &str, sp: TSpan) -> Node {
     from_item_tspan(
-        AstNodeKind::Label(LabelDefinition::Text(text.to_string())),
+        AstNodeKind::Label(LabelDefinition::Text(sp.extra().intern(text))),
         sp,
     )
 }

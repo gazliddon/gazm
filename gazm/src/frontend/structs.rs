@@ -28,17 +28,17 @@ impl GazmParser {
             ms(opt(Self::parse_array_def)),
         ))(input)?;
 
-        let size = entry_type.to_size_item();
+        let size = entry_type.size_item_with(|text| entry_span.extra().intern(text));
 
         let children = [
             array.unwrap_or(Self::from_num_tspan(1, array_def_sp)),
-            from_item_tspan(AstNodeKind::Mul, array_def_sp),
             from_item_tspan(size, entry_span),
+            from_item_tspan(AstNodeKind::Mul, array_def_sp),
         ];
 
         let name = get_text(name).to_owned();
 
-        let expr = from_item_children_tspan(AstNodeKind::Expr, &children, entry_span);
+        let expr = from_item_children_tspan(AstNodeKind::PostFixExpr, &children, entry_span);
         let node = from_item_child_tspan(AstNodeKind::StructEntry(name), expr, input);
 
         Ok((rest, node))

@@ -2,12 +2,14 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
     assembler::Sizer,
     error::{
-        to_user_error, Diagnostic, DiagnosticBag, ErrorCollectorTrait, GResult, GazmErrorKind,
+        to_user_error, AstError, Diagnostic, DiagnosticBag, ErrorCollectorTrait, GResult,
+        GazmErrorKind,
     },
     frontend::{
         tokenize_async, tokenize_no_async, CpuSpecific, FrontEndError, FrontEndErrorKind, Node,
@@ -17,7 +19,7 @@ use crate::{
     lookup::LabelUsageAndDefintions,
     messages::status,
     opts::{BinReference, Opts},
-    semantic::{Ast, AstCtx, AstNodeId, AstNodeRef},
+    semantic::{Ast, AstCtx, AstNodeId, AstNodeRef, AstTree},
     status_err,
     vars::{Vars, VarsErrorKind},
 };
@@ -51,8 +53,8 @@ pub struct AsmOut {
     pub pc_symbol_id: Option<SymbolScopeId>,
     /// Direct page value
     pub direct_page: Option<u8>,
-    /// Symbol table
-    pub symbols: SymbolTree,
+    /// Shared with the lookup snapshot after assembly. Mutate via get_symbols_mut.
+    pub symbols: Arc<SymbolTree>,
     /// Errors collected so far
     pub errors: DiagnosticBag,
     /// The output binary
@@ -174,6 +176,7 @@ impl Assembler {
         // particularly important for LSP rebuilds, where editing one file
         // should not force every included file through the lexer again.
         new_ctx.token_store = tokens;
+        let cached_files = new_ctx.token_store.tokens.len();
         new_ctx.token_store.tokens.retain(|path, tokenized| {
             new_ctx
                 .source_file_loader
@@ -184,7 +187,11 @@ impl Assembler {
                 })
                 .unwrap_or(false)
         });
+        let changed = cached_files != new_ctx.token_store.tokens.len();
         *self = new_ctx;
+        if changed {
+            self.token_store.names.prune();
+        }
     }
 
     pub fn get_source_file_loader(&self) -> &SourceFileLoader {
@@ -263,7 +270,7 @@ impl Assembler {
     }
 
     pub fn get_symbols_mut(&mut self) -> &mut SymbolTree {
-        &mut self.asm_out.symbols
+        Arc::make_mut(&mut self.asm_out.symbols)
     }
 
     pub fn get_symbols(&self) -> &SymbolTree {
@@ -278,6 +285,23 @@ impl Assembler {
         self.get_source_file_loader().sources.get_source_info(pos)
     }
 
+    /// Diagnostics may use an enclosing span when generated text has no mapping.
+    /// Source maps must continue to use the exact position.
+    pub fn find_source_info(&self, node: AstNodeRef<'_>) -> Option<SourceInfo<'_>> {
+        std::iter::successors(Some(node), |n| n.parent())
+            .find_map(|n| self.get_source_info(&n.value().pos).ok())
+    }
+
+    pub(crate) fn ast_error(&self, tree: &AstTree, error: AstError) -> Diagnostic {
+        match tree
+            .get(error.node_id)
+            .and_then(|node| self.find_source_info(node))
+        {
+            Some(info) => Diagnostic::from_ast_error(error, &info),
+            None => Diagnostic::from_ast_error_missing_position(error),
+        }
+    }
+
     /// Resolve source information where failure indicates an internal
     /// compiler/source-map contract violation rather than bad assembly input.
     pub fn get_source_info_internal(&self, pos: &Position) -> GResult<SourceInfo<'_>> {
@@ -285,11 +309,7 @@ impl Assembler {
     }
 
     pub fn binary_error(&self, node: AstNodeRef, e: BinaryError) -> GazmErrorKind {
-        let message = e.to_string();
-        match self.get_source_info_internal(&node.value().pos) {
-            Ok(info) => crate::error::Diagnostic::from_text(message, &info, true).into(),
-            Err(error) => error,
-        }
+        self.make_user_error(e.to_string(), node, true).into()
     }
 
     pub fn binary_error_map<T>(
@@ -427,7 +447,7 @@ impl TryFrom<Opts> for AsmOut {
 impl AsmOut {
     /// Add in default symbols from build
     pub fn add_default_symbols(&mut self, opts: &Opts) {
-        let mut write = self.symbols.get_root_writer();
+        let mut write = Arc::make_mut(&mut self.symbols).get_root_writer();
         if let Err(error) = write.create_or_set_scope("gazm") {
             status_err!("Cannot create default gazm scope: {error}");
             return;
@@ -604,7 +624,7 @@ impl Assembler {
         })?;
 
         let lookup = status("Lookup", |_| {
-            LabelUsageAndDefintions::new(&ast_tree, &self.asm_out.symbols, docs)
+            LabelUsageAndDefintions::from_shared(&ast_tree, Arc::clone(&self.asm_out.symbols), docs)
         });
         self.asm_out.ast = Some(ast_tree);
         self.asm_out.lookup = Some(lookup);
@@ -752,7 +772,9 @@ impl Assembler {
         node: AstNodeRef,
         is_failure: bool,
     ) -> Diagnostic {
-        let info = self.get_source_info(&node.value().pos).unwrap();
-        Diagnostic::from_text(err, &info, is_failure)
+        match self.find_source_info(node) {
+            Some(info) => Diagnostic::from_text(err, &info, is_failure),
+            None => Diagnostic::without_position(err, is_failure),
+        }
     }
 }

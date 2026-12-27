@@ -12,6 +12,7 @@ use thin_vec::ThinVec;
 
 #[derive(Default, Clone, Debug)]
 pub struct TokenStore {
+    pub(crate) names: super::LabelNames,
     pub tokens: HashMap<PathBuf, TokenizeResult>,
 }
 
@@ -43,6 +44,7 @@ impl TokenStore {
     pub fn invalidate_tokens<P: AsRef<Path>>(&mut self, file: P) {
         if self.has_tokens(&file) {
             self.tokens.remove(file.as_ref());
+            self.names.prune();
         }
     }
 

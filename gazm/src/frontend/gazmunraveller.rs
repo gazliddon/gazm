@@ -6,6 +6,7 @@ use unraveler::Collection;
 
 #[derive(Copy, Clone, Debug)]
 pub struct ParseContext<'a> {
+    pub(crate) names: Option<&'a super::LabelNames>,
     pub source_file: &'a SourceFile,
     pub is_parsing_macro_def: bool,
     pub cpu_kind: Option<CpuKind>,
@@ -13,6 +14,13 @@ pub struct ParseContext<'a> {
 }
 
 impl<'a> ParseContext<'a> {
+    pub(crate) fn intern(&self, text: &str) -> std::sync::Arc<str> {
+        match self.names {
+            Some(names) => names.intern(text),
+            None => text.into(),
+        }
+    }
+
     pub fn get_pos(&self, input: TSpan) -> Position {
         if let Some((s, e)) = get_start_end_token(input) {
             return get_start_end_position(&s, &e);
@@ -71,6 +79,7 @@ pub fn make_tspan<'a>(
     let span = TSpan::from_slice(
         tokens,
         ParseContext {
+            names: None,
             source_file: sf,
             is_parsing_macro_def: false,
             opts,

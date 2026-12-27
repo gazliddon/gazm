@@ -146,7 +146,7 @@ pub fn size_node_internal(
                 let value = node
                     .children()
                     .nth(child)
-                    .and_then(|c| asm.eval_node(c, current_scope_id).ok());
+                    .and_then(|c| asm.try_eval_node(c, current_scope_id).ok());
                 let short = match value {
                     Some(v) => (v + 0x8000) < 0x10000, // signed 16 bits
                     None => false,                     // forward reference -> long

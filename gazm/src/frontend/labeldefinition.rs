@@ -1,10 +1,55 @@
 #![forbid(unused_imports)]
 use crate::gazmsymbols::SymbolScopeId;
+use std::{
+    collections::HashSet,
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, Mutex},
+};
+
+/// One spelling per project. Labels own a shared handle, so a cached tree
+/// or diagnostic can outlive the parser and the pool itself.
+#[derive(Default, Clone)]
+pub(crate) struct LabelNames(Arc<NamePool>);
+
+// Spread unrelated names over independent locks during parallel parsing.
+#[derive(Default)]
+struct NamePool {
+    hash: RandomState,
+    shards: [Mutex<HashSet<Arc<str>>>; 32],
+}
+
+impl std::fmt::Debug for LabelNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LabelNames").finish_non_exhaustive()
+    }
+}
+
+impl LabelNames {
+    pub(crate) fn intern(&self, text: &str) -> Arc<str> {
+        let index = self.0.hash.hash_one(text) as usize % self.0.shards.len();
+        let mut names = self.0.shards[index].lock().unwrap();
+        if let Some(name) = names.get(text) {
+            return Arc::clone(name);
+        }
+        let name: Arc<str> = Arc::from(text);
+        names.insert(Arc::clone(&name));
+        name
+    }
+
+    pub(crate) fn prune(&self) {
+        for shard in &self.0.shards {
+            shard
+                .lock()
+                .unwrap()
+                .retain(|name| Arc::strong_count(name) > 1);
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Hash, Clone)]
 pub enum LabelDefinition {
-    Text(String),
-    TextScoped(String),
+    Text(Arc<str>),
+    TextScoped(Arc<str>),
     Scoped(SymbolScopeId),
 }
 
@@ -24,21 +69,22 @@ impl LabelDefinition {
         }
     }
 
-    pub fn map_string<F>(&self, f: F) -> Self
+    pub fn map_string<F, S>(&self, f: F) -> Self
     where
-        F: FnOnce(&str) -> String,
+        F: FnOnce(&str) -> S,
+        S: Into<Arc<str>>,
     {
         use LabelDefinition::*;
         match self {
-            TextScoped(x) => LabelDefinition::TextScoped(f(x)),
-            Text(x) => LabelDefinition::Text(f(x)),
+            TextScoped(x) => LabelDefinition::TextScoped(f(x).into()),
+            Text(x) => LabelDefinition::Text(f(x).into()),
             Scoped(_) => self.clone(),
         }
     }
 
     pub fn as_string(&self) -> String {
         match self {
-            LabelDefinition::TextScoped(x) | LabelDefinition::Text(x) => x.clone(),
+            LabelDefinition::TextScoped(x) | LabelDefinition::Text(x) => x.to_string(),
             LabelDefinition::Scoped(x) => format!("{x:?}"),
         }
     }

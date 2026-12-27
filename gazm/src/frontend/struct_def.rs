@@ -31,6 +31,13 @@ impl FromStr for StructMemberType {
 
 impl StructMemberType {
     pub fn to_size_item(&self) -> AstNodeKind {
+        self.size_item_with(|text| text.into())
+    }
+
+    pub(crate) fn size_item_with(
+        &self,
+        intern: impl FnOnce(&str) -> std::sync::Arc<str>,
+    ) -> AstNodeKind {
         use AstNodeKind::*;
         use ParsedFrom::Expression;
         match self {
@@ -38,7 +45,7 @@ impl StructMemberType {
             Self::Word => Num(2, Expression),
             Self::DWord => Num(4, Expression),
             Self::QWord => Num(8, Expression),
-            Self::UserType(name) => Label(LabelDefinition::Text(format!("{name}.size"))),
+            Self::UserType(name) => Label(LabelDefinition::Text(intern(&format!("{name}.size")))),
         }
     }
 }

@@ -128,7 +128,7 @@ fn eval_internal(
             .map(Value::Int)
             .map_err(|_| EvalError::new(EvalErrorEnum::CotainsPcReference, n))?,
         Label(LabelDefinition::Text(name)) => get_sym_value(name)
-            .map_err(|_| EvalError::new(EvalErrorEnum::SymbolNotFoud(name.clone()), n))?,
+            .map_err(|_| EvalError::new(EvalErrorEnum::SymbolNotFoud(name.to_string()), n))?,
 
         Pc => {
             get_sym_value("*").map_err(|_| EvalError::new(EvalErrorEnum::CotainsPcReference, n))?
@@ -167,31 +167,22 @@ fn eval_internal(
             // `sizeof(StructName)` — total struct size in bytes. The
             // argument is a struct name, not a value: resolve it to a
             // scope (chain-first, top-level fallback) and read the size
-            // from the registry. A lone name parses as an Expr (postfix
-            // by eval time) wrapping the label.
+            // from the registry.
             if name == "sizeof" {
-                let arg = args[0];
-                let struct_name = match &arg.value().item {
-                    Label(LabelDefinition::Text(name)) => name.clone(),
-                    PostFixExpr => {
-                        match arg.first_child().map(|c| c.value().item.clone()).as_ref() {
-                            Some(Label(LabelDefinition::Text(name))) => name.clone(),
-                            _ => return Err(EvalError::new(EvalErrorEnum::ExpectedStructName, n)),
-                        }
-                    }
-                    _ => return Err(EvalError::new(EvalErrorEnum::ExpectedStructName, n)),
+                let Label(LabelDefinition::Text(struct_name)) = &args[0].value().item else {
+                    return Err(EvalError::new(EvalErrorEnum::ExpectedStructName, n));
                 };
                 let tree = symbols.syms();
                 let scope = crate::semantic::ast::find_visible_scope(
                     tree,
                     symbols.current_scope(),
-                    &struct_name,
+                    struct_name,
                 )
                 .ok_or_else(|| {
-                    EvalError::new(EvalErrorEnum::UnknownStruct(struct_name.clone()), n)
+                    EvalError::new(EvalErrorEnum::UnknownStruct(struct_name.to_string()), n)
                 })?;
                 let size = *struct_sizes.get(&scope).ok_or_else(|| {
-                    EvalError::new(EvalErrorEnum::UnknownStruct(struct_name.clone()), n)
+                    EvalError::new(EvalErrorEnum::UnknownStruct(struct_name.to_string()), n)
                 })?;
                 Value::Int(size as i64)
             } else {

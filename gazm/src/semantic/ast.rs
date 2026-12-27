@@ -1,13 +1,13 @@
 #![forbid(unused_imports)]
-use grl_eval::{to_postfix, GetPriority};
-use grl_sources::{Position, SourceErrorType, SourceInfo};
+use grl_eval::GetPriority;
+use grl_sources::Position;
 use std::collections::HashMap;
 use thin_vec::{thin_vec, ThinVec};
 
 use super::{EvalError, EvalErrorEnum};
 
 use crate::{
-    assembler::{Assembler, ScopeBuilder, ScopeTracker},
+    assembler::{Assembler, ScopeTracker},
     astformat::as_string,
     debug_mess,
     error::{AstError, Diagnostic, GResult, GazmErrorKind},
@@ -235,7 +235,6 @@ impl<'a> AstCtx<'a> {
             crate::messages::phase("inline_includes", || self.inline_includes())?;
             crate::messages::phase("gather_docs", || self.gather_docs())?;
             crate::messages::phase("create_scopes", || self.create_scopes())?;
-            crate::messages::phase("postfix_expressions", || self.postfix_expressions())?;
             crate::messages::phase("rename_locals", || self.rename_locals());
             crate::messages::phase("process_macros_definitions", || {
                 self.process_macros_definitions()
@@ -427,7 +426,7 @@ impl<'a> AstCtx<'a> {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
 
                     MacroCall(name) => {
-                        let syms = &mut self.ctx.asm_out.symbols;
+                        let syms = self.ctx.get_symbols_mut();
                         // Create a unique name for this macro application scope
                         let caller_scope_name = format!("%MACRO%_{name}_{i}");
 
@@ -515,102 +514,54 @@ impl<'a> AstCtx<'a> {
         })
     }
 
-    fn get_source_info_from_node_id(
-        &self,
-        id: AstNodeId,
-    ) -> Result<SourceInfo<'_>, SourceErrorType> {
-        let n = self.get_tree().get(id).unwrap();
-        self.ctx.sources().get_source_info(&n.value().pos)
-    }
-
     fn rename_locals(&mut self) {
         info("Renaming locals into globals", |_x| {
             use AstNodeKind::*;
             use LabelDefinition::*;
 
-            let mut label_scopes = ScopeBuilder::new();
-
-            let map_name = |last_global: &String, l: &LabelDefinition| -> LabelDefinition {
-                l.map_string(|name| format!("{last_global}/{name}"))
-            };
-
-            // Expand all local labels to have a scoped name
-            // and change all locals to globals
-            for v in self.get_tree_mut().values_mut() {
-                let fqn = label_scopes.get_current_fqn();
-
+            // A global replaces the preceding global, and a file boundary
+            // resets it. Reuse the prefix buffer for /global/local or /local.
+            let names = &self.ctx.token_store.names;
+            let mut prefix = String::new();
+            for v in self.ast_tree.as_mut().values_mut() {
+                let mut qualify = |label: &LabelDefinition| {
+                    label.map_string(|name| {
+                        let len = prefix.len();
+                        prefix.push('/');
+                        prefix.push_str(name);
+                        let qualified = names.intern(&prefix);
+                        prefix.truncate(len);
+                        qualified
+                    })
+                };
                 match &v.item {
                     AssignmentFromPc(Text(name)) => {
-                        label_scopes.pop();
-                        label_scopes.push_new(name);
+                        prefix.clear();
+                        prefix.push('/');
+                        prefix.push_str(name);
                     }
-
-                    LocalAssignmentFromPc(label) => {
-                        v.item = AssignmentFromPc(map_name(&fqn, label))
-                    }
-
-                    LocalAssignment(label) => v.item = Assignment(map_name(&fqn, label)),
-
-                    LocalLabel(label) => v.item = Label(map_name(&fqn, label)),
-
-                    TokenizedFile(..) => {
-                        label_scopes.pop();
-                    }
-
+                    LocalAssignmentFromPc(label) => v.item = AssignmentFromPc(qualify(label)),
+                    LocalAssignment(label) => v.item = Assignment(qualify(label)),
+                    LocalLabel(label) => v.item = Label(qualify(label)),
+                    TokenizedFile(..) => prefix.clear(),
                     _ => (),
-                };
+                }
             }
         });
     }
 
-    // Convert this node to from infix to postfix
-    fn node_to_postfix(&mut self, node_id: AstNodeId) -> Result<(), Diagnostic> {
-        let tree = self.get_tree();
-
-        let node = tree.get(node_id).expect("Can't fetch node id");
-        assert!(node.value().item.is_expr());
-
-        let args = node.children().map(Term::from).collect::<Vec<_>>();
-
-        let ret = to_postfix(&args).map_err(|s| {
-            let args: Vec<_> = args
-                .iter()
-                .map(|a| format!("{:?}", tree.get(a.node).unwrap().value().item))
-                .collect();
-            let msg = format!("\n{:?} {:?}\n {}", s, node.value(), args.join("\n"));
-            let msg = format!("Can't convert to postfix: {msg}");
-            self.node_error(msg, node_id, true)
-        })?;
-
-        self.get_tree_mut()
-            .reorder(node_id, ret.iter().map(|t| t.node));
-        self.get_tree_mut().value_mut(node_id).item = AstNodeKind::PostFixExpr;
-        Ok(())
-    }
-
-    fn postfix_expressions(&mut self) -> Result<(), Diagnostic> {
-        info("Converting expressions to poxtfix", |_| {
-            for id in iter_ids_recursive(self.get_tree().root()) {
-                if self.get_tree().get(id).unwrap().value().item.is_expr() {
-                    self.node_to_postfix(id)?
-                }
-            }
-            Ok(())
-        })
-    }
-
     fn convert_error(&self, e: AstError) -> Diagnostic {
-        let si = self.get_source_info_from_node_id(e.node_id).unwrap();
-        Diagnostic::from_ast_error(e, &si)
+        self.ctx.ast_error(self.get_tree(), e)
     }
 
     fn node_error<S>(&self, msg: S, id: AstNodeId, is_failure: bool) -> Diagnostic
     where
         S: Into<String>,
     {
-        let node = self.get_tree().get(id).unwrap();
-        let si = &self.get_source_info_from_node_id(node.id()).unwrap();
-        Diagnostic::from_text(msg, si, is_failure)
+        match self.get_tree().get(id) {
+            Some(node) => self.ctx.make_user_error(msg, node, is_failure),
+            None => Diagnostic::without_position(msg, is_failure),
+        }
     }
 
     fn eval_node(&self, id: AstNodeId, current_scope_id: u64) -> Result<i64, Diagnostic> {
@@ -656,9 +607,10 @@ impl<'a> AstCtx<'a> {
             let tree = self.get_tree();
 
             for id in iter_ids_recursive(tree.root()) {
-                let item = &self.get_tree().get(id).unwrap().value().item.clone();
+                let item = &self.get_tree().get(id).unwrap().value().item;
 
                 if let StructDef(name) = item {
+                    let name = name.clone();
                     let mut current = 0;
                     interesting_mess!("Generating symbols for {name}");
 
@@ -731,13 +683,15 @@ impl<'a> AstCtx<'a> {
         let scopes = self.get_root_scope_tracker();
 
         for node_id in iter_ids_recursive(self.get_tree().root()) {
-            let item = &self.get_tree().get(node_id).unwrap().value().item.clone();
+            let item = &self.ast_tree.as_ref().get(node_id).unwrap().value().item;
 
             if let Scope(scope) = item {
                 let id = if scope == "root" || scope.is_empty() {
                     self.ctx.asm_out.symbols.get_root_scope_id()
                 } else {
-                    self.get_writer(&scopes)
+                    self.ctx
+                        .get_symbols_mut()
+                        .get_writer(scopes.scope())
                         .create_or_set_scope(scope.as_str())
                         .map_err(|error| self.sym_to_user_error(error, node_id))?
                 };
@@ -750,7 +704,7 @@ impl<'a> AstCtx<'a> {
     }
 
     fn get_writer(&mut self, scopes: &ScopeTracker) -> SymbolTreeWriter<'_> {
-        self.ctx.asm_out.symbols.get_writer(scopes.scope())
+        self.ctx.get_symbols_mut().get_writer(scopes.scope())
     }
 
     fn get_reader(&self, scopes: &ScopeTracker) -> SymbolTreeReader<'_> {
@@ -928,7 +882,7 @@ impl<'a> AstCtx<'a> {
             if parent_is_import && id != tree_node.parent().unwrap().id() {
                 continue;
             }
-            let value = tree_node.value().clone();
+            let value = tree_node.value();
 
             match &value.item {
                 ScopeId(scope_id) => scopes.set_scope(*scope_id),
@@ -940,8 +894,9 @@ impl<'a> AstCtx<'a> {
                 // rebinds the symbol's value per iteration from the plan's
                 // bindings.
                 Repeat { index: Some(name) } | For { index: name } => {
-                    if let Err(diag) = self.create_symbol(name, *node_id, &scopes) {
-                        if self.get_reader(&scopes).get_symbol_info(name).is_err()
+                    let name = name.clone();
+                    if let Err(diag) = self.create_symbol(&name, *node_id, &scopes) {
+                        if self.get_reader(&scopes).get_symbol_info(&name).is_err()
                             && self.ctx.asm_out.errors.push(diag)
                         {
                             return Ok(());
@@ -1006,7 +961,7 @@ impl<'a> AstCtx<'a> {
                 let node = self.get_tree().get(mac_nodes).unwrap();
 
                 for node_id in get_ids_recursive(node).into_iter() {
-                    let value = self.get_tree().get(node_id).unwrap().value().clone();
+                    let value = self.get_tree().get(node_id).unwrap().value();
 
                     if let Label(LabelDefinition::TextScoped(name)) = &value.item {
                         // Macro bodies are detached from the tree; resolve
@@ -1038,37 +993,34 @@ impl<'a> AstCtx<'a> {
             let mut scopes = self.get_root_scope_tracker();
 
             for node_id in iter_ids_recursive(self.get_tree().root()) {
-                let value = self.get_tree().get(node_id).unwrap().value();
-                let item = &value.item.clone();
-
-                match item {
+                let value = self.ast_tree.as_ref().get(node_id).unwrap().value();
+                match &value.item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
 
-                    AssignmentFromPc(LabelDefinition::Text(name)) => {
-                        debug_mess!("Assignment from PC: {name}");
-                        match self.create_symbol(name, node_id, &scopes) {
+                    AssignmentFromPc(LabelDefinition::Text(name))
+                    | Assignment(LabelDefinition::Text(name)) => {
+                        let from_pc = matches!(value.item, AssignmentFromPc(_));
+                        debug_mess!(
+                            "Assignment{}: {name}",
+                            if from_pc { " from PC" } else { "" }
+                        );
+                        let result = self
+                            .ctx
+                            .get_symbols_mut()
+                            .get_writer(scopes.scope())
+                            .create_symbol(name);
+                        match result {
                             Ok(sym_id) => {
                                 self.ast_tree.alter_node(node_id, |ipos| {
-                                    ipos.item = AssignmentFromPc(sym_id.into());
+                                    ipos.item = if from_pc {
+                                        AssignmentFromPc(sym_id.into())
+                                    } else {
+                                        Assignment(sym_id.into())
+                                    };
                                 });
                             }
-                            Err(diag) => {
-                                if self.ctx.asm_out.errors.push(diag) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-
-                    Assignment(LabelDefinition::Text(name)) => {
-                        debug_mess!("Assignment: {name}");
-                        match self.create_symbol(name, node_id, &scopes) {
-                            Ok(sym_id) => {
-                                self.ast_tree.alter_node(node_id, |ipos| {
-                                    ipos.item = Assignment(sym_id.into());
-                                });
-                            }
-                            Err(diag) => {
+                            Err(error) => {
+                                let diag = self.sym_to_user_error(error, node_id);
                                 if self.ctx.asm_out.errors.push(diag) {
                                     return Ok(());
                                 }
@@ -1188,18 +1140,6 @@ impl<'a> AstCtx<'a> {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-#[derive(Debug, Clone, PartialEq)]
-struct Term {
-    node: AstNodeId,
-    priority: Option<usize>,
-}
-
-impl GetPriority for Term {
-    fn priority(&self) -> Option<usize> {
-        self.priority
-    }
-}
-
 pub fn to_priority(i: &AstNodeKind) -> Option<usize> {
     // Single source of truth is `GetPriority for AstNodeKind` in gazmeval;
     // keeping a second table here is how operator tables drift.
@@ -1242,21 +1182,9 @@ pub(crate) fn find_visible_scope(
 /// it names a struct, not a symbol, so label resolution must skip it
 /// (the evaluator resolves it to a scope instead).
 fn is_sizeof_arg(tree: &AstTree, node_id: AstNodeId) -> bool {
-    // The argument parses as an Expr (postfix by scope-label time), so
-    // the label sits under Call -> PostFixExpr -> Label.
-    tree.get(node_id)
-        .and_then(|n| n.parent())
-        .and_then(|p| p.parent())
-        .is_some_and(|gp| matches!(&gp.value().item, AstNodeKind::Call(name) if name == "sizeof"))
-}
-
-impl From<AstNodeRef<'_>> for Term {
-    fn from(node: AstNodeRef) -> Self {
-        Self {
-            node: node.id(),
-            priority: to_priority(&node.value().item),
-        }
-    }
+    tree.get(node_id).and_then(|n| n.parent()).is_some_and(
+        |parent| matches!(&parent.value().item, AstNodeKind::Call(name) if name == "sizeof"),
+    )
 }
 
 #[cfg(test)]
@@ -1271,6 +1199,43 @@ mod generic_tests {
 
         assert_eq!(ast.descendants().count(), 2);
         assert!(ast.find_node(|value| value == "child").is_some());
+    }
+
+    #[test]
+    fn local_spellings_are_shared_within_their_global_and_reset_at_file_boundaries() {
+        use super::{Assembler, AstCtx, AstNodeKind::*, ItemWithPos, LabelDefinition::Text};
+        use std::sync::Arc;
+
+        let item = |item| ItemWithPos {
+            item,
+            pos: Default::default(),
+        };
+        let mut tree = AstTree::new(item(AssignmentFromPc(Text("first".into()))));
+        let root = tree.root().id();
+        let local = || Text("loop".into());
+        tree.append(root, item(LocalAssignmentFromPc(local())));
+        tree.append(root, item(LocalLabel(local())));
+        tree.append(root, item(AssignmentFromPc(Text("second".into()))));
+        tree.append(root, item(LocalLabel(local())));
+        tree.append(root, item(TokenizedFile("file.asm".into(), None)));
+        tree.append(root, item(LocalLabel(local())));
+
+        let mut asm = Assembler::default();
+        let mut ctx = AstCtx::base(Ast::new(tree), &mut asm);
+        ctx.rename_locals();
+        let labels: Vec<_> = ctx
+            .get_tree()
+            .root()
+            .children()
+            .filter_map(|node| match &node.value().item {
+                Label(Text(name)) | AssignmentFromPc(Text(name)) => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert!(Arc::ptr_eq(labels[0], labels[1]));
+        assert_eq!(labels[0].as_ref(), "/first/loop");
+        assert_eq!(labels[3].as_ref(), "/second/loop");
+        assert_eq!(labels[4].as_ref(), "/loop");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::{
     cpu6800::frontend::lex_identifier as lex6800,
     cpu6809::frontend::lex_identifier as lex6809,
     cpukind::CpuKind,
-    frontend::{directives::directives_for, err_nomatch, get_str, get_text},
+    frontend::{directives::directives_for, err_nomatch, get_str},
 };
 
 use super::{CommandKind, PResult, TSpan, TokenKind};
@@ -66,7 +66,7 @@ pub fn command_kind(cpu: CpuKind, text: &str) -> Option<CommandKind> {
 pub fn keyword(kw: &str) -> impl FnMut(TSpan) -> PResult<TSpan> + '_ {
     move |input| {
         let (rest, matched) = kind(TokenKind::Identifier)(input)?;
-        if ascii_lowercase(get_str(&matched)) == kw {
+        if get_str(&matched).eq_ignore_ascii_case(kw) {
             Ok((rest, matched))
         } else {
             err_nomatch(input)
@@ -86,18 +86,42 @@ pub fn lex_identifier(c: CpuKind, text: &str) -> TokenKind {
 /// (MadMac `dc.w`, `move.l`) so classification and command matching see
 /// the full word. Returns (rest, span-of-the-word, lowercased text).
 pub fn ident_and_suffix(input: TSpan) -> PResult<(TSpan, String)> {
-    use unraveler::match_span as ms;
-    let (rest, matched) = kind(TokenKind::Identifier)(input)?;
-    let mut text = ascii_lowercase(get_str(&matched)).into_owned();
-    let mut rest = rest;
-    if let Ok((rest2, (_, txt))) = ms(super::get_label_string)(rest) {
-        let t = txt.to_ascii_lowercase();
-        if matches!(t.as_str(), ".b" | ".w" | ".l") {
-            text.push_str(&t);
-            rest = rest2;
+    with_identifier(input, str::to_owned)
+}
+
+/// Classify a word while its normalized spelling is borrowed. Only join
+/// MadMac suffixes that the parser actually consumes.
+pub(crate) fn with_identifier<T>(
+    input: TSpan,
+    classify: impl FnOnce(&str) -> T,
+) -> PResult<(TSpan, T)> {
+    let (mut rest, matched) = kind(TokenKind::Identifier)(input)?;
+    let text = get_str(&matched);
+    let suffix = match rest.first() {
+        Some(token) if matches!(token.kind, TokenKind::Label | TokenKind::Identifier) => {
+            match token.extra.get_text().as_bytes() {
+                [b'.', b'b' | b'B'] => ".b",
+                [b'.', b'w' | b'W'] => ".w",
+                [b'.', b'l' | b'L'] => ".l",
+                _ => "",
+            }
         }
+        _ => "",
+    };
+    if !suffix.is_empty() {
+        rest = rest.drop(1).expect("suffix token is present");
     }
-    Ok((rest, (matched, text)))
+
+    let value = if suffix.is_empty() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        classify(text)
+    } else {
+        // Ordinary mnemonics stay inline. Longer user labels remain valid.
+        let mut word = smallvec::SmallVec::<[u8; 32]>::from_slice(text.as_bytes());
+        word.make_ascii_lowercase();
+        word.extend_from_slice(suffix.as_bytes());
+        classify(std::str::from_utf8(&word).expect("ASCII folding preserves UTF-8"))
+    };
+    Ok((rest, (matched, value)))
 }
 
 /// Classify an identifier after the raw Logos pass. Directives come from
@@ -127,12 +151,40 @@ pub fn get_identifier(input: TSpan) -> PResult<TokenKind> {
 
     let c = input.extra().cpu_kind;
 
-    let (rest, (_matched, text)) = ident_and_suffix(input)?;
-    let kind = classify_identifier(c, text.as_ref());
+    let (rest, (_, kind)) = with_identifier(input, |text| classify_identifier(c, text))?;
 
     match kind {
         TokenKind::Command(command) => Ok((rest, Command(command))),
         TokenKind::Identifier | TokenKind::CpuOpcode(_) | TokenKind::Label => Ok((rest, kind)),
         _ => err_nomatch(input),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{create_source_file, make_tspan, to_tokens_no_comment};
+    use crate::opts::Opts;
+
+    #[test]
+    fn only_size_suffixes_are_consumed() {
+        let opts = Opts {
+            cpu: CpuKind::Cpu68000,
+            ..Default::default()
+        };
+        for (input, expected) in [("DC.B", "dc.b"), ("dc.W", "dc.w"), ("MoVe.L", "move.l")] {
+            let source = create_source_file(input);
+            let tokens = to_tokens_no_comment(&source);
+            let span = make_tspan(&tokens, &source, &opts);
+            let (rest, (_, text)) = ident_and_suffix(span).unwrap();
+            assert_eq!(text, expected);
+            assert!(rest.is_empty());
+        }
+        let source = create_source_file("LDA PaRaM");
+        let tokens = to_tokens_no_comment(&source);
+        let span = make_tspan(&tokens, &source, &opts);
+        let (rest, (_, text)) = ident_and_suffix(span).unwrap();
+        assert_eq!(text, "lda");
+        assert_eq!(rest.first().unwrap().extra.get_text(), "PaRaM");
     }
 }

@@ -21,6 +21,7 @@ use thiserror::Error;
 ////////////////////////////////////////////////////////////////////////////////
 #[derive(Debug, Clone)]
 pub struct TokenizeRequest {
+    pub(crate) names: super::LabelNames,
     pub source_file: SourceFile,
     pub requested_file: PathBuf,
     pub parent: Option<PathBuf>,
@@ -32,6 +33,7 @@ pub struct TokenizeRequest {
 impl TokenizeRequest {
     pub fn for_single_source_file(source_file: SourceFile, opts: &Opts) -> Self {
         Self {
+            names: Default::default(),
             requested_file: source_file.file.clone(),
             source_file,
             opts: opts.clone(),
@@ -144,7 +146,12 @@ impl TokenizeRequest {
             return (Node::new(item, position), errors);
         }
 
-        let mut span = make_tspan(&tokens, &self.source_file, &self.opts);
+        let mut span = make_tspan(&tokens, &self.source_file, &self.opts).lift_extra(|extra| {
+            super::ParseContext {
+                names: Some(&self.names),
+                ..extra
+            }
+        });
 
         let result = GazmParser::parse_all_with_resume(span);
 
@@ -174,6 +181,53 @@ mod tests {
     use super::*;
     use crate::frontend::FrontEndErrorKind;
     use grl_sources::{AsmSource, SourceFile};
+
+    #[test]
+    fn parallel_files_and_cached_trees_share_label_spellings() {
+        use crate::frontend::{LabelDefinition, TokenStore};
+        use std::sync::Arc;
+
+        let mut store = TokenStore::new();
+        let parse = |file: &str| {
+            let source = SourceFile::new(
+                file,
+                "    jmp player_x\n    jmp player_x\n",
+                AsmSource::FromStr,
+            );
+            let mut request = TokenizeRequest::for_single_source_file(source, &Opts::default());
+            request.names = store.names.clone();
+            let result = request.to_result();
+            assert!(!result.has_errors());
+            result
+        };
+        let (a, b) = rayon::join(|| parse("a.asm"), || parse("b.asm"));
+        let labels = |file: &TokenizeResult| {
+            file.node
+                .iter()
+                .filter_map(|n| match &n.node.item {
+                    AstNodeKind::Label(LabelDefinition::Text(name)) => Some(Arc::clone(name)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = labels(&a);
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(&first[0], &first[1]));
+        assert!(Arc::ptr_eq(&first[0], &labels(&b)[0]));
+        assert_ne!(first[0], store.names.intern("PLAYER_X"));
+        let weak = Arc::downgrade(&first[0]);
+        drop(first);
+        store.add_tokens(a);
+        store.add_tokens(b);
+        store.invalidate_tokens("a.asm");
+        let remaining = store.get_tokens("b.asm").unwrap();
+        assert!(Arc::ptr_eq(
+            &labels(remaining)[0],
+            &store.names.intern("player_x")
+        ));
+        store.invalidate_tokens("b.asm");
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn lexer_failures_are_reported_with_source_positions() {
@@ -294,6 +348,7 @@ impl Assembler {
 
         let toke_req = TokenizeRequest {
             source_file: sf.clone(),
+            names: self.token_store.names.clone(),
             requested_file: requested_file.as_ref().to_path_buf(),
             parent,
             opts: self.opts.clone(),

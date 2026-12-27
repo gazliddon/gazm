@@ -260,7 +260,7 @@ impl AstNodeKind {
     }
 
     pub fn is_expr(&self) -> bool {
-        matches!(self, Self::Expr | Self::BracketedExpr)
+        matches!(self, Self::Expr | Self::BracketedExpr | Self::PostFixExpr)
     }
     pub fn is_number(&self) -> bool {
         matches!(self, Self::Num(..) | Self::Fnum(..))
@@ -268,7 +268,7 @@ impl AstNodeKind {
 
     /// Binary operators: precedence and operator identity in one table,
     /// so the precedence rules and the evaluator semantics can never
-    /// drift apart. A future operator is added here once; `GetPriority`
+    /// drift apart. A future operator is added here once; the parser
     /// and the postfix evaluator both consume this. The integer and
     /// float `apply` semantics live in the evaluator, keyed by
     /// `BinaryOp`.

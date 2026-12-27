@@ -155,22 +155,10 @@ pub fn size_node_internal(
             let instruction = crate::cpu6809::assembler::ISA_DBASE.get_by_id(*ins);
             match amode {
                 AddrModeParseType::Extended(false) => {
-                    // If there is a direct page set AND
-                    // I can evaluate the arg AND
-                    // the instruction supports DIRECT addressing (phew)
-                    // I can changing this to a direct page mode instruction
-                    // !!!! and it wasn't forced (need someway to propogate this from parse)
-
                     let mut size = instruction.size;
-                    let node = sizer.get_node(id);
-                    let value = asm
-                        .eval_first_arg(node, current_scope_id)
-                        .ok()
-                        .map(|(v, _)| v);
-
-                    if let Some(new_size) = crate::assembler::try_direct_page(
+                    if let Some(new_size) = crate::assembler::try_direct_page_lazy(
                         asm.asm_out.direct_page,
-                        value,
+                        || asm.try_eval_first_arg(node, current_scope_id),
                         || {
                             get_opcode_info(*ins)
                                 .and_then(|i_type| i_type.get_instruction(&AddrModeEnum::Direct))

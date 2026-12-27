@@ -128,9 +128,8 @@ pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &InstructionInfo)> {
     use TokenKind::{CpuOpcode, Identifier};
     let (rest, (sp, matched)) = ms(alt((CpuOpcode(CpuKind::Cpu6809), Identifier)))(input)?;
-    let text = crate::frontend::get_text(matched);
     let info = ISA_DBASE
-        .get_opcode(text.as_str())
+        .get_opcode(crate::frontend::get_str(&matched))
         .ok_or(err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }

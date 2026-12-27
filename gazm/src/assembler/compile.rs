@@ -6,7 +6,7 @@ use super::{binary::BinaryError, plan::PlanEntry, Assembler};
 use crate::frontend::{AstNodeKind, AstNodeKindDiscriminants};
 use crate::{
     debug_mess,
-    error::{Diagnostic, GResult, GazmErrorKind},
+    error::{GResult, GazmErrorKind},
     info_mess,
     semantic::{Ast, AstNodeId, AstNodeRef},
 };
@@ -85,14 +85,9 @@ impl<'a> Compiler<'a> {
                 let ret = asm.eval_macro_args(current_scope_id, node);
 
                 if !ret {
-                    let pos = &node.value().pos;
-                    let si = asm.get_source_info(pos).unwrap();
-                    return Err(Diagnostic::from_text(
-                        "Couldn't evaluate all macro args",
-                        &si,
-                        true,
-                    )
-                    .into());
+                    return Err(asm
+                        .make_user_error("Couldn't evaluate all macro args", node, true)
+                        .into());
                 }
             }
 
@@ -266,10 +261,7 @@ impl<'a> Compiler<'a> {
         id: AstNodeId,
         e: BinaryError,
     ) -> GazmErrorKind {
-        let n = self.get_node(id);
-        let info = &asm.get_source_info(&n.value().pos).unwrap();
-        let msg = e.to_string();
-        Diagnostic::from_text(msg, info, true).into()
+        asm.binary_error(self.get_node(id), e)
     }
 
     pub fn binary_error_map<T>(

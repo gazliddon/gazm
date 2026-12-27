@@ -986,6 +986,23 @@ CONT:       nop
     }
 
     #[test]
+    fn mixed_case_keywords_and_opcodes_preserve_label_case() {
+        let src = r#"
+            Value: EqU $12
+            value: eQu $34
+            VeryLongIdentifierThatExceedsTheInlineBuffer: EQU $56
+            OrG $1000
+            LdA #Value
+            lDb #value
+            FcB VeryLongIdentifierThatExceedsTheInlineBuffer
+        "#;
+        assert_eq!(
+            assemble_bytes("mixed_case_labels", src, 0x1000, 5),
+            vec![0x86, 0x12, 0xc6, 0x34, 0x56]
+        );
+    }
+
+    #[test]
     fn command_words_can_be_labels_and_symbols() {
         let src = r#"
             FDB: equ $1234
@@ -1104,6 +1121,26 @@ CONT:       nop
             assemble_bytes("if_keywords_symbols", src, 0x1000, 1),
             vec![6]
         );
+    }
+
+    #[test]
+    fn postfix_preserves_precedence_grouping_and_left_associativity() {
+        let src = r#"
+            org $1000
+            fcb 20 - 2 * 3 * 2, 20 - (2 * 3 * 2), (20 - 2) * 3 * 2
+            fcb 20 - 3 - 2, 24 / 4 / 2, (7), 1 | 2 & 3 + 4 * 2
+            fcb 2 * (3 + 4), max(1 + 2, 4 * 2), 5 + -2
+        "#;
+        assert_eq!(
+            assemble_bytes("postfix_precedence", src, 0x1000, 10),
+            vec![8, 8, 108, 15, 3, 7, 3, 14, 8, 3]
+        );
+    }
+
+    #[test]
+    fn lone_operator_is_rejected_during_parsing() {
+        let result = assemble_error("lone_operator", "    org $1000\n    fcb +\n");
+        assert!(result.starts_with("Err("), "{result}");
     }
 
     #[test]

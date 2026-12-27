@@ -1,10 +1,10 @@
 #![forbid(unused_imports)]
 
 use crate::{
-    error::{Diagnostic, GResult},
+    error::GResult,
     frontend::AstNodeKind::*,
     gazmsymbols::SymbolInfo,
-    semantic::{eval, Ast, AstNodeId, AstNodeRef, EvalErrorEnum},
+    semantic::{eval, Ast, AstNodeId, AstNodeRef, EvalError, EvalErrorEnum},
 };
 
 use super::Assembler;
@@ -46,10 +46,9 @@ impl Assembler {
                     // Symbol exists but has no value
                     Ok(SymbolInfo { value: None, .. }) => {
                         // Try and evaluate the node
-                        if let Ok(value) = self.eval_node(arg_value, eval_scope_id) {
+                        if let Ok(value) = self.try_eval_node(arg_value, eval_scope_id) {
                             // Success, add the symbol!
-                            self.asm_out
-                                .symbols
+                            self.get_symbols_mut()
                                 .set_symbol_for_id(*symbol_id, value)
                                 .expect("Unexpected failure to add macro param symbol");
                             args_evaled += 1;
@@ -73,35 +72,39 @@ impl Assembler {
         node.children().map(|n| n.id()).collect()
     }
 
-    pub fn eval_node(&self, node: AstNodeRef, current_scope_id: u64) -> GResult<i64> {
-        // The source map may not cover the position (the JRISC macro
-        // preprocessor rewrites the source text, so error positions can
-        // land past the end of the on-disk file); degrade to a
-        // position-less diagnostic rather than panicking.
-        let info = self.get_source_info(&node.value().pos).ok();
+    /// Evaluate without constructing a diagnostic. Sizing may encounter
+    /// forward references that will resolve during emission.
+    pub(crate) fn try_eval_node(
+        &self,
+        node: AstNodeRef,
+        current_scope_id: u64,
+    ) -> Result<i64, EvalError> {
         let reader = self.asm_out.symbols.get_reader(current_scope_id);
+        eval(&reader, &self.asm_out.struct_sizes, node)
+    }
 
-        eval(&reader, &self.asm_out.struct_sizes, node).map_err(|err| {
-            let e = match &err.source {
-                EvalErrorEnum::SymbolNotFoud(name) => {
+    pub(crate) fn try_eval_first_arg(
+        &self,
+        node: AstNodeRef,
+        current_scope_id: u64,
+    ) -> Option<i64> {
+        self.try_eval_node(node.first_child()?, current_scope_id)
+            .ok()
+    }
+
+    pub fn eval_node(&self, node: AstNodeRef, current_scope_id: u64) -> GResult<i64> {
+        self.try_eval_node(node, current_scope_id)
+            .map_err(|mut err| {
+                if let EvalErrorEnum::SymbolNotFoud(name) = &mut err.source {
                     let scope = self
                         .get_symbols()
                         .get_fqn_from_id(current_scope_id)
                         .unwrap_or_default();
-                    let mut err = err.clone();
-                    err.source = EvalErrorEnum::SymbolNotFoud(format!("{scope}::{name}"));
-                    match &info {
-                        Some(info) => Diagnostic::from_ast_error(err.into(), info),
-                        None => Diagnostic::from_ast_error_missing_position(err.into()),
-                    }
+                    *name = format!("{scope}::{name}");
                 }
-                _ => match &info {
-                    Some(info) => Diagnostic::from_ast_error(err.into(), info),
-                    None => Diagnostic::from_ast_error_missing_position(err.into()),
-                },
-            };
-            e.into()
-        })
+
+                self.ast_error(node.tree(), err.into()).into()
+            })
     }
 
     pub fn eval_first_arg_n<'a>(
@@ -150,5 +153,69 @@ impl Assembler {
             .take(n)
             .map(|node| self.eval_node(node, current_scope_id))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        error::GazmErrorKind,
+        frontend::ParsedFrom,
+        semantic::{AstTree, ItemWithPos},
+    };
+    use grl_sources::{AsmSource, Position};
+
+    #[test]
+    fn evaluation_errors_keep_the_source_path_or_fall_back_for_unmapped_text() {
+        let mut asm = Assembler::default();
+        let id = asm.sources_mut().add_source_file("test.asm", "1.5");
+        let scope = asm.get_symbols().get_root_scope_id();
+        let evaluate = |range| {
+            let tree = AstTree::new(ItemWithPos {
+                item: Fnum(1.5, ParsedFrom::Expression),
+                pos: Position::new(0, 0, range, AsmSource::FileId(id)),
+            });
+            let Err(GazmErrorKind::Diagnostic(diagnostic)) = asm.eval_node(tree.root(), scope)
+            else {
+                panic!("expected a diagnostic for an unconverted float");
+            };
+            diagnostic
+        };
+        let mapped = evaluate(0..3);
+        assert_eq!(
+            mapped.file,
+            asm.sources().get_source_file_from_id(id).unwrap().file
+        );
+        assert_eq!(mapped.position.range(), 0..3);
+
+        let unmapped = evaluate(50..53);
+        assert_eq!(unmapped.file, std::path::Path::new("<unknown>"));
+        assert_eq!(unmapped.message, mapped.message);
+    }
+
+    #[test]
+    fn diagnostics_use_the_nearest_mapped_ancestor_without_changing_exact_lookups() {
+        let mut asm = Assembler::default();
+        let id = asm.sources_mut().add_source_file("test.asm", "1.5 + 2");
+        let item = |range: std::ops::Range<usize>| ItemWithPos {
+            item: Fnum(1.5, ParsedFrom::Expression),
+            pos: Position::new(0, range.start, range, AsmSource::FileId(id)),
+        };
+        let mut tree = AstTree::new(item(0..7));
+        let parent = tree.append(tree.root().id(), item(0..3));
+        let generated = tree.append(parent, item(50..53));
+        let leaf = tree.append(generated, item(60..63));
+        let node = tree.get(leaf).unwrap();
+        assert!(asm.get_source_info(&node.value().pos).is_err());
+        let scope = asm.get_symbols().get_root_scope_id();
+        let Err(GazmErrorKind::Diagnostic(diagnostic)) = asm.eval_node(node, scope) else {
+            panic!("expected a diagnostic for an unconverted float");
+        };
+        assert_eq!(diagnostic.position.range(), 0..3);
+        assert_eq!(
+            diagnostic.file,
+            asm.sources().get_source_file_from_id(id).unwrap().file
+        );
     }
 }

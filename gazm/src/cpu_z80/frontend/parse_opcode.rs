@@ -237,9 +237,8 @@ fn pick_row<'a>(rows: &'a [Instruction], parts: &[Part]) -> Option<&'a Instructi
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &'static InstructionInfo)> {
     use TokenKind::{CpuOpcode, Identifier};
     let (rest, (sp, matched)) = ms(alt((CpuOpcode(CpuKind::CpuZ80), Identifier)))(input)?;
-    let text = ascii_lowercase(&get_text(matched)).into_owned();
     let info = ISA_DBASE
-        .get_info(&text.to_ascii_uppercase())
+        .get_info(crate::frontend::get_str(&matched))
         .ok_or_else(|| {
             crate::frontend::FrontEndError::error(
                 input,

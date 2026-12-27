@@ -33,7 +33,7 @@ pub fn size_node_internal(
 fn eval_child(asm: &mut Assembler, node: AstNodeRef, scope: u64, child: &mut usize) -> Option<i64> {
     let c = node.children().nth(*child)?;
     *child += 1;
-    asm.eval_node(c, scope).ok()
+    asm.try_eval_node(c, scope).ok()
 }
 
 /// Resolve a register operand to a number; `what` describes the operand

@@ -35,20 +35,10 @@ pub fn size_node_internal(
             let forced_extended = *amode == AddrModeParseType::Extended(true);
 
             if ins_info.addr_mode == AddrModeEnum::Extended && !forced_extended {
-                // Is this extend addressing and we support direct?
-                // If see evaluate the operand and see if the result is
-                // in the first page
-                // If it is we can do direct addressing
-
                 let node = sizer.get_node(id);
-                let value = asm
-                    .eval_first_arg(node, current_scope_id)
-                    .ok()
-                    .map(|(v, _)| v);
-
-                if let Some(new_size) = crate::assembler::try_direct_page(
+                if let Some(new_size) = crate::assembler::try_direct_page_lazy(
                     Some(0),
-                    value,
+                    || asm.try_eval_first_arg(node, current_scope_id),
                     || {
                         DBASE
                             .get_instruction_info_from_opcode(opcode_id.0)

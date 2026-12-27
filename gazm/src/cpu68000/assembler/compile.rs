@@ -22,7 +22,7 @@ fn ea_bits(ea: &Ea68000) -> u16 {
 fn eval_child(asm: &mut Assembler, node: AstNodeRef, scope: u64, child: &mut usize) -> Option<i64> {
     let c = node.children().nth(*child)?;
     *child += 1;
-    asm.eval_node(c, scope).ok()
+    asm.try_eval_node(c, scope).ok()
 }
 
 /// 68000 branch displacement: target - (pc + 2). Range errors honour

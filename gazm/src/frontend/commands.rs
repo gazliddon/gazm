@@ -394,7 +394,9 @@ impl GazmParser {
                     let sym_name = get_str(&sym_span);
                     let full_name = format!("{prefix}{sym_name}");
                     let node = from_item_tspan(
-                        AstNodeKind::Label(LabelDefinition::TextScoped(full_name)),
+                        AstNodeKind::Label(LabelDefinition::TextScoped(
+                            sym_span.extra().intern(&full_name),
+                        )),
                         sym_span,
                     );
                     nodes.push(node);
@@ -418,7 +420,7 @@ impl GazmParser {
         // Case 3: Standard single scoped label / FqnIdentifier / label
         if let Ok((rest, sp)) = FqnIdentifier.parse(input) {
             let node = from_item_tspan(
-                AstNodeKind::Label(LabelDefinition::TextScoped(get_text(sp))),
+                AstNodeKind::Label(LabelDefinition::TextScoped(sp.extra().intern(get_str(&sp)))),
                 sp,
             );
             return Ok((rest, vec![node]));
@@ -438,7 +440,9 @@ impl GazmParser {
                         .take(input.length() - curr.drop(1).unwrap().length())
                         .unwrap_or(sym_span);
                     let node = from_item_tspan(
-                        AstNodeKind::Label(LabelDefinition::TextScoped(full_name)),
+                        AstNodeKind::Label(LabelDefinition::TextScoped(
+                            sym_span.extra().intern(&full_name),
+                        )),
                         span,
                     );
                     return Ok((curr.drop(1).unwrap(), vec![node]));

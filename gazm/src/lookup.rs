@@ -1,5 +1,5 @@
 #![forbid(unused_imports)]
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     frontend::{AstNodeKind, LabelDefinition},
@@ -12,22 +12,32 @@ use grl_sources::Position;
 #[derive(Clone, Debug)]
 pub struct LabelUsageAndDefintions {
     reference_pos_and_id: Vec<(Position, SymbolScopeId)>,
-    pub symbols: SymbolTree,
+    pub symbols: Arc<SymbolTree>,
     symbol_id_to_definition_pos: HashMap<SymbolScopeId, Position>,
     pos_node_id: Vec<(Position, AstNodeId)>,
-    // tree: AstTree,
     docs: HashMap<AstNodeId, String>,
 }
 
 impl LabelUsageAndDefintions {
-    pub fn new(tree: &Ast, _syms: &SymbolTree, docs: HashMap<AstNodeId, String>) -> Self {
+    pub fn new(tree: &Ast, symbols: &SymbolTree, docs: HashMap<AstNodeId, String>) -> Self {
+        Self::from_shared(tree, Arc::new(symbols.clone()), docs)
+    }
+
+    pub(crate) fn from_shared(
+        tree: &Ast,
+        symbols: Arc<SymbolTree>,
+        docs: HashMap<AstNodeId, String>,
+    ) -> Self {
         use AstNodeKind::*;
 
         let mut reference_pos_and_id: Vec<(Position, SymbolScopeId)> = vec![];
         let mut symbol_id_to_definition: HashMap<SymbolScopeId, Position> = HashMap::new();
 
+        // The arena count includes detached nodes, so it bounds the reachable count.
+        let mut pos_node_id = Vec::with_capacity(tree.as_ref().nodes().len());
         for n in iter_refs_recursive(tree.as_ref().root()) {
             let v = n.value();
+            pos_node_id.push((v.pos, n.id()));
 
             match &v.item {
                 Label(LabelDefinition::Scoped(id)) | LocalLabel(LabelDefinition::Scoped(id)) => {
@@ -44,17 +54,12 @@ impl LabelUsageAndDefintions {
             }
         }
 
-        // Create a list of position -> node id
-        // sorted by length, smallest first
-        // smallest will be the enclosing span
-        let mut pos_node_id: Vec<_> = iter_refs_recursive(tree.as_ref().root())
-            .map(|n| (n.value().pos, n.id()))
-            .collect();
+        // Keep traversal order for equally sized spans.
         pos_node_id.sort_by_key(|(a, _)| a.range().len());
 
         Self {
             reference_pos_and_id,
-            symbols: _syms.clone(),
+            symbols,
             symbol_id_to_definition_pos: symbol_id_to_definition,
             pos_node_id,
             docs,
@@ -164,5 +169,48 @@ impl LabelUsageAndDefintions {
                     .ok()
                     .map(|info| (info.name().to_owned(), *position))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{assembler::Assembler, opts::Opts};
+
+    #[test]
+    fn lookup_shares_symbols_until_the_assembler_mutates_them() {
+        let path = std::env::temp_dir().join(format!("gazm_lookup_{}.gazm", std::process::id()));
+        std::fs::write(&path, "    org $1000\nstart:\n    jmp start\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            project_file: path.clone(),
+            assemble_dir: Some(std::env::temp_dir()),
+            ..Default::default()
+        })
+        .unwrap();
+        let result = asm.assemble();
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+
+        let lookup = asm.asm_out.lookup.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&asm.asm_out.symbols, &lookup.symbols));
+        let (_, reference) = lookup
+            .references()
+            .find(|(name, _)| name == "start")
+            .unwrap();
+        let id = lookup.find_symbol_referenced_at_pos(&reference).unwrap();
+        assert_eq!(lookup.find_definition(id).unwrap().line(), 1);
+        assert!(lookup.find_node_from_pos(&reference).is_some());
+
+        asm.get_symbols_mut()
+            .get_root_writer()
+            .create_symbol("later")
+            .unwrap();
+        let snapshot = &asm.asm_out.lookup.as_ref().unwrap().symbols;
+        assert!(snapshot.get_root_reader().get_symbol_info("later").is_err());
+        assert!(asm
+            .get_symbols()
+            .get_root_reader()
+            .get_symbol_info("later")
+            .is_ok());
     }
 }

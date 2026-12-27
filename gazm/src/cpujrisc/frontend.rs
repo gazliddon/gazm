@@ -148,7 +148,9 @@ fn paren_operand<'a>(
     {
         let (rest, (sp, _)) = ms(get_label_string)(rest).ok()?;
         let node = from_item_tspan(
-            AstNodeKind::Label(crate::frontend::LabelDefinition::Text(get_text(sp))),
+            AstNodeKind::Label(crate::frontend::LabelDefinition::Text(
+                sp.extra().intern(crate::frontend::get_str(&sp)),
+            )),
             sp,
         );
         children.push(node);
@@ -385,7 +387,9 @@ pub fn parse_reg_equate(input: TSpan) -> PResult<Node> {
 /// assembler when resolving an absolute).
 pub fn symbol_node(text: &str, sp: TSpan) -> Node {
     from_item_tspan(
-        AstNodeKind::Label(crate::frontend::LabelDefinition::Text(text.to_string())),
+        AstNodeKind::Label(crate::frontend::LabelDefinition::Text(
+            sp.extra().intern(text),
+        )),
         sp,
     )
 }

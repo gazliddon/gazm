@@ -224,7 +224,7 @@ impl UserErrorData {
             message: ErrorMessage::Plain(message.to_owned()),
             pos: si.pos,
             line: si.line_str.to_string(),
-            file: si.file.clone(),
+            file: si.file().to_path_buf(),
             failure,
         }
     }
@@ -234,7 +234,7 @@ impl UserErrorData {
             message: ErrorMessage::Markdown(short.to_owned(), full_text.to_owned()),
             pos: si.pos,
             line: si.line_str.to_string(),
-            file: si.file.clone(),
+            file: si.file().to_path_buf(),
             failure,
         }
     }
@@ -247,19 +247,24 @@ impl UserErrorData {
     }
 
     pub fn from_front_end_error(err: &FrontEndError, sources: &SourceFiles) -> Self {
-        let pos = &err.position;
-        let si = sources.get_source_info(pos).unwrap();
-        let failure = false;
-        let message = err.to_string();
-        Self::new(&message, failure, &si)
+        Self::at_position(err.to_string(), false, &err.position, sources)
     }
 
     pub fn from_parse_error(err: &ParseError, sources: &SourceFiles) -> Self {
-        let pos = &err.pos;
-        let si = sources.get_source_info(pos).unwrap();
-        let failure = err.failure;
-        let message = &err.message();
-        Self::new(message, failure, &si)
+        Self::at_position(err.message(), err.failure, &err.pos, sources)
+    }
+
+    fn at_position(message: String, failure: bool, pos: &Position, sources: &SourceFiles) -> Self {
+        match sources.get_source_info(pos) {
+            Ok(info) => Self::new(&message, failure, &info),
+            Err(_) => Self {
+                message: ErrorMessage::Plain(message),
+                pos: Position::default(),
+                line: String::new(),
+                file: "<unknown>".into(),
+                failure,
+            },
+        }
     }
 
     pub fn print_pretty(&self, _verbose_errors: bool) {
@@ -716,13 +721,20 @@ impl Diagnostic {
     /// the source map (e.g. JRISC macro-expanded text). Uses a synthetic
     /// zero position so the error can still be shown.
     pub fn from_ast_error_missing_position(error: AstError) -> Self {
+        Self::without_position(
+            error.message.unwrap_or_else(|| "Error".to_string()),
+            error.failure,
+        )
+    }
+
+    pub(crate) fn without_position(message: impl Into<String>, failure: bool) -> Self {
         Self {
-            severity: if error.failure {
+            severity: if failure {
                 DiagnosticSeverity::Fatal
             } else {
                 DiagnosticSeverity::Error
             },
-            message: error.message.unwrap_or_else(|| "Error".to_string()),
+            message: message.into(),
             code: None,
             help: None,
             position: Position::new(0, 0, 0..0, AsmSource::FileId(0)),
@@ -741,7 +753,7 @@ impl Diagnostic {
             code: None,
             help: None,
             position: info.pos,
-            file: info.file.clone(),
+            file: info.file().to_path_buf(),
         }
     }
 

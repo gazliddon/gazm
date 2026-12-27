@@ -176,6 +176,10 @@ impl<'a, T> NodeRef<'a, T> {
         &self.tree.links[self.id.index()]
     }
 
+    pub(crate) fn tree(self) -> &'a IndexedTree<T> {
+        self.tree
+    }
+
     pub fn id(self) -> NodeId {
         self.id
     }

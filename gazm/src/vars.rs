@@ -2,6 +2,7 @@
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use thiserror::Error;
 
@@ -58,10 +59,12 @@ impl Vars {
             (x[0..x.len() - 1]).to_string()
         };
 
-        let regex = Regex::new(r"\$\(()[^\)]*\)").unwrap();
+        static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\$\(()[^\)]*\)").expect("valid variable reference pattern")
+        });
 
         let mut expanded = HashSet::new();
-        let to_expand_names: Vec<String> = regex
+        let to_expand_names: Vec<String> = VARIABLE
             .find_iter(&ret)
             .map(strip_it)
             .filter(|name| expanded.insert(name.clone()))

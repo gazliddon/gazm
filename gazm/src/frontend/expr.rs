@@ -3,8 +3,8 @@
 use unraveler::{alt, many0, match_span as ms, pair, sep_list, sep_list0, Parser};
 
 use super::{
-    concat, from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser,
-    Node, PResult, TSpan,
+    from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser, Node,
+    PResult, TSpan,
     TokenKind::{self, *},
 };
 
@@ -34,8 +34,8 @@ impl GazmParser {
 
     fn parse_bracketed_expr(input: TSpan) -> PResult<Node> {
         let (rest, (sp, mut matched)) = ms(parse_bracketed(parse_expr))(input)?;
-        matched.item = AstNodeKind::BracketedExpr;
-        Ok((rest, Self::with_tspan(matched, sp)))
+        matched.ctx = super::to_pos(sp);
+        Ok((rest, matched))
     }
 
     /// A compile-time function call: a plain identifier followed by a
@@ -96,65 +96,33 @@ impl GazmParser {
 }
 
 pub fn parse_expr(input: TSpan) -> PResult<Node> {
-    let (rest, (sp, (term, vs))) = ms(pair(
+    let (rest, (sp, (term, pairs))) = ms(pair(
         GazmParser::parse_term,
         many0(GazmParser::parse_op_term),
     ))(input)?;
 
-    if vs.is_empty() && term.item.is_number() {
-        Ok((rest, term))
-    } else {
-        let vs = vs.into_iter().flat_map(|(o, t)| [o, t]);
-        let node = from_item_children_tspan(AstNodeKind::Expr, &concat((term, vs)), sp);
-        Ok((rest, node))
+    if pairs.is_empty() {
+        return Ok((rest, term));
     }
-}
 
-#[allow(unused_imports)]
-#[cfg(test)]
-mod test {
-    // use crate::frontend::*;
-    // use crate::opts::Opts;
-    // use item::{
-    //     AstNodeKind::{self, *},
-    //     ParsedFrom::*,
-    // };
-    // use unraveler::Collection;
-
-    // #[test]
-    // fn test_expr() {
-    //     use AstNodeKind::*;
-    //     let test = [
-    //         ("3", Num(3, Decimal), vec![]),
-    //         (
-    //             "3 * 4 + 0x1 + (10  + 4)",
-    //             AstNodeKind::Expr,
-    //             vec![
-    //                 Num(3, Decimal),
-    //                 Mul,
-    //                 Num(4, Decimal),
-    //                 Add,
-    //                 Num(1, Hexadecimal),
-    //                 Add,
-    //                 BracketedExpr,
-    //             ],
-    //         ),
-    //         ("-1 + -3", Expr, vec![UnaryTerm, Add, UnaryTerm]),
-    //         ("1>>3", Expr, vec![Num(1, Decimal), ShiftR, Num(3, Decimal)]),
-    //     ];
-    //     let opts = Opts::default();
-
-    //     for (text, i, wanted) in test.iter() {
-    //         println!("Parsing {text}");
-    //         let source_file = create_source_file(text);
-    //         let tokens = to_tokens_no_comment(&source_file);
-    //         let span = make_tspan(&tokens, &source_file, &opts);
-    //         let (rest, matched) = parse_expr(span).unwrap();
-    //         let (item, items) = get_items(&matched);
-    //         println!("\tItem: {:?} : {:?}", item, items);
-    //         assert_eq!(&item, i);
-    //         assert!(rest.is_empty());
-    //         assert_eq!(&items, wanted);
-    //     }
-    // }
+    // Emit postfix directly into the cached tree. Parenthesized expressions
+    // and calls are already single operands here.
+    let mut expr = from_item_tspan(AstNodeKind::PostFixExpr, sp);
+    expr.children.reserve_exact(1 + 2 * pairs.len());
+    expr.children.push(term);
+    let mut pending = smallvec::SmallVec::<[(usize, Node); 2]>::new();
+    for (op, rhs) in pairs {
+        let (priority, _) = op.item.binary_operator().expect("parsed binary operator");
+        // All binary operators are left-associative. Keep lower-precedence
+        // operators pending until their right-hand side is complete.
+        while pending.last().is_some_and(|(top, _)| *top >= priority) {
+            expr.children.push(pending.pop().unwrap().1);
+        }
+        pending.push((priority, op));
+        expr.children.push(rhs);
+    }
+    while let Some((_, op)) = pending.pop() {
+        expr.children.push(op);
+    }
+    Ok((rest, expr))
 }
