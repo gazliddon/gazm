@@ -1,60 +1,23 @@
 use crate::error::{ErrorCollectorTrait, NewErrorCollector};
 
-// #![deny(unused_imports)]
 use super::{
-    get_text, parse_line, split_at_next_line, AstNodeKind, FrontEndError, FrontEndErrorKind,
-    GazmParser, Node, PResult, TSpan,
+    parse_line, split_at_next_line, FrontEndError, FrontEndErrorKind, GazmParser, NodeId, PResult,
+    TSpan,
 };
 
-use num_traits::Float;
-use thin_vec::ThinVec;
-use unraveler::{alt, many0, map, Collection, ParseError, ParseErrorKind, Severity};
-
-struct NodeCollector<'a> {
-    nodes: ThinVec<Node>,
-    _span: TSpan<'a>,
-}
-
-impl<'a> NodeCollector<'a> {
-    pub fn new(sp: TSpan<'a>) -> Self {
-        Self {
-            nodes: thin_vec::ThinVec::with_capacity(4096),
-            _span: sp,
-        }
-    }
-
-    pub fn add(&mut self, n: Node) {
-        if n.item == AstNodeKind::Block {
-            for i in n.children {
-                self.add(i)
-            }
-        } else {
-            self.nodes.push(n)
-        }
-    }
-
-    pub fn add_vec(&mut self, nodes: Vec<Node>) {
-        self.nodes.reserve(nodes.len());
-        for n in nodes {
-            self.add(n)
-        }
-    }
-}
-
-// I need isolate parse_command
-// and parse opcode
-
+use unraveler::{alt, Collection, ParseErrorKind};
 impl GazmParser {
-    pub fn parse_single_line(input: TSpan) -> PResult<Vec<Node>> {
-        parse_line(map(Self::parse_statement, |n| vec![n]))(input)
+    pub fn parse_single_line(input: TSpan) -> PResult<NodeId> {
+        parse_line(Self::parse_statement)(input)
     }
 
-    pub fn parse_pc_equate(input: TSpan) -> PResult<Node> {
-        map(Self::parse_label, |n| Self::mk_pc_equate(&n))(input)
+    pub fn parse_pc_equate(input: TSpan) -> PResult<NodeId> {
+        let (rest, node) = Self::parse_label(input)?;
+        Ok((rest, Self::assign_label(node, input, None)?))
     }
 
     /// Parse the next chunk of valid source
-    pub fn parse_next_source_chunk(input: TSpan) -> PResult<Vec<Node>> {
+    pub fn parse_next_source_chunk(input: TSpan) -> PResult<NodeId> {
         use FrontEndErrorKind::*;
 
         // If we can't parse this chunk we need to xform the ParseError into
@@ -68,15 +31,15 @@ impl GazmParser {
         };
 
         let (rest, matched) = alt((
-            map(Self::parse_macro_def, as_vec),
-            map(Self::parse_struct, as_vec),
-            map(Self::parse_import, as_vec),
-            map(Self::parse_repeat, as_vec),
-            map(Self::parse_if, as_vec),
-            map(Self::parse_while, as_vec),
-            map(Self::parse_for, as_vec),
-            map(Self::parse_assert, as_vec),
-            map(Self::parse_log, as_vec),
+            Self::parse_macro_def,
+            Self::parse_struct,
+            Self::parse_import,
+            Self::parse_repeat,
+            Self::parse_if,
+            Self::parse_while,
+            Self::parse_for,
+            Self::parse_assert,
+            Self::parse_log,
             Self::parse_single_line,
         ))(input)
         .map_err(err_map)?;
@@ -88,42 +51,72 @@ impl GazmParser {
     /// until we have too many errors or have parsed everything
     pub fn parse_all_with_resume(
         mut input: TSpan,
-    ) -> Result<(TSpan, Vec<Node>), NewErrorCollector<FrontEndError>> {
-        let mut ret = vec![];
+    ) -> Result<TSpan, NewErrorCollector<FrontEndError>> {
+        let arena = input.extra().arena;
         let max_errors = input.extra().opts.max_errors;
         let mut errors: NewErrorCollector<FrontEndError> = NewErrorCollector::new(max_errors);
 
         while !errors.is_over_max_errors() && input.length() > 0 {
-            let parse_result = Self::parse_next_source_chunk(input);
-
-            match parse_result {
+            let mark = arena.checkpoint();
+            match Self::parse_next_source_chunk(input) {
                 Err(e) => {
+                    // A failed chunk can leave partial expressions in the arena.
+                    // Only committed chunks link to the root, so discard this suffix.
+                    arena.rollback(mark);
                     errors.add(e);
-                    let (next_line, _this_line) = split_at_next_line(input).expect("Can't split!");
-                    input = next_line;
-                }
 
+                    // At EOF the last line consumes all remaining tokens. If we
+                    // can't advance, stop and preserve the original diagnostic.
+                    match split_at_next_line(input) {
+                        Ok((rest, _)) if rest.length() < input.length() => input = rest,
+                        _ => break,
+                    }
+                }
                 Ok((rest, matched)) => {
                     if rest.length() >= input.length() {
-                        let mut progress_error = NewErrorCollector::new(max_errors);
-                        progress_error
-                            .add(FrontEndError::error(input, FrontEndErrorKind::Unexpected));
-                        return Err(progress_error);
+                        // A non-consuming match is invalid. Discard its uncommitted
+                        // nodes before stopping to avoid retrying the same input.
+                        arena.rollback(mark);
+                        errors.add(FrontEndError::error(input, FrontEndErrorKind::Unexpected));
+                        break;
                     }
-                    ret.extend(matched);
+                    arena.commit(matched);
                     input = rest;
                 }
             };
         }
 
         if !errors.has_errors() {
-            Ok((input, ret))
+            Ok(input)
         } else {
             Err(errors)
         }
     }
 }
 
-fn as_vec(n: Node) -> Vec<Node> {
-    vec![n]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena},
+        opts::Opts,
+    };
+
+    #[test]
+    fn recovery_preserves_complete_statements_at_eof_and_between_lines() {
+        for (suffix, expected) in [("", 1), ("\n", 1), ("\nlast: equ 3", 2)] {
+            let text = format!("first: equ 1\nbroken: equ (2{suffix}");
+            let opts = Opts::default();
+            let source = create_source_file(&text);
+            let tokens = to_tokens_no_comment(&source);
+            let arena = ParseArena::default();
+            let input = make_tspan(&tokens, &source, &opts, &arena);
+            let errors = GazmParser::parse_all_with_resume(input).unwrap_err();
+            assert_eq!(errors.num_of_errors(), 1);
+            // Before compaction only the root and each valid label/value pair remain.
+            assert_eq!(arena.checkpoint(), 1 + 2 * expected);
+            let tree = arena.finish();
+            assert_eq!(tree.root().children().count(), expected);
+        }
+    }
 }

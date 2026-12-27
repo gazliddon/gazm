@@ -1,7 +1,8 @@
 #![deny(unused_imports)]
 use crate::frontend::{
     err_kind_nomatch, fatal, parse_inherent, parse_opcode_operand, parse_prefixed_operand,
-    AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, Node, PResult, TSpan, TokenKind,
+    AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, NodeId, PResult, TSpan,
+    TokenKind,
 };
 
 use crate::cpu6809::assembler::ISA_DBASE;
@@ -20,27 +21,27 @@ pub fn get_opcode_info(id: InstructionId) -> Option<&'static InstructionInfo> {
     ISA_DBASE.get_info_by_id(id)
 }
 
-fn parse_immediate(input: TSpan) -> PResult<Node> {
+fn parse_immediate(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::Hash), Immediate)
 }
 
-fn parse_force_dp(input: TSpan) -> PResult<Node> {
+fn parse_force_dp(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::LessThan), Direct)
 }
 
-fn parse_force_extended(input: TSpan) -> PResult<Node> {
+fn parse_force_extended(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::GreaterThan), Extended(true))
 }
 
-fn parse_extended(input: TSpan) -> PResult<Node> {
+fn parse_extended(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, None, Extended(false))
 }
 
-fn parse_opcode_arg(input: TSpan) -> PResult<Node> {
+fn parse_opcode_arg(input: TSpan) -> PResult<NodeId> {
     use TokenKind::{GreaterThan, Hash, LessThan, OpenSquareBracket};
 
     // A comma cannot occur in a 6809 expression, so its presence identifies
@@ -63,7 +64,7 @@ fn parse_opcode_with_arg_parts<'a>(
     rest: TSpan<'a>,
     sp: TSpan<'a>,
     info: &'a InstructionInfo,
-) -> PResult<'a, Node> {
+) -> PResult<'a, NodeId> {
     let parse_arg = |rest| {
         if info.supports_addr_mode(AddrModeEnum::RegisterSet) {
             parse_reg_set_operand(rest)
@@ -74,8 +75,8 @@ fn parse_opcode_with_arg_parts<'a>(
         }
     };
 
-    let resolve = |arg: &Node| -> Result<(AddrModeParseType, InstructionId), FrontEndError> {
-        let amode = match &arg.item {
+    let resolve = |arg: &AstNodeKind| -> Result<(AddrModeParseType, InstructionId), FrontEndError> {
+        let amode = match arg {
             AstNodeKind::TargetSpecific(CpuSpecific::Cpu6809(Operand(amode))) => *amode,
             AstNodeKind::TargetSpecific(CpuSpecific::Cpu6809(OperandIndexed(amode, indirect))) => {
                 AddrModeParseType::Indexed(*amode, *indirect)
@@ -101,7 +102,7 @@ fn parse_opcode_no_arg_parts<'a>(
     rest: TSpan<'a>,
     sp: TSpan<'a>,
     ins: &'a InstructionInfo,
-) -> PResult<'a, Node> {
+) -> PResult<'a, NodeId> {
     parse_inherent(
         rest,
         sp,
@@ -111,18 +112,13 @@ fn parse_opcode_no_arg_parts<'a>(
     )
 }
 
-pub fn parse_opcode(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, info)) = get_opcode(input)?;
     if rest.is_empty() {
         parse_opcode_no_arg_parts(rest, sp, info)
     } else {
         parse_opcode_with_arg_parts(rest, sp, info)
     }
-}
-
-pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
-    let (rest, opcode) = parse_opcode(input)?;
-    Ok((rest, vec![opcode]))
 }
 
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &InstructionInfo)> {

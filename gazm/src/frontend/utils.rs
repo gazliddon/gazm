@@ -1,7 +1,7 @@
 #![deny(unused_imports)]
 
 use super::{
-    AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, Node, PResult, ParsedFrom, TSpan,
+    AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, NodeId, PResult, ParsedFrom, TSpan,
     TokenKind::*,
 };
 
@@ -11,99 +11,63 @@ use unraveler::{
     alt, delimited_kind, kind, map, spanned, Collection, ParseErrorKind, Parser, Severity,
 };
 
-pub fn from_item_tspan<K>(item: K, sp: TSpan) -> Node
+pub fn from_item_tspan<K>(item: K, sp: TSpan) -> NodeId
 where
     K: Into<AstNodeKind>,
 {
-    from_item_pos(item, to_pos(sp))
+    from_item_children_tspan(item, &[], sp)
 }
 
-pub fn from_item_pos<K: Into<AstNodeKind>, P: Into<Position>>(_item: K, _p: P) -> Node {
-    let n: Node = Node::new(_item.into(), _p.into());
-    n
-}
-pub fn from_item_children_tspan<K>(item: K, children: &[Node], sp: TSpan) -> Node
-where
-    K: Into<AstNodeKind>,
-{
-    Node::new_with_children(item.into(), children, to_pos(sp))
+pub fn from_item_children_tspan<K: Into<AstNodeKind>>(
+    item: K,
+    children: &[NodeId],
+    sp: TSpan,
+) -> NodeId {
+    sp.extra().arena.add(item.into(), to_pos(sp), children)
 }
 
-pub fn from_item_child_tspan<K>(item: K, child: Node, sp: TSpan) -> Node
-where
-    K: Into<AstNodeKind>,
-{
-    Node::new_with_children(item.into(), &[child], to_pos(sp))
+pub fn from_item_child_tspan<K: Into<AstNodeKind>>(item: K, child: NodeId, sp: TSpan) -> NodeId {
+    from_item_children_tspan(item, &[child], sp)
 }
 
 impl GazmParser {
-    pub fn mk_pc_equate(node: &Node) -> Node {
-        use AstNodeKind::{AssignmentFromPc, Label, LocalAssignmentFromPc, LocalLabel};
-        let pos = node.ctx;
-
-        match &node.item {
-            Label(label_def) => Node::new(AssignmentFromPc(label_def.clone()), pos),
-            LocalLabel(label_def) => Node::new(LocalAssignmentFromPc(label_def.clone()), pos),
-            _ => panic!("shouldn't happen"),
+    /// Reuse the parsed label. Without an explicit expression its value is the PC.
+    pub(crate) fn assign_label(
+        id: NodeId,
+        sp: TSpan,
+        expr: Option<NodeId>,
+    ) -> super::FeResult<NodeId> {
+        use AstNodeKind::{
+            Assignment, AssignmentFromPc, Label, LocalAssignment, LocalAssignmentFromPc, LocalLabel,
+        };
+        let arena = sp.extra().arena;
+        arena.edit(id, |node| {
+            node.item = match (&node.item, expr) {
+                (Label(l), None) => AssignmentFromPc(l.clone()),
+                (LocalLabel(l), None) => LocalAssignmentFromPc(l.clone()),
+                (Label(l), Some(_)) => Assignment(l.clone()),
+                (LocalLabel(l), Some(_)) => LocalAssignment(l.clone()),
+                _ => return Err(FrontEndError::error(sp, FrontEndErrorKind::Unexpected)),
+            };
+            if expr.is_some() {
+                node.pos = to_pos(sp);
+            }
+            Ok(())
+        })?;
+        if let Some(child) = expr {
+            arena.attach(id, child);
         }
+        Ok(id)
     }
 
-    pub fn block(items: ThinVec<Node>, sp: TSpan) -> Node {
-        from_item_tspan(AstNodeKind::Block, sp).with_children_vec(items)
+    pub fn block(items: ThinVec<NodeId>, sp: TSpan) -> NodeId {
+        from_item_children_tspan(AstNodeKind::Block, &items, sp)
     }
 
-    pub fn from_num_tspan(num: i64, sp: TSpan) -> Node {
+    pub fn from_num_tspan(num: i64, sp: TSpan) -> NodeId {
         from_item_tspan(AstNodeKind::from_number(num, ParsedFrom::Expression), sp)
     }
-
-    pub fn with_tspan(n: Node, sp: TSpan) -> Node {
-        let mut ret = n.clone();
-        ret.ctx = to_pos(sp);
-        ret
-    }
-
-    pub fn from_number_pos<P: Into<Position>>(n: i64, pos: P) -> Node {
-        let i = AstNodeKind::Num(n, ParsedFrom::Expression);
-        let n: Node = Node::new(i, pos.into());
-        n
-    }
-
-    pub fn with_pos(self, n: Node, sp: Position) -> Node {
-        let mut ret = n;
-        ret.ctx = sp;
-        ret
-    }
 }
-
-// impl BaseNode<Item, Position>
-// where
-//     C: AssemblerCpuTrait,
-// {
-//     pub fn block(items: ThinVec<Self>, sp: TSpan) -> Self {
-//         Self::from_item_tspan(Item::Block, sp).with_children_vec(items)
-//     }
-
-//     pub fn from_item_tspan(item: Item, sp: TSpan) -> Self {
-//         Self::from_item_pos(item, to_pos(sp))
-//     }
-
-//     pub fn from_item_children_tspan(item: Item, children: &[Self], sp: TSpan) -> Self {
-//         Self::new_with_children(item, children, to_pos(sp))
-//     }
-//     pub fn from_item_child_tspan(item: Item, child: Self, sp: TSpan) -> Self {
-//         Self::new_with_children(item, &[child], to_pos(sp))
-//     }
-
-//     pub fn from_num_tspan(num: i64, sp: TSpan) -> Self {
-//         Self::from_item_tspan(Item::from_number(num, ParsedFrom::Expression), sp)
-//     }
-
-//     pub fn with_tspan(self, sp: TSpan) -> Self {
-//         let mut ret = self;
-//         ret.ctx = to_pos(sp);
-//         ret
-//     }
-// }
 
 pub fn to_pos(input: TSpan) -> Position {
     let r = input.extra().get_pos(input);
@@ -124,11 +88,6 @@ where
 {
     let x = thin_vec![xxs.0];
     x.into_iter().chain(xxs.1).collect()
-}
-
-pub fn get_items(node: &Node) -> (AstNodeKind, ThinVec<AstNodeKind>) {
-    let items = node.children.iter().map(|c| c.item.clone()).collect();
-    (node.item.clone(), items)
 }
 
 pub fn create_source_file(text: &str) -> SourceFile {
@@ -182,18 +141,13 @@ pub fn split_at_next_line(full_span: TSpan) -> PResult<TSpan> {
 }
 
 pub fn take_line(full_span: TSpan) -> TSpan {
-    match full_span.length() {
-        0 | 1 => full_span,
-        _ => {
-            for i in 0..full_span.length() - 1 {
-                let a = full_span.at(i).unwrap();
-                let b = full_span.at(i + 1).unwrap();
-                if a.extra.pos.line() != b.extra.pos.line() {
-                    return full_span.take(i + 1).expect("That's bad");
-                }
-            }
-            full_span
-        }
+    let boundary = full_span
+        .as_slice()
+        .windows(2)
+        .position(|pair| pair[0].extra.pos.line() != pair[1].extra.pos.line());
+    match boundary {
+        Some(i) => full_span.take(i + 1).unwrap_or(full_span),
+        None => full_span,
     }
 }
 
@@ -208,7 +162,9 @@ where
         // parse that line and capture what was parsed
         let (_, (sp, matched)) = parser(line)?;
         // drop however many we parsed
-        let new_span = i.drop(sp.length()).unwrap();
+        let new_span = i
+            .drop(sp.length())
+            .map_err(|_| FrontEndError::error(i, FrontEndErrorKind::Unexpected))?;
         Ok((new_span, matched))
     }
 }
@@ -238,7 +194,8 @@ mod test {
         let ts: Vec<_> = tokens.iter().map(|t| t.kind).collect();
         println!("{:?}", ts);
 
-        let span = make_tspan(&tokens, &sf, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &sf, &opts, &arena);
 
         let x = take_line(span);
         let ts: Vec<_> = x.as_slice().iter().map(|t| t.kind).collect();

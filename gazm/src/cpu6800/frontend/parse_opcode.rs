@@ -1,7 +1,7 @@
 use crate::frontend::{
     err_fatal, err_kind_nomatch, fatal, from_item_tspan, get_text, parse_expr, parse_inherent,
     parse_opcode_operand, parse_prefixed_operand, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific,
-    FrontEndError, FrontEndErrorKind, Node, PResult, ParsedFrom, TSpan, TokenKind,
+    FrontEndError, FrontEndErrorKind, NodeId, PResult, ParsedFrom, TSpan, TokenKind,
 };
 
 use crate::cpukind::CpuKind::Cpu6800 as Cpu;
@@ -24,7 +24,7 @@ fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &Instruction)> {
     Ok((rest, (sp, info)))
 }
 
-fn parse_indexed(input: TSpan) -> PResult<Node> {
+fn parse_indexed(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     use TokenKind::Comma;
     let (rest, (sp, (matched, _))) =
@@ -35,31 +35,31 @@ fn parse_indexed(input: TSpan) -> PResult<Node> {
         from_item_tspan(item, sp)
     });
 
-    let node = from_item_tspan(Indexed, sp).with_child(matched);
+    let node = crate::frontend::from_item_child_tspan(Indexed, matched, sp);
     Ok((rest, node))
 }
 
-fn parse_immediate(input: TSpan) -> PResult<Node> {
+fn parse_immediate(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::Hash), Immediate)
 }
 
-fn parse_force_direct(input: TSpan) -> PResult<Node> {
+fn parse_force_direct(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::LessThan), Direct)
 }
 
-fn parse_force_extended(input: TSpan) -> PResult<Node> {
+fn parse_force_extended(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, Some(TokenKind::GreaterThan), Extended(true))
 }
 
-fn parse_extended(input: TSpan) -> PResult<Node> {
+fn parse_extended(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::*;
     parse_prefixed_operand(input, None, Extended(false))
 }
 
-fn parse_opcode_arg(input: TSpan) -> PResult<Node> {
+fn parse_opcode_arg(input: TSpan) -> PResult<NodeId> {
     // Indexed addressing is the only 6800 form that is unambiguously
     // identified by its first token.  Dispatching here avoids trying to parse
     // an expression speculatively before discovering the comma and X register.
@@ -90,7 +90,7 @@ fn get_instruction(amode: AddrModeParseType, info: &Instruction) -> Option<&Opco
     }
 }
 
-pub fn parse_opcode(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     // Parse the opcode once.  The old `alt` retried `get_opcode` for every
     // inherent instruction, which is particularly costly in large source
     // files and also made the no-argument path depend on parser backtracking.
@@ -112,7 +112,7 @@ pub fn parse_opcode(input: TSpan) -> PResult<Node> {
         |arg| -> Result<(AddrModeParseType, OpcodeId), FrontEndError> {
             if let AstNodeKind::TargetSpecific(CpuSpecific::Cpu6800(Operand(
                 parsed_addressing_mode,
-            ))) = &arg.item
+            ))) = arg
             {
                 if info.supports(AddrModeEnum::Relative)
                     && matches!(parsed_addressing_mode, AddrModeParseType::Extended(_))
@@ -130,9 +130,4 @@ pub fn parse_opcode(input: TSpan) -> PResult<Node> {
         },
         |amode, id| NodeKind6800::opcode(id, amode).into(),
     )
-}
-
-pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
-    let (rest, opcode) = parse_opcode(input)?;
-    Ok((rest, vec![opcode]))
 }

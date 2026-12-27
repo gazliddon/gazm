@@ -175,14 +175,16 @@ mod tests {
         for (input, expected) in [("DC.B", "dc.b"), ("dc.W", "dc.w"), ("MoVe.L", "move.l")] {
             let source = create_source_file(input);
             let tokens = to_tokens_no_comment(&source);
-            let span = make_tspan(&tokens, &source, &opts);
+            let arena = crate::frontend::ParseArena::default();
+            let span = make_tspan(&tokens, &source, &opts, &arena);
             let (rest, (_, text)) = ident_and_suffix(span).unwrap();
             assert_eq!(text, expected);
             assert!(rest.is_empty());
         }
         let source = create_source_file("LDA PaRaM");
         let tokens = to_tokens_no_comment(&source);
-        let span = make_tspan(&tokens, &source, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &source, &opts, &arena);
         let (rest, (_, text)) = ident_and_suffix(span).unwrap();
         assert_eq!(text, "lda");
         assert_eq!(rest.first().unwrap().extra.get_text(), "PaRaM");

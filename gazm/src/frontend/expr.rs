@@ -3,52 +3,55 @@
 use unraveler::{alt, many0, match_span as ms, pair, sep_list, sep_list0, Parser};
 
 use super::{
-    from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser, Node,
+    from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser, NodeId,
     PResult, TSpan,
     TokenKind::{self, *},
 };
 
 impl GazmParser {
-    pub fn op_to_node(input: TSpan, toke: TokenKind, item: AstNodeKind) -> PResult<Node> {
+    pub fn op_to_node(input: TSpan, toke: TokenKind, item: AstNodeKind) -> PResult<NodeId> {
         let (rest, (sp, _)) = ms(toke)(input)?;
         Ok((rest, from_item_tspan(item, sp)))
     }
 
-    pub fn parse_expr_list0(input: TSpan) -> PResult<Vec<Node>> {
+    pub fn parse_expr_list0(input: TSpan) -> PResult<Vec<NodeId>> {
         sep_list0(parse_expr, Comma)(input)
     }
-    pub fn parse_expr_list(input: TSpan) -> PResult<Vec<Node>> {
+    pub fn parse_expr_list(input: TSpan) -> PResult<Vec<NodeId>> {
         sep_list(parse_expr, Comma)(input)
     }
 
-    pub fn parse_term(input: TSpan) -> PResult<Node> {
+    pub fn parse_term(input: TSpan) -> PResult<NodeId> {
         alt((Self::parse_unary_term, Self::parse_non_unary_term))(input)
     }
 
-    fn parse_unary_op(input: TSpan) -> PResult<Node> {
+    fn parse_unary_op(input: TSpan) -> PResult<NodeId> {
         alt((
             |i| Self::op_to_node(i, Minus, AstNodeKind::Sub),
             |i| Self::op_to_node(i, GreaterThan, AstNodeKind::UnaryGreaterThan),
         ))(input)
     }
 
-    fn parse_bracketed_expr(input: TSpan) -> PResult<Node> {
-        let (rest, (sp, mut matched)) = ms(parse_bracketed(parse_expr))(input)?;
-        matched.ctx = super::to_pos(sp);
+    fn parse_bracketed_expr(input: TSpan) -> PResult<NodeId> {
+        let (rest, (sp, matched)) = ms(parse_bracketed(parse_expr))(input)?;
+        sp.extra()
+            .arena
+            .edit(matched, |node| node.pos = super::to_pos(sp));
         Ok((rest, matched))
     }
 
     /// A compile-time function call: a plain identifier followed by a
     /// bracketed argument list, e.g. `sin(x)` / `round(v * 3.14)`.
-    fn parse_call(input: TSpan) -> PResult<Node> {
+    fn parse_call(input: TSpan) -> PResult<NodeId> {
         let (rest, sp) = TokenKind::Identifier.parse(input)?;
-        let name = super::get_text(sp).to_string();
+
         let (rest, (csp, args)) = ms(parse_bracketed(Self::parse_expr_list0))(rest)?;
+        let name = super::get_text(sp);
         let node = from_item_children_tspan(AstNodeKind::Call(name), &args, csp);
         Ok((rest, node))
     }
 
-    pub fn parse_non_unary_term(input: TSpan) -> PResult<Node> {
+    pub fn parse_non_unary_term(input: TSpan) -> PResult<NodeId> {
         let parse_pc = |i| Self::op_to_node(i, Star, AstNodeKind::Pc);
         alt((
             Self::parse_bracketed_expr,
@@ -60,14 +63,14 @@ impl GazmParser {
         ))(input)
     }
 
-    fn parse_unary_term(input: TSpan) -> PResult<Node> {
+    fn parse_unary_term(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (op, term))) =
             ms(pair(Self::parse_unary_op, Self::parse_non_unary_term))(input)?;
         let node = from_item_children_tspan(AstNodeKind::UnaryTerm, &[op, term], sp);
         Ok((rest, node))
     }
 
-    fn parse_binary_op(input: TSpan) -> PResult<Node> {
+    fn parse_binary_op(input: TSpan) -> PResult<NodeId> {
         alt((
             |i| Self::op_to_node(i, Plus, AstNodeKind::Add),
             |i| Self::op_to_node(i, Minus, AstNodeKind::Sub),
@@ -89,13 +92,13 @@ impl GazmParser {
         ))(input)
     }
 
-    pub fn parse_op_term(input: TSpan) -> PResult<(Node, Node)> {
+    pub fn parse_op_term(input: TSpan) -> PResult<(NodeId, NodeId)> {
         let (rest, (op, term)) = pair(Self::parse_binary_op, Self::parse_term)(input)?;
         Ok((rest, (op, term)))
     }
 }
 
-pub fn parse_expr(input: TSpan) -> PResult<Node> {
+pub fn parse_expr(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, (term, pairs))) = ms(pair(
         GazmParser::parse_term,
         many0(GazmParser::parse_op_term),
@@ -107,22 +110,26 @@ pub fn parse_expr(input: TSpan) -> PResult<Node> {
 
     // Emit postfix directly into the cached tree. Parenthesized expressions
     // and calls are already single operands here.
-    let mut expr = from_item_tspan(AstNodeKind::PostFixExpr, sp);
-    expr.children.reserve_exact(1 + 2 * pairs.len());
-    expr.children.push(term);
-    let mut pending = smallvec::SmallVec::<[(usize, Node); 2]>::new();
+    let mut children = smallvec::SmallVec::<[NodeId; 9]>::new();
+    children.push(term);
+    let mut pending = smallvec::SmallVec::<[(usize, NodeId); 4]>::new();
     for (op, rhs) in pairs {
-        let (priority, _) = op.item.binary_operator().expect("parsed binary operator");
-        // All binary operators are left-associative. Keep lower-precedence
-        // operators pending until their right-hand side is complete.
-        while pending.last().is_some_and(|(top, _)| *top >= priority) {
-            expr.children.push(pending.pop().unwrap().1);
+        let Some((priority, _)) = sp.extra().arena.inspect(op, AstNodeKind::binary_operator) else {
+            return super::err_nomatch(sp);
+        };
+        while let Some(&(top, op)) = pending.last() {
+            if top < priority {
+                break;
+            }
+            pending.pop();
+            children.push(op);
         }
         pending.push((priority, op));
-        expr.children.push(rhs);
+        children.push(rhs);
     }
-    while let Some((_, op)) = pending.pop() {
-        expr.children.push(op);
-    }
-    Ok((rest, expr))
+    children.extend(pending.into_iter().rev().map(|(_, op)| op));
+    Ok((
+        rest,
+        from_item_children_tspan(AstNodeKind::PostFixExpr, &children, sp),
+    ))
 }

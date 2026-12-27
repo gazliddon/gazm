@@ -1,7 +1,7 @@
 use super::{
     err_kind_nomatch, from_item_children_tspan, from_item_tspan, get_identifier, get_label_string,
     get_quoted_string, keyword, parse_block, parse_expr, AstNodeKind, CommandKind, GazmParser,
-    MsgPart, Node, PResult, TSpan, TokenKind,
+    MsgPart, NodeId, PResult, TSpan, TokenKind,
 };
 use unraveler::{
     alt, delimited_kind, many0, map, match_span as ms, opt, preceded, tuple, Collection, Parser,
@@ -16,23 +16,11 @@ impl GazmParser {
     }
 
     // Parse a single assembly statement
-    pub fn parse_assembly(cpu_kind: CpuKind, input: TSpan) -> PResult<Node> {
-        let (rest, nodes) = cpu_dispatch!(parse_multi, cpu_kind, input)?;
-        if nodes.len() == 1 {
-            Ok((rest, nodes.into_iter().next().unwrap()))
-        } else {
-            Ok((
-                rest,
-                crate::frontend::from_item_children_tspan(
-                    crate::frontend::AstNodeKind::Block,
-                    &nodes,
-                    input,
-                ),
-            ))
-        }
+    pub fn parse_assembly(cpu_kind: CpuKind, input: TSpan) -> PResult<NodeId> {
+        cpu_dispatch!(parse_opcode, cpu_kind, input)
     }
 
-    pub fn parse_command_args(k: CommandKind, args: TSpan) -> PResult<Node> {
+    pub fn parse_command_args(k: CommandKind, args: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         match k {
             Scope => Self::parse_scope(args),
@@ -90,7 +78,7 @@ impl GazmParser {
     /// pattern: match by text via [`keyword`] from the statement-level
     /// alternatives in `parse_next_source_chunk`. Keywords are never
     /// reserved tokens, so they cannot collide with existing symbol names.
-    pub fn parse_repeat(input: TSpan) -> PResult<Node> {
+    pub fn parse_repeat(input: TSpan) -> PResult<NodeId> {
         // A line that starts with `repeat` but is not a valid repeat
         // construct (e.g. `REPEAT equ $C0`, `repeat:` as a label) must fall
         // through to the normal statement parser. The alternative machinery
@@ -107,8 +95,6 @@ impl GazmParser {
         ))(input);
 
         let (rest, (sp, (count, index, body))) = result.map_err(|_| err_kind_nomatch(input))?;
-
-        let body: Vec<Node> = body.into_iter().flatten().collect();
 
         // First child is the count expression; the rest is the loop body.
         let mut children = Vec::with_capacity(1 + body.len());
@@ -127,7 +113,7 @@ impl GazmParser {
     /// an `else` is present — an `Else` node holding the else-branch
     /// statements. `else if` chains parse as an `Else` node whose single
     /// child is a nested `If` node.
-    pub fn parse_if(input: TSpan) -> PResult<Node> {
+    pub fn parse_if(input: TSpan) -> PResult<NodeId> {
         let result = ms(preceded(
             keyword("if"),
             tuple((
@@ -136,10 +122,7 @@ impl GazmParser {
                 opt(preceded(
                     keyword("else"),
                     alt((
-                        map(
-                            parse_block(many0(Self::parse_next_source_chunk)),
-                            |body: Vec<Vec<Node>>| body.into_iter().flatten().collect(),
-                        ),
+                        parse_block(many0(Self::parse_next_source_chunk)),
                         map(Self::parse_if, |n| vec![n]),
                     )),
                 )),
@@ -149,7 +132,7 @@ impl GazmParser {
         let (rest, (sp, (cond, then_body, else_part))) =
             result.map_err(|_| err_kind_nomatch(input))?;
 
-        let then: Vec<Node> = then_body.into_iter().flatten().collect();
+        let then = then_body;
         let mut children = Vec::with_capacity(1 + then.len() + 1);
         children.push(cond);
         children.extend(then);
@@ -165,7 +148,7 @@ impl GazmParser {
     /// `while <condition> { body }` — assembly-time loop. The condition is
     /// re-evaluated each iteration; the body assembles while it is
     /// non-zero. Children: condition expression, then the body statements.
-    pub fn parse_while(input: TSpan) -> PResult<Node> {
+    pub fn parse_while(input: TSpan) -> PResult<NodeId> {
         let result = ms(preceded(
             keyword("while"),
             tuple((
@@ -176,7 +159,6 @@ impl GazmParser {
 
         let (rest, (sp, (cond, body))) = result.map_err(|_| err_kind_nomatch(input))?;
 
-        let body: Vec<Node> = body.into_iter().flatten().collect();
         let mut children = Vec::with_capacity(1 + body.len());
         children.push(cond);
         children.extend(body);
@@ -189,7 +171,7 @@ impl GazmParser {
     /// The index runs `start..end` (end exclusive), bound per iteration
     /// like a `repeat` index. Children: start expression, end expression,
     /// then the body statements.
-    pub fn parse_for(input: TSpan) -> PResult<Node> {
+    pub fn parse_for(input: TSpan) -> PResult<NodeId> {
         let result = ms(preceded(
             keyword("for"),
             tuple((
@@ -205,7 +187,6 @@ impl GazmParser {
         let (rest, (sp, (index, _, start, _, end, body))) =
             result.map_err(|_| err_kind_nomatch(input))?;
 
-        let body: Vec<Node> = body.into_iter().flatten().collect();
         let mut children = Vec::with_capacity(2 + body.len());
         children.push(start);
         children.push(end);
@@ -219,9 +200,9 @@ impl GazmParser {
     /// strings and `{expr}` value parts, e.g.
     /// `log "table: " {sizeof(Proc)} " bytes"`. Returns the message parts
     /// (with `Value(i)` indexing the returned expression nodes in order).
-    fn parse_msg_parts(input: TSpan) -> PResult<(Vec<MsgPart>, Vec<Node>)> {
+    fn parse_msg_parts(input: TSpan) -> PResult<(Vec<MsgPart>, Vec<NodeId>)> {
         let mut parts: Vec<MsgPart> = vec![];
-        let mut exprs: Vec<Node> = vec![];
+        let mut exprs: Vec<NodeId> = vec![];
         let mut rest = input;
         loop {
             if let Ok((next, text)) = get_quoted_string(rest) {
@@ -253,7 +234,7 @@ impl GazmParser {
     /// condition is evaluated during sizing; a zero (false) result fails
     /// the assembly with the message, if any. Children: the condition
     /// expression, then the message's value expressions.
-    pub fn parse_assert(input: TSpan) -> PResult<Node> {
+    pub fn parse_assert(input: TSpan) -> PResult<NodeId> {
         let result = ms(preceded(
             keyword("assert"),
             tuple((
@@ -279,7 +260,7 @@ impl GazmParser {
     /// of quoted strings and `{expr}` value parts, e.g.
     /// `log "table: " {sizeof(Proc)} " bytes"`. Children: the value
     /// expressions.
-    pub fn parse_log(input: TSpan) -> PResult<Node> {
+    pub fn parse_log(input: TSpan) -> PResult<NodeId> {
         let result = ms(preceded(keyword("log"), |i| Self::parse_msg_parts(i)))(input);
 
         let (rest, (sp, (parts, exprs))) = result.map_err(|_| err_kind_nomatch(input))?;
@@ -290,7 +271,7 @@ impl GazmParser {
     /// Parse a bare `break`/`continue` statement, or `None` if the first
     /// word is not one of them — or is a label of that name (`break:`,
     /// `continue:`), which stays a label.
-    fn parse_loop_control(input: TSpan) -> PResult<Option<Node>> {
+    fn parse_loop_control(input: TSpan) -> PResult<Option<NodeId>> {
         for (kw, kind) in [
             ("break", AstNodeKind::Break),
             ("continue", AstNodeKind::Continue),
@@ -306,7 +287,7 @@ impl GazmParser {
         Ok((input, None))
     }
 
-    pub fn parse_statement(input: TSpan) -> PResult<Node> {
+    pub fn parse_statement(input: TSpan) -> PResult<NodeId> {
         use TokenKind::*;
 
         let (rest, loop_control) = Self::parse_loop_control(input)?;
@@ -318,15 +299,12 @@ impl GazmParser {
             input.first().map(|token| token.kind),
             Some(LocalIdentifier | Pling | At)
         ) {
-            let (rest, _) = Self::parse_local_label(input)?;
+            let (rest, node) = Self::parse_local_label(input)?;
             let (rest, _) = Self::consume_label_colon(rest)?;
             if keyword("equ")(rest).is_ok() {
                 return Self::parse_equate(input);
             }
-            return Self::parse_local_label(input).and_then(|(rest, node)| {
-                let (rest, _) = Self::consume_label_colon(rest)?;
-                Ok((rest, Self::mk_pc_equate(&node)))
-            });
+            return Ok((rest, Self::assign_label(node, input, None)?));
         }
 
         let (rest, x) = get_identifier(input)?;
@@ -352,7 +330,7 @@ impl GazmParser {
     /// `parse_equate` when the label is followed by `equ`, to
     /// `parse_macro_call` when followed by an argument list, or produce a
     /// plain PC equate (label = current PC) otherwise.
-    fn parse_label_statement<'a>(input: TSpan<'a>, rest: TSpan<'a>) -> PResult<'a, Node> {
+    fn parse_label_statement<'a>(input: TSpan<'a>, rest: TSpan<'a>) -> PResult<'a, NodeId> {
         use TokenKind::*;
 
         // MadMac global labels use `name::`; plain labels use `name:`.
@@ -373,7 +351,7 @@ impl GazmParser {
             }
             _ => Self::parse_label(input).and_then(|(rest, node)| {
                 let (rest, _) = Self::consume_label_colon(rest)?;
-                Ok((rest, Self::mk_pc_equate(&node)))
+                Ok((rest, Self::assign_label(node, input, None)?))
             }),
         }
     }
@@ -392,12 +370,19 @@ mod tests {
         let opts = Opts::default();
         let source = create_source_file("start: nop");
         let tokens = to_tokens_no_comment(&source);
-        let span = make_tspan(&tokens, &source, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &source, &opts, &arena);
 
         let (rest, label) = GazmParser::parse_statement(span).unwrap();
-        assert!(matches!(label.item, AstNodeKind::AssignmentFromPc(_)));
+        assert!(arena.inspect(label, |kind| matches!(
+            kind,
+            AstNodeKind::AssignmentFromPc(_)
+        )));
         let (rest, opcode) = GazmParser::parse_statement(rest).unwrap();
-        assert!(matches!(opcode.item, AstNodeKind::TargetSpecific(_)));
+        assert!(arena.inspect(opcode, |kind| matches!(
+            kind,
+            AstNodeKind::TargetSpecific(_)
+        )));
         assert!(rest.is_empty());
     }
 
@@ -406,10 +391,11 @@ mod tests {
         let opts = Opts::default();
         let source = create_source_file("value: equ 1");
         let tokens = to_tokens_no_comment(&source);
-        let span = make_tspan(&tokens, &source, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &source, &opts, &arena);
 
         let (rest, equate) = GazmParser::parse_statement(span).unwrap();
-        assert!(matches!(equate.item, AstNodeKind::Assignment(_)));
+        assert!(arena.inspect(equate, |kind| matches!(kind, AstNodeKind::Assignment(_))));
         assert!(rest.is_empty());
     }
 
@@ -418,10 +404,14 @@ mod tests {
         let opts = Opts::default();
         let source = create_source_file("lda #1 : sta 0");
         let tokens = to_tokens_no_comment(&source);
-        let span = make_tspan(&tokens, &source, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &source, &opts, &arena);
 
         let (rest, opcode) = GazmParser::parse_statement(span).unwrap();
-        assert!(matches!(opcode.item, AstNodeKind::TargetSpecific(_)));
+        assert!(arena.inspect(opcode, |kind| matches!(
+            kind,
+            AstNodeKind::TargetSpecific(_)
+        )));
         assert!(matches!(
             rest.first().map(|token| token.kind),
             Some(TokenKind::Colon)
@@ -433,7 +423,8 @@ mod tests {
         let opts = Opts::default();
         let source = create_source_file("start nop");
         let tokens = to_tokens_no_comment(&source);
-        let span = make_tspan(&tokens, &source, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &source, &opts, &arena);
 
         assert!(GazmParser::parse_statement(span).is_err());
     }

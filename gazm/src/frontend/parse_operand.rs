@@ -8,7 +8,7 @@
 //! register lists — stays in the backend as the `parse_arg` hook.
 
 use super::{
-    err_fatal, from_item_tspan, parse_expr, AstNodeKind, FrontEndError, FrontEndErrorKind, Node,
+    err_fatal, from_item_tspan, parse_expr, AstNodeKind, FrontEndError, FrontEndErrorKind, NodeId,
     PResult, TSpan, TokenKind,
 };
 use unraveler::{match_span as ms, preceded, Collection};
@@ -20,7 +20,7 @@ pub fn parse_prefixed_operand<'a, A>(
     input: TSpan<'a>,
     prefix: Option<TokenKind>,
     amode: A,
-) -> PResult<'a, Node>
+) -> PResult<'a, NodeId>
 where
     A: Into<AstNodeKind>,
 {
@@ -28,7 +28,7 @@ where
         Some(prefix) => ms(preceded(prefix, parse_expr))(input)?,
         None => ms(parse_expr)(input)?,
     };
-    let node = from_item_tspan(amode, sp).with_child(matched);
+    let node = super::from_item_child_tspan(amode, matched, sp);
     Ok((rest, node))
 }
 
@@ -40,7 +40,7 @@ pub fn parse_inherent<'a, R, E>(
     get_inherent: impl FnOnce() -> Option<R>,
     make_item: impl FnOnce(R) -> AstNodeKind,
     unsupported: E,
-) -> PResult<'a, Node>
+) -> PResult<'a, NodeId>
 where
     E: Into<FrontEndErrorKind>,
 {
@@ -62,13 +62,16 @@ where
 pub fn parse_opcode_operand<'a, A, R>(
     rest: TSpan<'a>,
     sp: TSpan<'a>,
-    parse_arg: impl FnOnce(TSpan<'a>) -> PResult<'a, Node>,
-    resolve: impl FnOnce(&Node) -> Result<(A, R), FrontEndError>,
+    parse_arg: impl FnOnce(TSpan<'a>) -> PResult<'a, NodeId>,
+    resolve: impl FnOnce(&AstNodeKind) -> Result<(A, R), FrontEndError>,
     make_item: impl FnOnce(A, R) -> AstNodeKind,
-) -> PResult<'a, Node> {
+) -> PResult<'a, NodeId> {
     let (rest, arg) = parse_arg(rest)?;
-    let (amode, ins) = resolve(&arg)?;
+    let (amode, ins) = sp.extra().arena.inspect(arg, resolve)?;
     let item = make_item(amode, ins);
-    let node = from_item_tspan(item, sp).take_others_children(arg);
-    Ok((rest, node))
+    sp.extra().arena.edit(arg, |n| {
+        n.item = item;
+        n.pos = super::to_pos(sp);
+    });
+    Ok((rest, arg))
 }

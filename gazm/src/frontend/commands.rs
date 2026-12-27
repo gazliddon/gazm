@@ -4,8 +4,8 @@ use crate::cpukind::CpuKind;
 
 use super::{
     err_nomatch, from_item_children_tspan, from_item_tspan, get_label_string, get_str, get_text,
-    keyword, parse_expr, AstNodeKind, CommandKind, FeResult, FrontEndError, LabelDefinition, Node,
-    PResult, TSpan, TokenKind, TokenKind::Comma,
+    keyword, parse_expr, AstNodeKind, CommandKind, FeResult, FrontEndError, LabelDefinition,
+    NodeId, PResult, TSpan, TokenKind, TokenKind::Comma,
 };
 
 use core::panic;
@@ -38,14 +38,14 @@ impl GazmParser {
     pub fn simple_command<I>(
         command_kind: CommandKind,
         item: I,
-    ) -> impl for<'a> FnMut(TSpan<'a>) -> PResult<Node>
+    ) -> impl for<'a> FnMut(TSpan<'a>) -> PResult<NodeId>
     where
         I: Into<AstNodeKind> + Clone,
     {
         move |i| Self::parse_simple_command(i, command_kind, item.clone().into())
     }
 
-    fn parse_simple_command<I>(input: TSpan, command_kind: CommandKind, item: I) -> PResult<Node>
+    fn parse_simple_command<I>(input: TSpan, command_kind: CommandKind, item: I) -> PResult<NodeId>
     where
         I: Into<AstNodeKind>,
     {
@@ -54,11 +54,11 @@ impl GazmParser {
 
         Ok((rest, node))
     }
-    pub(crate) fn parse_scope(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_scope(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, name)) = ms(preceded(CommandKind::Scope, get_label_string))(input)?;
         Ok((rest, from_item_tspan(AstNodeKind::Scope(name), sp)))
     }
-    pub(crate) fn parse_section(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_section(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, name)) = ms(preceded(
             CommandKind::Section,
             alt((get_label_string, get_quoted_string)),
@@ -84,7 +84,7 @@ impl GazmParser {
 
     /// `.text` / `.data` / `.bss` — MadMac section switches; the section
     /// name is implied by the command.
-    pub(crate) fn parse_section_kind(k: CommandKind, input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_section_kind(k: CommandKind, input: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         let name = match k {
             Text => "text",
@@ -101,7 +101,7 @@ impl GazmParser {
 
     /// `.extern name` — declare a symbol defined elsewhere; the name must
     /// still resolve in a single-file assembly.
-    pub(crate) fn parse_extern(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_extern(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, name)) = ms(preceded(
             CommandKind::Extern,
             alt((get_label_string, get_quoted_string)),
@@ -111,7 +111,7 @@ impl GazmParser {
 
     /// `.phrase` / `.dphrase` / `.qphrase` / `.even` — align the location
     /// counter to 8/16/32/2 bytes.
-    pub(crate) fn parse_align(k: CommandKind, input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_align(k: CommandKind, input: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         let align = match k {
             Phrase => 8,
@@ -123,25 +123,25 @@ impl GazmParser {
         let (rest, (sp, _)) = ms(k)(input)?;
         Ok((rest, from_item_tspan(AstNodeKind::Align(align), sp)))
     }
-    pub(crate) fn parse_require(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_require(input: TSpan) -> PResult<NodeId> {
         command_with_file(input, CommandKind::Require)
             .map(|(rest, (sp, file))| (rest, from_item_tspan(AstNodeKind::Require(file), sp)))
     }
-    pub(crate) fn parse_include(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_include(input: TSpan) -> PResult<NodeId> {
         command_with_file(input, CommandKind::Include).and_then(|(rest, (sp, file))| {
             let path = expand_path(sp, file)?;
             Ok((rest, from_item_tspan(AstNodeKind::Include(path), sp)))
         })
     }
 
-    pub(crate) fn parse_target(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_target(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, cpu)) = ms(preceded(CommandKind::Target, get_label_string))(input)?;
         let kind = CpuKind::from_str(&cpu).unwrap();
         Ok((rest, from_item_tspan(AstNodeKind::Cpu(kind), sp)))
     }
 
     /// FILL value,count
-    pub(crate) fn parse_fill(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_fill(input: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         let (rest, (sp, (value, count))) =
             ms(preceded(Fill, sep_pair(parse_expr, Comma, parse_expr)))(input)?;
@@ -149,7 +149,7 @@ impl GazmParser {
     }
 
     /// DCB.<size> count,value — fill `count` copies of `value` (MadMac).
-    pub(crate) fn parse_dcb(k: CommandKind, input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_dcb(k: CommandKind, input: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         let size = match k {
             DcbB => 1,
@@ -165,22 +165,22 @@ impl GazmParser {
     }
 
     /// ZMB | BSZ | RZB count <value> — the zero-fill spellings.
-    pub(crate) fn parse_zero_fills(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_zero_fills(input: TSpan) -> PResult<NodeId> {
         use CommandKind::*;
         let (rest, (sp, (a1, a2))) = ms(preceded(
             ZeroFill,
             pair(parse_expr, opt(preceded(Comma, parse_expr))),
         ))(input)?;
 
-        let cv = (a1, a2.unwrap_or(Self::from_num_tspan(0, sp)));
+        let cv = (a1, a2.unwrap_or_else(|| Self::from_num_tspan(0, sp)));
         Ok((rest, Self::mk_fill(sp, cv)))
     }
 
-    fn mk_fill(input: TSpan, cv: (Node, Node)) -> Node {
+    fn mk_fill(input: TSpan, cv: (NodeId, NodeId)) -> NodeId {
         from_item_children_tspan(AstNodeKind::Fill, &[cv.0, cv.1], input)
     }
 
-    pub(crate) fn parse_grabmem(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_grabmem(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (src, size))) = ms(preceded(
             CommandKind::GrabMem,
             sep_pair(parse_expr, Comma, parse_expr),
@@ -190,7 +190,7 @@ impl GazmParser {
     }
 
     // WRITEBIN "file",source_addr,size
-    pub(crate) fn parse_writebin(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_writebin(input: TSpan) -> PResult<NodeId> {
         use TokenKind::*;
         let (rest, (sp, (file_name, _, source_addr, _, size))) = ms(preceded(
             CommandKind::WriteBin,
@@ -203,20 +203,20 @@ impl GazmParser {
     }
 
     /// Parses for file with optional list of com sep expr
-    fn incbin_args(_input: TSpan) -> PResult<(PathBuf, Vec<Node>)> {
+    fn incbin_args(_input: TSpan) -> PResult<(PathBuf, Vec<NodeId>)> {
         let (rest, (file, extra_args)) =
             tuple((get_file_name, many0(preceded(Comma, parse_expr))))(_input)?;
         Ok((rest, (file, extra_args)))
     }
 
-    pub(crate) fn parse_incbin(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_incbin(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (file, extra_args))) =
             ms(preceded(CommandKind::IncBin, Self::incbin_args))(input)?;
         let node = from_item_children_tspan(AstNodeKind::IncBin(file), &extra_args, sp);
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_incbin_ref(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_incbin_ref(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (file, extra_args))) =
             ms(preceded(CommandKind::IncBinRef, Self::incbin_args))(input)?;
 
@@ -232,27 +232,24 @@ impl GazmParser {
         }
     }
 
-    pub(crate) fn parse_emit_bytes(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_emit_bytes(input: TSpan) -> PResult<NodeId> {
         // Each element may be an expression or a `"..."` / `'...'` string
         // literal, which MadMac expands to one byte per character
         // (`dc.b "demo fire to play",0`, `dc.b '[x=',0,'y='`).
-        let (rest, (sp, operands)) = ms(preceded(
-            CommandKind::EmitBytes,
-            cut(sep_list(Self::parse_defm_operand, Comma)),
-        ))(input)?;
-        let children: Vec<Node> = operands.into_iter().flatten().collect();
+        let (rest, (sp, children)) =
+            ms(preceded(CommandKind::EmitBytes, cut(Self::parse_byte_list)))(input)?;
         let node = from_item_children_tspan(AstNodeKind::EmitBytes(children.len()), &children, sp);
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_emit_words(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_emit_words(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, matched)) =
             ms(preceded(CommandKind::EmitWords, Self::parse_expr_list))(input)?;
         let node = from_item_children_tspan(AstNodeKind::EmitWords(matched.len()), &matched, sp);
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_emit_string(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_emit_string(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, matched)) =
             ms(preceded(CommandKind::EmitString, get_quoted_string))(input)?;
         let node = from_item_tspan(AstNodeKind::EmitString(matched), sp);
@@ -262,56 +259,55 @@ impl GazmParser {
     /// DEFM / dc.b — emit a comma-separated list of quoted strings and byte
     /// values; strings expand to their character bytes. Produces an
     /// `EmitBytes` node whose children are the byte expressions.
-    fn parse_defm_operand(input: TSpan) -> PResult<Vec<Node>> {
+    fn parse_byte_list<'a>(input: TSpan<'a>) -> PResult<'a, smallvec::SmallVec<[NodeId; 8]>> {
         use TokenKind::{QuotedString, SingleQuotedString};
-        let str_tok = match input.first().map(|t| t.kind) {
-            Some(k @ QuotedString) | Some(k @ SingleQuotedString) => Some(k),
-            _ => None,
-        };
-        if let Some(tok) = str_tok {
-            let (rest, (sp, _)) = ms::<_, TSpan<'_>, _, FrontEndError>(tok)(input)?;
-            let txt = get_text(sp);
-            let text = &txt[1..txt.len() - 1];
-            let nodes = text
-                .chars()
-                .map(|c| {
+        // Expand strings straight into the operand list, without a Vec per byte.
+        let mut children = smallvec::SmallVec::new();
+        let operand = |input: TSpan<'a>| {
+            if let Some(mut tok @ (QuotedString | SingleQuotedString)) =
+                input.first().map(|t| t.kind)
+            {
+                let (rest, sp) = tok.parse(input)?;
+                let text = get_str(&sp);
+                children.extend(text[1..text.len() - 1].chars().map(|c| {
                     from_item_tspan(
                         AstNodeKind::Num(c as i64, crate::frontend::ParsedFrom::Character),
                         sp,
                     )
-                })
-                .collect();
-            return Ok((rest, nodes));
-        }
-        let (rest, node) = parse_expr(input)?;
-        Ok((rest, vec![node]))
+                }));
+                Ok((rest, ()))
+            } else {
+                let (rest, expr) = parse_expr(input)?;
+                children.push(expr);
+                Ok((rest, ()))
+            }
+        };
+        let (rest, _) = sep_list(operand, Comma)(input)?;
+        Ok((rest, children))
     }
 
-    pub(crate) fn parse_emit_message(input: TSpan) -> PResult<Node> {
-        let (rest, (sp, operands)) = ms(preceded(
-            CommandKind::EmitMessage,
-            sep_list(Self::parse_defm_operand, Comma),
-        ))(input)?;
-        let children: Vec<Node> = operands.into_iter().flatten().collect();
+    pub(crate) fn parse_emit_message(input: TSpan) -> PResult<NodeId> {
+        let (rest, (sp, children)) =
+            ms(preceded(CommandKind::EmitMessage, Self::parse_byte_list))(input)?;
         let node = from_item_children_tspan(AstNodeKind::EmitBytes(children.len()), &children, sp);
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_emit_longs(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_emit_longs(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, matched)) =
             ms(preceded(CommandKind::EmitLongs, Self::parse_expr_list))(input)?;
         let node = from_item_children_tspan(AstNodeKind::EmitLongs(matched.len()), &matched, sp);
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_emit_quads(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_emit_quads(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, matched)) =
             ms(preceded(CommandKind::EmitQuads, Self::parse_expr_list))(input)?;
         let node = from_item_children_tspan(AstNodeKind::EmitQuads(matched.len()), &matched, sp);
         Ok((rest, node))
     }
 
-    fn parse_import_item(input: TSpan) -> PResult<Vec<Node>> {
+    fn parse_import_item(input: TSpan) -> PResult<Vec<NodeId>> {
         use TokenKind::{CloseBrace, Comma, DoubleColon, FqnIdentifier, OpenBrace};
 
         if input.is_empty() {
@@ -454,7 +450,7 @@ impl GazmParser {
         Ok((rest, vec![node]))
     }
 
-    pub(crate) fn parse_import(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_import(input: TSpan) -> PResult<NodeId> {
         let (rest, span_import) = keyword("import")(input)?;
         let mut rest = rest;
         let mut all_children = Vec::new();
@@ -480,35 +476,35 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_org(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_org(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::Org, AstNodeKind::Org)(_input)
     }
 
-    pub(crate) fn parse_put(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_put(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::Put, AstNodeKind::Put)(_input)
     }
 
-    pub(crate) fn parse_reserve_bytes(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_reserve_bytes(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::ReserveBytes, AstNodeKind::ReserveBytes)(_input)
     }
 
-    pub(crate) fn parse_reserve_words(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_reserve_words(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::ReserveWords, AstNodeKind::ReserveWords)(_input)
     }
 
-    pub(crate) fn parse_reserve_longs(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_reserve_longs(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::ReserveLongs, AstNodeKind::ReserveLongs)(_input)
     }
 
-    pub(crate) fn parse_zero_words(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_zero_words(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::ZeroWords, AstNodeKind::ZeroWords)(_input)
     }
 
-    pub(crate) fn parse_exec(_input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_exec(_input: TSpan) -> PResult<NodeId> {
         Self::simple_command(CommandKind::Exec, AstNodeKind::Exec)(_input)
     }
 
-    pub fn parse_command(_input: TSpan) -> PResult<Node> {
+    pub fn parse_command(_input: TSpan) -> PResult<NodeId> {
         let (rest, matched) = alt((
             alt((
                 Self::parse_scope,

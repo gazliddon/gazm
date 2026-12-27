@@ -9,7 +9,7 @@ use super::{
 };
 
 impl GazmParser {
-    pub fn parse_macro_call(input: TSpan) -> PResult<Node> {
+    pub fn parse_macro_call(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (label, args))) = ms(pair(
             get_label_string,
             parse_bracketed(Self::parse_expr_list0),
@@ -19,7 +19,7 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    pub fn parse_macro_def(input: TSpan) -> PResult<Node> {
+    pub fn parse_macro_def(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (label, args, body))) = ms(preceded(
             CommandKind::Macro,
             tuple((
@@ -28,8 +28,6 @@ impl GazmParser {
                 parse_block(many0(Self::parse_next_source_chunk)),
             )),
         ))(input)?;
-
-        let body: Vec<Node> = body.into_iter().flatten().collect();
 
         let node = from_item_children_tspan(MacroDef(label, args.into()), &body, sp);
         Ok((rest, node))

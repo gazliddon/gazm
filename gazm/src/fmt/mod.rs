@@ -115,7 +115,7 @@ pub fn format_text(source: &str) -> String {
 
     let mut line_modes = HashMap::new();
     if !result.has_errors() {
-        for node_info in result.tree.nodes() {
+        for node_info in result.tree.root().descendants() {
             let item = &node_info.value().item;
             let line = node_info.value().pos.line();
             if let AstNodeKind::TargetSpecific(CpuSpecific::Cpu6809(NodeKind6809::OpCode(

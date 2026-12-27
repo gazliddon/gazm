@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use unraveler::{cut, match_span as ms, sep_list, sep_pair};
 
 use crate::frontend::{
-    err_error, err_fatal, error, from_item_tspan, get_label_string, Node, PResult, TSpan,
+    err_error, err_fatal, error, from_item_tspan, get_label_string, NodeId, PResult, TSpan,
     TokenKind::*,
 };
 
@@ -23,13 +23,17 @@ pub fn get_comma_sep_reg_pair(input: TSpan) -> PResult<(TSpan, RegEnum, TSpan, R
     Ok((rest, (sp_r1, r1, sp_r2, r2)))
 }
 
-pub fn parse_reg_set_operand(input: TSpan) -> PResult<Node> {
+pub fn parse_reg_set_operand(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, matched)) = ms(parse_reg_set)(input)?;
-    let matched = from_item_tspan(Operand(AddrModeParseType::RegisterSet), sp).with_child(matched);
+    let matched = crate::frontend::from_item_child_tspan(
+        Operand(AddrModeParseType::RegisterSet),
+        matched,
+        sp,
+    );
     Ok((rest, matched))
 }
 
-pub fn parse_reg_set(input: TSpan) -> PResult<Node> {
+pub fn parse_reg_set(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, matched)) = ms(get_reg_set)(input)?;
     let item = NodeKind::TargetSpecific(RegisterSet(matched).into());
     let node = from_item_tspan(item, sp);
@@ -38,7 +42,7 @@ pub fn parse_reg_set(input: TSpan) -> PResult<Node> {
 
 /// Parse opcodes with 2 reg list
 /// eg tfr a,b
-pub fn parse_opcode_reg_pair(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode_reg_pair(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::RegisterPair;
     let (rest, (sp, (a, b))) = ms(sep_pair(get_register, Comma, cut(get_register)))(input)?;
     let node = from_item_tspan(Operand(RegisterPair(a, b)), sp);

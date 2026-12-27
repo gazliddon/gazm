@@ -1,13 +1,13 @@
 #![deny(unused_imports)]
 use unraveler::{
-    alt, cut, delimited_kind, kind, map, match_item, match_span as ms, opt, preceded, sep_list,
-    tuple, Parser,
+    alt, cut, delimited_kind, kind, match_item, match_span as ms, opt, preceded, sep_list, tuple,
+    Parser,
 };
 
 use super::{
-    command_kind, err_nomatch, from_item_child_tspan, from_item_children_tspan, from_item_tspan,
-    get_str, keyword, parse_expr, AstNodeKind, CommandKind, FrontEndError, GazmParser,
-    LabelDefinition, Node, NumberKind, PResult, ParsedFrom, TSpan, Token, TokenKind,
+    command_kind, err_nomatch, from_item_children_tspan, from_item_tspan, get_str, keyword,
+    parse_expr, AstNodeKind, CommandKind, FrontEndError, GazmParser, LabelDefinition, NodeId,
+    NumberKind, PResult, ParsedFrom, TSpan, Token, TokenKind,
 };
 
 fn match_number(input: TSpan) -> PResult<(TSpan, TokenKind)> {
@@ -23,7 +23,7 @@ fn match_float(input: TSpan) -> PResult<(TSpan, TokenKind)> {
 }
 
 impl GazmParser {
-    pub fn parse_number(input: TSpan) -> PResult<Node> {
+    pub fn parse_number(input: TSpan) -> PResult<NodeId> {
         use TokenKind::Number;
         let (rest, (sp, kind)) = match_number(input)?;
 
@@ -36,7 +36,7 @@ impl GazmParser {
         }
     }
 
-    pub fn parse_float(input: TSpan) -> PResult<Node> {
+    pub fn parse_float(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, kind)) = match_float(input)?;
 
         match kind {
@@ -52,7 +52,7 @@ impl GazmParser {
         input: TSpan,
         mut tag_kind: TokenKind,
         to_label_def: F,
-    ) -> PResult<Node> {
+    ) -> PResult<NodeId> {
         let (rest, sp) = tag_kind.parse(input)?;
         let node = from_item_tspan(
             AstNodeKind::Label(to_label_def(sp.extra().intern(get_str(&sp)))),
@@ -61,7 +61,7 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    pub(crate) fn parse_local_label(input: TSpan) -> PResult<Node> {
+    pub(crate) fn parse_local_label(input: TSpan) -> PResult<NodeId> {
         use TokenKind::{At, LocalIdentifier, Pling};
         use {AstNodeKind::LocalLabel, LabelDefinition::Text};
         if let Ok((rest, span)) = LocalIdentifier.parse(input) {
@@ -81,7 +81,7 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    pub fn parse_non_scoped_label(input: TSpan) -> PResult<Node> {
+    pub fn parse_non_scoped_label(input: TSpan) -> PResult<NodeId> {
         use LabelDefinition::Text;
         let (rest, sp) = alt((TokenKind::Label, TokenKind::Identifier))(input)?;
         Ok((
@@ -93,13 +93,13 @@ impl GazmParser {
         ))
     }
 
-    pub fn parse_scoped_label(input: TSpan) -> PResult<Node> {
+    pub fn parse_scoped_label(input: TSpan) -> PResult<NodeId> {
         use LabelDefinition::TextScoped;
         use TokenKind::FqnIdentifier;
         Self::get_label(input, FqnIdentifier, TextScoped)
     }
 
-    pub fn parse_label(input: TSpan) -> PResult<Node> {
+    pub fn parse_label(input: TSpan) -> PResult<NodeId> {
         alt((
             Self::parse_local_label,
             Self::parse_scoped_label,
@@ -107,14 +107,14 @@ impl GazmParser {
         ))(input)
     }
 
-    pub fn parse_label_assignment_pc(input: TSpan) -> PResult<Node> {
+    pub fn parse_label_assignment_pc(input: TSpan) -> PResult<NodeId> {
         alt((
             Self::parse_local_label,
             Self::parse_scoped_label,
             Self::parse_non_scoped_label,
         ))(input)
     }
-    pub fn parse_big_import(input: TSpan) -> PResult<Node> {
+    pub fn parse_big_import(input: TSpan) -> PResult<NodeId> {
         use CommandKind::Import;
         use TokenKind::{CloseBrace, Comma, OpenBrace};
         let (rest, (span, matched)) = ms(preceded(
@@ -165,30 +165,9 @@ impl From<NumberKind> for ParsedFrom {
 }
 
 impl GazmParser {
-    fn get_label_definition(item: &AstNodeKind) -> Option<LabelDefinition> {
-        match item {
-            AstNodeKind::Label(l) | AstNodeKind::LocalLabel(l) => Some(l.clone()),
-            _ => None,
-        }
-    }
-
-    fn parse_local_assignment(input: TSpan) -> PResult<AstNodeKind> {
-        use AstNodeKind::LocalAssignment;
-        map(Self::parse_local_label, |e| {
-            LocalAssignment(Self::get_label_definition(&e.item).unwrap())
-        })(input)
-    }
-
-    fn parse_assignment(input: TSpan) -> PResult<AstNodeKind> {
-        use AstNodeKind::Assignment;
-        map(Self::parse_label, |e| {
-            Assignment(Self::get_label_definition(&e.item).unwrap())
-        })(input)
-    }
-
-    pub fn parse_equate(input: TSpan) -> PResult<Node> {
+    pub fn parse_equate(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (assignment, _, _, expr))) = ms(tuple((
-            alt((Self::parse_local_assignment, Self::parse_assignment)),
+            Self::parse_label,
             // MadMac spellings: `G_END EQU $4040` (no colon) and the
             // gazm-style `G_END: EQU $4040`.
             opt(kind(TokenKind::Colon)),
@@ -196,7 +175,6 @@ impl GazmParser {
             cut(parse_expr),
         )))(input)?;
 
-        let node = from_item_child_tspan(assignment, expr, sp);
-        Ok((rest, node))
+        Ok((rest, Self::assign_label(assignment, sp, Some(expr))?))
     }
 }

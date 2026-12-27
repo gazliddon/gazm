@@ -3,7 +3,7 @@ use crate::cpu_z80::assembler::ISA_DBASE;
 use crate::cpukind::CpuKind;
 use crate::frontend::{
     ascii_lowercase, err_fatal, from_item_children_tspan, from_item_tspan, get_text, parse_expr,
-    Node, PResult, TSpan, Token, TokenKind,
+    NodeId, PResult, TSpan, Token, TokenKind,
 };
 
 use emuz80::isa::{Instruction, InstructionInfo};
@@ -18,8 +18,8 @@ enum Part {
     Pair(Pair),
     Bit(u8),
     Restart(u8),
-    Expr(Node),
-    IndexedExpr(Node),
+    Expr(NodeId),
+    IndexedExpr(NodeId),
 }
 
 /// How specific a template is: more literal parts win, then templates with
@@ -199,7 +199,7 @@ fn operand_type(parts: &[Part]) -> Option<OperandParseType> {
     })
 }
 
-fn children(parts: &[Part]) -> Vec<Node> {
+fn children(parts: &[Part]) -> Vec<NodeId> {
     parts
         .iter()
         .filter_map(|p| match p {
@@ -248,7 +248,7 @@ fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &'static InstructionI
     Ok((rest, (sp, info)))
 }
 
-pub fn parse_opcode(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, info)) = get_opcode(input)?;
     if rest.is_empty() {
         // Inherent forms (NOP, LDIR, RET, ...).
@@ -315,9 +315,4 @@ pub fn parse_opcode(input: TSpan) -> PResult<Node> {
     }
 
     err_fatal(sp, crate::frontend::CpuAssemblyErrorKind::OperandsDontMatch)
-}
-
-pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
-    let (rest, opcode) = parse_opcode(input)?;
-    Ok((rest, vec![opcode]))
 }

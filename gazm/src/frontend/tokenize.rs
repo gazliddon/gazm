@@ -1,6 +1,6 @@
 #![deny(unused_imports)]
 
-use super::{from_item_tspan, AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, Node};
+use super::{AstNodeKind, FrontEndError, FrontEndErrorKind, GazmParser, ParseArena};
 
 use crate::{
     assembler::Assembler,
@@ -88,45 +88,13 @@ impl TryInto<TokenizeResult> for TokenizeRequest {
 
 impl TokenizeRequest {
     pub fn to_result(mut self) -> TokenizeResult {
-        let (node, errors) = self.tokenize();
-        // Consume parser output on this worker. Only the indexed form survives.
-        fn children(
-            tree: &mut AstTree,
-            parent: AstNodeId,
-            nodes: impl IntoIterator<Item = Node>,
-            includes: &mut Vec<AstNodeId>,
-        ) {
-            for child in nodes {
-                let is_include = matches!(child.item, AstNodeKind::Include(_));
-                let id = tree.append(
-                    parent,
-                    ItemWithPos {
-                        item: child.item,
-                        pos: child.ctx,
-                    },
-                );
-                if is_include {
-                    includes.push(id);
-                }
-                children(tree, id, child.children, includes);
-            }
-        }
-        // Count before moving the parser nodes so both long-lived arenas
-        // can be allocated once without retaining geometric spare capacity.
-        fn count(node: &Node) -> usize {
-            1 + node.children.iter().map(count).sum::<usize>()
-        }
-        let capacity = count(&node);
-        let mut tree = AstTree::with_capacity(
-            ItemWithPos {
-                item: node.item,
-                pos: node.ctx,
-            },
-            capacity,
-        );
-        let root = tree.root().id();
-        let mut includes = Vec::new();
-        children(&mut tree, root, node.children, &mut includes);
+        let (tree, errors) = self.tokenize();
+        let includes = tree
+            .root()
+            .descendants()
+            .filter(|n| matches!(n.value().item, AstNodeKind::Include(_)))
+            .map(|n| n.id())
+            .collect();
         TokenizeResult {
             tree: Arc::new(tree),
             includes,
@@ -135,7 +103,7 @@ impl TokenizeRequest {
         }
     }
 
-    pub fn tokenize(&mut self) -> (Node, NewErrorCollector<FrontEndError>) {
+    pub fn tokenize(&mut self) -> (AstTree, NewErrorCollector<FrontEndError>) {
         use crate::frontend::{make_tspan, to_tokens_no_comment_with_errors, LexErrorKind};
 
         // The JRISC backend uses rmac-style text macros (`MACRO name` /
@@ -155,7 +123,7 @@ impl TokenizeRequest {
         }
 
         let (tokens, lex_errors) = to_tokens_no_comment_with_errors(source);
-        let mut final_nodes = vec![];
+
         let mut errors: NewErrorCollector<FrontEndError> =
             NewErrorCollector::new(self.opts.max_errors);
 
@@ -175,28 +143,35 @@ impl TokenizeRequest {
         let item = AstNodeKind::TokenizedFile(source.file.clone(), self.parent.clone());
         if tokens.is_empty() {
             let position = source.get_position(0..0);
-            return (Node::new(item, position), errors);
+            return (
+                AstTree::new(ItemWithPos {
+                    item,
+                    pos: position,
+                }),
+                errors,
+            );
         }
 
-        let mut span =
-            make_tspan(&tokens, source, &self.opts).lift_extra(|extra| super::ParseContext {
+        let arena = ParseArena::new(item, tokens.len());
+        let mut span = make_tspan(&tokens, source, &self.opts, &arena).lift_extra(|extra| {
+            super::ParseContext {
                 names: Some(&self.names),
                 ..extra
-            });
+            }
+        });
 
         let result = GazmParser::parse_all_with_resume(span);
 
         match result {
             Err(e) => errors.add_errors(e),
 
-            Ok((rest, nodes)) => {
-                final_nodes = nodes;
-                span = rest;
-            }
+            Ok(rest) => span = rest,
         }
-
-        let node = from_item_tspan(item, span).with_children_vec(final_nodes);
-        (node, errors)
+        let pos = super::to_pos(span);
+        let mut tree = arena.finish();
+        let root = tree.root().id();
+        tree.value_mut(root).pos = pos;
+        (tree, errors)
     }
 }
 

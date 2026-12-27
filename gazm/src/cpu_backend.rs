@@ -9,7 +9,7 @@
 //! sites:
 //! - `compile` / `size`: `Assembler::compile_node` / `size_node`
 //!   (dispatched on `CpuSpecific`).
-//! - `parse_multi`: the frontend statement parser (dispatched on
+//! - `parse_opcode`: the frontend statement parser (dispatched on
 //!   `CpuKind`).
 //! - `lex`: the identifier classifier (dispatched on `CpuKind`).
 
@@ -52,23 +52,13 @@ macro_rules! cpu_dispatch {
             }
         }
     };
-    (parse_multi, $cpu:ident, $input:ident) => {
+    (parse_opcode, $cpu:ident, $input:ident) => {
         match $cpu {
-            crate::cpukind::CpuKind::Cpu6809 => {
-                crate::cpu6809::frontend::parse_multi_opcode_vec($input)
-            }
-            crate::cpukind::CpuKind::Cpu6800 => {
-                crate::cpu6800::frontend::parse_multi_opcode_vec($input)
-            }
-            crate::cpukind::CpuKind::CpuZ80 => {
-                crate::cpu_z80::frontend::parse_multi_opcode_vec($input)
-            }
-            crate::cpukind::CpuKind::Cpu68000 => {
-                crate::cpu68000::frontend::parse_multi_opcode_vec($input)
-            }
-            crate::cpukind::CpuKind::CpuJagrisc => {
-                crate::cpujrisc::frontend::parse_multi_opcode_vec($input)
-            }
+            crate::cpukind::CpuKind::Cpu6809 => crate::cpu6809::frontend::parse_opcode($input),
+            crate::cpukind::CpuKind::Cpu6800 => crate::cpu6800::frontend::parse_opcode($input),
+            crate::cpukind::CpuKind::CpuZ80 => crate::cpu_z80::frontend::parse_opcode($input),
+            crate::cpukind::CpuKind::Cpu68000 => crate::cpu68000::frontend::parse_opcode($input),
+            crate::cpukind::CpuKind::CpuJagrisc => crate::cpujrisc::frontend::parse_opcode($input),
             _ => {
                 return Err(crate::frontend::error::FrontEndError::error(
                     $input,

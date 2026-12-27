@@ -3,7 +3,7 @@ use unraveler::{alt, map, match_span as ms, opt, pair, sep_pair, succeeded, tag_
 
 use crate::frontend::{
     err_fatal, from_item_child_tspan, from_item_tspan, parse_expr, parse_sq_bracketed, AstNodeKind,
-    CpuSpecific, Node, PResult, TSpan,
+    CpuSpecific, NodeId, PResult, TSpan,
     TokenKind::{Comma, DoubleLessThan, GreaterThan, LessThan},
 };
 
@@ -16,7 +16,7 @@ use crate::help::ErrCode;
 
 /// Parses for simple offset indexed addressing
 /// ```    addr,<index reg>```
-fn parse_offset(input: TSpan) -> PResult<Node> {
+fn parse_offset(input: TSpan) -> PResult<NodeId> {
     let parse_width = opt(alt((
         map(tag_kinds([DoubleLessThan]), |_| IndexWidth::Bits5),
         map(tag_kinds([LessThan]), |_| IndexWidth::Byte),
@@ -34,7 +34,7 @@ fn parse_offset(input: TSpan) -> PResult<Node> {
 
 /// Parses for simple pc offset addressing
 /// ```    offset,pc```
-fn parse_pc_offset(input: TSpan) -> PResult<Node> {
+fn parse_pc_offset(input: TSpan) -> PResult<NodeId> {
     use emu6809::cpu::RegEnum::*;
     let (rest, (sp, expr)) = ms(succeeded(parse_expr, pair(Comma, get_this_reg(PC))))(input)?;
     let item = NodeKind6809::operand_from_index_mode(IndexParseType::PCOffset, false);
@@ -44,7 +44,7 @@ fn parse_pc_offset(input: TSpan) -> PResult<Node> {
 
 /// Parses for extended indirect
 /// ```    \[addr\]```
-fn parse_extended_indirect(input: TSpan) -> PResult<Node> {
+fn parse_extended_indirect(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, matched)) = ms(parse_sq_bracketed(parse_expr))(input)?;
     let item = NodeKind6809::operand_from_index_mode(IndexParseType::ExtendedIndirect, false);
     let matched = from_item_child_tspan(item, matched, sp);
@@ -54,7 +54,7 @@ fn parse_extended_indirect(input: TSpan) -> PResult<Node> {
 /// Parses for an index register form without an offset: `,y`, `,-u`,
 /// `,y+`... In an indirect (bracketed) context the single auto
 /// inc/dec forms are illegal (`[,y+]`), so `indirect` rejects them.
-fn parse_index_only(input: TSpan, indirect: bool) -> PResult<Node> {
+fn parse_index_only(input: TSpan, indirect: bool) -> PResult<NodeId> {
     use ErrCode::*;
 
     let (rest, (sp, matched)) = ms(get_indexed)(input)?;
@@ -70,22 +70,24 @@ fn parse_index_only(input: TSpan, indirect: bool) -> PResult<Node> {
     Ok((rest, matched))
 }
 
-fn parse_indexed_indirect(input: TSpan) -> PResult<Node> {
+fn parse_indexed_indirect(input: TSpan) -> PResult<NodeId> {
     use AstNodeKind::TargetSpecific;
     use CpuSpecific::Cpu6809;
     let indexed_indirect = alt((|i| parse_index_only(i, true), parse_pc_offset, parse_offset));
-    let (rest, mut matched) = parse_sq_bracketed(indexed_indirect)(input)?;
+    let (rest, matched) = parse_sq_bracketed(indexed_indirect)(input)?;
 
-    if let TargetSpecific(Cpu6809(OperandIndexed(amode, _))) = matched.item {
-        matched.item = OperandIndexed(amode, true).into();
-    } else {
-        panic!("Should not happen")
-    };
+    input.extra().arena.edit(matched, |matched| {
+        if let TargetSpecific(Cpu6809(OperandIndexed(amode, _))) = matched.item {
+            matched.item = OperandIndexed(amode, true).into();
+        } else {
+            panic!("Should not happen")
+        };
+    });
 
     Ok((rest, matched))
 }
 
-fn parse_indexed_direct(input: TSpan) -> PResult<Node> {
+fn parse_indexed_direct(input: TSpan) -> PResult<NodeId> {
     alt((
         |i| parse_index_only(i, false),
         parse_pc_offset,
@@ -93,7 +95,7 @@ fn parse_indexed_direct(input: TSpan) -> PResult<Node> {
     ))(input)
 }
 
-pub fn parse_indexed(input: TSpan) -> PResult<Node> {
+pub fn parse_indexed(input: TSpan) -> PResult<NodeId> {
     alt((
         parse_indexed_indirect,
         parse_extended_indirect,

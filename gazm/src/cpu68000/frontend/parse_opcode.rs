@@ -1,7 +1,7 @@
 #![deny(unused_imports)]
 use crate::frontend::{
     err_fatal, fatal, from_item_children_tspan, from_item_tspan, get_label_string, get_text,
-    parse_expr, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, Node, PResult,
+    parse_expr, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, NodeId, PResult,
     TSpan, TokenKind,
 };
 
@@ -149,8 +149,8 @@ fn parse_size_suffix(input: TSpan) -> Option<(Size, TSpan)> {
 /// `expr(An[,Xn])` / `expr(PC[,Xn])`. A bare-identifier base is built
 /// manually so the expression parser's function-call form can't swallow
 /// the parens.
-fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
-    let (rest, expr): (TSpan, Node) = if input
+fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
+    let (rest, expr): (TSpan, NodeId) = if input
         .first()
         .is_some_and(|t| matches!(t.kind, TokenKind::Identifier | TokenKind::Label))
     {
@@ -215,7 +215,7 @@ fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
 }
 
 /// `expr.w` / `expr.l`
-fn parse_abs_suffix(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
+fn parse_abs_suffix(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
     let (rest, (_, expr)) = ms(parse_expr)(input).ok()?;
     let (size, rest) = parse_size_suffix(rest)?;
     let ea = match size {
@@ -226,7 +226,7 @@ fn parse_abs_suffix(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
 }
 
 /// `(expr).w` / `(expr).l`
-fn parse_paren_abs(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
+fn parse_paren_abs(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
     let (rest, _) = TokenKind::OpenBracket.parse(input).ok()?;
     let (rest, (_, expr)) = ms(parse_expr)(rest).ok()?;
     let (rest, _) = TokenKind::CloseBracket.parse(rest).ok()?;
@@ -239,7 +239,7 @@ fn parse_paren_abs(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
 }
 
 /// `#expr`
-fn parse_imm(input: TSpan) -> Option<(Ea68000, TSpan, Node)> {
+fn parse_imm(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
     let (rest, (_, expr)) = ms(preceded(TokenKind::Hash, parse_expr))(input).ok()?;
     Some((Ea68000::Imm, rest, expr))
 }
@@ -279,7 +279,7 @@ fn parse_reglist(input: TSpan) -> Option<(MovemList, TSpan)> {
 // ---------------------------------------------------------------------------
 // one operand
 
-fn parse_operand(input: TSpan) -> Option<(Operand68000, TSpan, Option<Node>)> {
+fn parse_operand(input: TSpan) -> Option<(Operand68000, TSpan, Option<NodeId>)> {
     if let Some((ea, rest, expr)) = parse_imm(input) {
         return Some((Operand68000::Ea(ea), rest, Some(expr)));
     }
@@ -492,7 +492,7 @@ fn parse_opcode_operands<'a>(
     input: TSpan<'a>,
     sp: TSpan<'a>,
     rows: Vec<usize>,
-) -> PResult<'a, (usize, Instr68000, Vec<Node>)> {
+) -> PResult<'a, (usize, Instr68000, Vec<NodeId>)> {
     let is_movem = rows.iter().any(|&i| {
         matches!(
             table().row(i).form,
@@ -560,7 +560,7 @@ fn parse_opcode_operands<'a>(
     Ok((rest, (row, ins, children)))
 }
 
-pub fn parse_opcode(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     // mnemonic (an identifier or classified opcode) plus an optional
     // trailing `.b`/`.w`/`.l` suffix token.
     let (rest, sp, mn, suffix) = {
@@ -700,14 +700,9 @@ pub fn parse_opcode(input: TSpan) -> PResult<Node> {
     Ok((rest, node))
 }
 
-pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
-    let (rest, opcode) = parse_opcode(input)?;
-    Ok((rest, vec![opcode]))
-}
-
 /// Build a symbol expression node for a bare identifier (used by the
 /// sizer when widening a bare absolute).
-pub fn symbol_node(text: &str, sp: TSpan) -> Node {
+pub fn symbol_node(text: &str, sp: TSpan) -> NodeId {
     from_item_tspan(
         AstNodeKind::Label(LabelDefinition::Text(sp.extra().intern(text))),
         sp,

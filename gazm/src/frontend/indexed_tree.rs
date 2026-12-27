@@ -32,13 +32,16 @@ struct Links {
 
 impl Links {
     fn shifted(self, base: usize) -> Self {
-        let shift = |id: NodeId| NodeId::at(base + id.index());
+        self.map_ids(|id| Some(NodeId::at(base + id.index())))
+    }
+
+    fn map_ids(self, map: impl Fn(NodeId) -> Option<NodeId> + Copy) -> Self {
         Self {
-            parent: self.parent.map(shift),
-            prev: self.prev.map(shift),
-            next: self.next.map(shift),
-            first: self.first.map(shift),
-            last: self.last.map(shift),
+            parent: self.parent.and_then(map),
+            prev: self.prev.and_then(map),
+            next: self.next.and_then(map),
+            first: self.first.and_then(map),
+            last: self.last.and_then(map),
         }
     }
 }
@@ -143,7 +146,7 @@ impl<T> IndexedTree<T> {
         NodeId::at(base)
     }
 
-    fn value(&self, id: NodeId) -> &T {
+    pub(crate) fn value(&self, id: NodeId) -> &T {
         match self.slots.get(id.index()) {
             None => &self.values[id.index()],
             Some(Slot::Local(i)) => &self.values[*i as usize],
@@ -171,6 +174,41 @@ impl<T> IndexedTree<T> {
         &mut self.values[i]
     }
 
+    /// Only an uncommitted suffix can be dropped. Earlier statements have
+    /// already been linked to the file root and are never edited by a parser.
+    pub(crate) fn truncate_parse(&mut self, len: usize) {
+        debug_assert!(self.instances.is_empty() && len > 0);
+        self.values.truncate(len);
+        self.links.truncate(len);
+    }
+
+    /// A successful alternative may follow discarded speculative operands.
+    /// Remove those disconnected subtrees before publishing any file IDs.
+    pub(crate) fn finish_parse(&mut self) {
+        debug_assert!(self.instances.is_empty());
+        if self.links.iter().skip(1).any(|l| l.parent.is_none()) {
+            let mut remap = vec![None; self.links.len()];
+            for n in self.root().descendants() {
+                remap[n.id().index()] = Some(n.id());
+            }
+            for (next, id) in remap.iter_mut().flatten().enumerate() {
+                *id = NodeId::at(next);
+            }
+            let mut iter = remap.iter().copied();
+            self.values.retain(|_| iter.next().flatten().is_some());
+            let mut iter = remap.iter().copied();
+            self.links.retain_mut(|links| {
+                if iter.next().flatten().is_none() {
+                    return false;
+                }
+                *links = links.map_ids(|id| remap[id.index()]);
+                true
+            });
+        }
+        self.values.shrink_to_fit();
+        self.links.shrink_to_fit();
+    }
+
     pub(crate) fn orphan(&mut self, value: T) -> NodeId {
         let id = NodeId::at(self.links.len());
         if !self.slots.is_empty() {
@@ -188,7 +226,9 @@ impl<T> IndexedTree<T> {
         id
     }
 
-    fn append_detached(&mut self, parent: NodeId, id: NodeId) {
+    pub(crate) fn append_detached(&mut self, parent: NodeId, id: NodeId) {
+        debug_assert!(self.links[id.index()].parent.is_none());
+        debug_assert_ne!(parent, id);
         let prev = self.links[parent.index()].last;
         self.splice(parent, prev, Some(id), None);
         let child = &mut self.links[id.index()];

@@ -591,7 +591,8 @@ fn document_symbols(text: &str, opts: &Opts) -> Vec<Value> {
     let result = TokenizeRequest::for_single_source_file(source, opts).to_result();
     result
         .tree
-        .nodes()
+        .root()
+        .descendants()
         .filter_map(|node| {
             let name = match &node.value().item {
                 AstNodeKind::Label(definition)

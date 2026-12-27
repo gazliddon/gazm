@@ -9,7 +9,7 @@
 
 use crate::frontend::{
     err_fatal, fatal, from_item_child_tspan, from_item_children_tspan, from_item_tspan,
-    get_label_string, get_text, parse_expr, AstNodeKind, CpuAssemblyErrorKind, Node, PResult,
+    get_label_string, get_text, parse_expr, AstNodeKind, CpuAssemblyErrorKind, NodeId, PResult,
     TSpan, TokenKind,
 };
 
@@ -108,7 +108,7 @@ fn parse_reg_lit(input: TSpan) -> Option<(u8, TSpan)> {
 /// when needed.
 fn reg_operand<'a>(
     input: TSpan<'a>,
-    children: &mut Vec<Node>,
+    children: &mut Vec<NodeId>,
 ) -> Option<(JriscOperand, TSpan<'a>)> {
     if let Some((n, rest)) = parse_reg_lit(input) {
         return Some((JriscOperand::RegLit(n), rest));
@@ -120,7 +120,7 @@ fn reg_operand<'a>(
 
 /// A `#expr` immediate operand (with the `#` already consumed).
 fn imm_after_hash<'a>(
-    children: &mut Vec<Node>,
+    children: &mut Vec<NodeId>,
     input: TSpan<'a>,
 ) -> Option<(JriscOperand, TSpan<'a>)> {
     let (rest, expr) = parse_expr(input).ok()?;
@@ -134,7 +134,7 @@ fn imm_after_hash<'a>(
 /// assembler it was parenthesised).
 fn paren_operand<'a>(
     input: TSpan<'a>,
-    children: &mut Vec<Node>,
+    children: &mut Vec<NodeId>,
 ) -> Option<(JriscOperand, TSpan<'a>)> {
     let (rest, _) = TokenKind::OpenBracket.parse(input).ok()?;
 
@@ -205,14 +205,14 @@ fn parse_cond(input: TSpan) -> Option<(u8, TSpan)> {
 }
 
 /// Parse one JRISC instruction. Returns the node and the rest of the input.
-pub fn parse_opcode(input: TSpan) -> PResult<Node> {
+pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     use TokenKind::{Comma, CpuOpcode, Identifier};
 
     let (rest, (msp, matched)) = ms(alt((CpuOpcode(Cpu), Identifier)))(input)?;
     let name = get_text(matched).to_ascii_lowercase();
     let op = find(&name).ok_or_else(|| fatal(msp, CpuAssemblyErrorKind::UnknownOpcode("JRISC")))?;
 
-    let mut children: Vec<Node> = Vec::new();
+    let mut children: Vec<NodeId> = Vec::new();
     let mut rest = rest;
     let mut op1: Option<JriscOperand> = None;
     let mut op2: Option<JriscOperand> = None;
@@ -344,20 +344,15 @@ pub fn parse_opcode(input: TSpan) -> PResult<Node> {
     Ok((rest, node))
 }
 
-pub fn parse_multi_opcode_vec(input: TSpan) -> PResult<Vec<Node>> {
-    let (rest, opcode) = parse_opcode(input)?;
-    Ok((rest, vec![opcode]))
-}
-
 /// `name REGEQU rN` — equate a name to a JRISC register (rmac). Parsed
 /// like `equ` but the value is the register number, so the register field
 /// evaluation in the assembler can resolve the name.
-pub fn parse_reg_equate(input: TSpan) -> PResult<Node> {
+pub fn parse_reg_equate(input: TSpan) -> PResult<NodeId> {
     use crate::frontend::{keyword, GazmParser, ParsedFrom};
     use unraveler::opt;
 
     let (rest, label_node) = GazmParser::parse_label(input)?;
-    let def = match label_node.item {
+    let def = match input.extra().arena.inspect(label_node, Clone::clone) {
         AstNodeKind::Label(d) => d,
         _ => return err_fatal(input, CpuAssemblyErrorKind::MissingOperand),
     };
@@ -385,7 +380,7 @@ pub fn parse_reg_equate(input: TSpan) -> PResult<Node> {
 
 /// Build a symbol expression node for a bare identifier (used by the
 /// assembler when resolving an absolute).
-pub fn symbol_node(text: &str, sp: TSpan) -> Node {
+pub fn symbol_node(text: &str, sp: TSpan) -> NodeId {
     from_item_tspan(
         AstNodeKind::Label(crate::frontend::LabelDefinition::Text(
             sp.extra().intern(text),

@@ -2,7 +2,7 @@
 
 use super::{
     from_item_child_tspan, from_item_children_tspan, from_item_tspan, get_text, parse_block,
-    parse_expr, AstNodeKind, CommandKind, GazmParser, Node, PResult, StructMemberType, TSpan,
+    parse_expr, AstNodeKind, CommandKind, GazmParser, NodeId, PResult, StructMemberType, TSpan,
     TokenKind::{CloseSquareBracket, Colon, Comma, Identifier, Label, OpenSquareBracket},
 };
 
@@ -13,14 +13,14 @@ use unraveler::{
 use CommandKind::Struct;
 
 impl GazmParser {
-    pub fn parse_array_def(input: TSpan) -> PResult<Node> {
+    pub fn parse_array_def(input: TSpan) -> PResult<NodeId> {
         let (rest, (_, matched, _)) =
             tuple((OpenSquareBracket, parse_expr, CloseSquareBracket))(input)?;
 
         Ok((rest, matched))
     }
 
-    pub fn parse_struct_entry(input: TSpan) -> PResult<Node> {
+    pub fn parse_struct_entry(input: TSpan) -> PResult<NodeId> {
         let (rest, (name, _, (entry_span, entry_type), (array_def_sp, array))) = tuple((
             alt((Label, Identifier)),
             Colon,
@@ -31,7 +31,7 @@ impl GazmParser {
         let size = entry_type.size_item_with(|text| entry_span.extra().intern(text));
 
         let children = [
-            array.unwrap_or(Self::from_num_tspan(1, array_def_sp)),
+            array.unwrap_or_else(|| Self::from_num_tspan(1, array_def_sp)),
             from_item_tspan(size, entry_span),
             from_item_tspan(AstNodeKind::Mul, array_def_sp),
         ];
@@ -44,7 +44,7 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    pub fn parse_struct(input: TSpan) -> PResult<Node> {
+    pub fn parse_struct(input: TSpan) -> PResult<NodeId> {
         let (rest, (sp, (label, entries))) = ms(pair(
             preceded(Struct, alt((Label, Identifier))),
             parse_block(succeeded(
@@ -103,14 +103,22 @@ mod test {
         let ts: Vec<_> = tokens.iter().map(|t| t.kind).collect();
         println!("{:?}", ts);
 
-        let span = make_tspan(&tokens, &sf, &opts);
+        let arena = crate::frontend::ParseArena::default();
+        let span = make_tspan(&tokens, &sf, &opts, &arena);
 
         let (rest, matched) = GazmParser::parse_struct(span).unwrap();
 
-        let sub_kinds: Vec<_> = matched.children.iter().map(|t| &t.item).collect();
-        println!("Children: {:?}", sub_kinds);
-
-        let items = get_items(&matched);
+        assert!(rest.is_empty());
+        arena.commit(matched);
+        let tree = arena.finish();
+        let entry = tree.root().children().next().unwrap();
+        let items = (
+            entry.value().item.clone(),
+            entry
+                .children()
+                .map(|child| child.value().item.clone())
+                .collect::<thin_vec::ThinVec<_>>(),
+        );
         let desired = (
             StructDef("my_struct".to_owned()),
             thin_vec![
@@ -121,7 +129,5 @@ mod test {
         );
 
         assert_eq!(items, desired);
-
-        assert!(rest.is_empty());
     }
 }
