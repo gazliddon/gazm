@@ -42,6 +42,8 @@ Add machines under `gazm/assets/examples/<family>/<machine>/` with a buildable `
 
 ## Offline help and tests
 
+Edit opcode help in `gazm/assets/help/6800/<mnemonic>.md` or `gazm/assets/help/6809/<mnemonic>.md`. Use lowercase filenames and a fenced `asm` example. Each processor has its own page even when mnemonics match. Shared diagnostics live directly in `gazm/assets/help/`. Rebuild Gazm to update both editor hovers and command-line help.
+
 From a project directory run `gazm explain --list`, `gazm explain --search register` or `gazm explain lda --cpu 6809`. Put `;;;` lines above labels to document routines for hover and `gazm explain`. Project guides live in `docs/*.md`. Multi-target projects default to the target named main. Use `--target` to select another.
 
 Run `gazm test` to assemble once and execute isolated 6809 or 6800 [test blocks](gazm/assets/guides/testing.md). Use `gazm test paddle --trace` for instruction costs or `gazm test --failed --json` for machine-readable failures. Only `--machine` runs the project's shell script. Review it before running it.

@@ -67,6 +67,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opcode_examples_assemble_on_their_target_cpu() {
+        use crate::{assembler::Assembler, opts::Opts};
+        let dir = std::env::temp_dir().join(format!("gazm-help-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for &(target, mnemonic) in OPCODES {
+            let cpu = match target {
+                "6800" => CpuKind::Cpu6800,
+                "6809" => CpuKind::Cpu6809,
+                _ => panic!("Unknown CPU {target}"),
+            };
+            let code = opcode_text(target, mnemonic)
+                .and_then(|page| page.split_once("```asm\n"))
+                .and_then(|(_, rest)| rest.split_once("\n```"))
+                .map(|(code, _)| code)
+                .unwrap_or_else(|| panic!("Missing example for {target} {mnemonic}"));
+            let path = dir.join(format!("{target}-{mnemonic}.gazm"));
+            std::fs::write(&path, format!("    org $1000\n{code}\n")).unwrap();
+            let mut asm = Assembler::new(Opts {
+                cpu,
+                project_file: path,
+                assemble_dir: Some(dir.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let result = asm.assemble();
+            assert!(result.is_ok(), "{target} {mnemonic}: {result:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_motorola_mnemonic_has_help() {
         for name in crate::cpu6809::assembler::ISA_DBASE.mnemonics() {
             assert!(opcode_help(CpuKind::Cpu6809, name).is_some(), "6809 {name}");

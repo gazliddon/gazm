@@ -15,10 +15,14 @@ pub fn generate_rust_code(entries: &[HelpEntry]) -> String {
             .unwrap_or_default();
         // Quote Markdown as Rust literals, including embedded quotes and backslashes.
         let body = format!("{:?}", entry.text.trim());
-        if let Some((name, cpu)) = stem
-            .strip_prefix("opcode_")
-            .and_then(|s| s.rsplit_once('_'))
-        {
+        // Diagnostics live directly under help/. Each CPU owns its mnemonic pages.
+        let directory = entry
+            .file
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        if let Some(cpu @ ("6800" | "6809")) = directory {
+            let name = stem;
             names.push(format!("({cpu:?}, {name:?}),"));
             opcodes.push(format!("({cpu:?}, {name:?}) => Some({body}),"));
         } else {
