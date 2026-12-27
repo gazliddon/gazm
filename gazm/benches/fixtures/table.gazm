@@ -1,0 +1,5 @@
+    macro gen_table(base) {
+        repeat 32, i {
+            fdb base + i*2
+        }
+    }

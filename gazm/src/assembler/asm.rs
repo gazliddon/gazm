@@ -540,12 +540,13 @@ impl Assembler {
         // The semantic lowering currently needs an owned AST representation,
         // so it clones the parser tree; retaining this cache avoids reparsing
         // the root file on every LSP rebuild.
-        let tokes = self
-            .token_store
-            .tokens
-            .get(&file)
-            .expect("project file was tokenized")
-            .clone();
+        let tokes = status("Clone root", |_| {
+            self.token_store
+                .tokens
+                .get(&file)
+                .expect("project file was tokenized")
+                .clone()
+        });
         self.assemble_tokens(&tokes.node)
     }
 
@@ -588,18 +589,23 @@ impl Assembler {
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_nodes(self, tokens)?;
 
         status("Compiling", |_| {
-            let plan = super::sizer::size(self, &ast_tree)?;
+            let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;
+            crate::messages::record_plan_entries(plan.len());
             // Non-fatal diagnostics raised during sizing (e.g. a failed
             // `assert`) must still fail the build, like semantic-phase
             // diagnostics do.
             if self.asm_out.errors.has_errors() {
                 return Err(GazmErrorKind::Diagnostics(self.asm_out.errors.clone()));
             }
-            super::compile::compile(self, &ast_tree, &plan)?;
+            crate::messages::phase("emission", || {
+                super::compile::compile(self, &ast_tree, &plan)
+            })?;
             Ok::<(), GazmErrorKind>(())
         })?;
 
-        let lookup = LabelUsageAndDefintions::new(&ast_tree, &self.asm_out.symbols, docs);
+        let lookup = status("Lookup", |_| {
+            LabelUsageAndDefintions::new(&ast_tree, &self.asm_out.symbols, docs)
+        });
         self.asm_out.ast = Some(ast_tree);
         self.asm_out.lookup = Some(lookup);
         Ok(())

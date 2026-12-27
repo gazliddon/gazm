@@ -9,7 +9,6 @@ anyhow="1.0.104"
 ariadne = "0.6"
 clap = { version = "4.6.6", features = ["derive", "color", "cargo"] }
 colored = "2.2.0"
-ego-tree="0.11.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-chrome = { version = "0.7.2", optional = true }
@@ -22,6 +21,7 @@ rmp-serde = "1"
 serde_yaml = "0.9.25"
 
 thin-vec="0.2.19"
+smallvec = "1.16.6"
 thiserror="1.0.69"
 toml="0.8.23"
 logos="0.16.1"
@@ -45,17 +45,24 @@ glob = "0.3.4"
 convert_case = "0.6.0"
 
 [features]
+eval-profile = []
 default = []
 chrome-trace = ["dep:tracing-chrome"]
 
 [dev-dependencies]
 pretty_assertions="1.4.0"
 criterion = "0.5.1"
+dhat = "0.3.3"
 gazm-metadata = { path = "../gazm-metadata" }
 
 [[bench]]
 name = "pipeline"
 harness = false
+
+[[bench]]
+name = "heap"
+harness = false
+
 
 [build-dependencies]
 glob = "0.3.1"

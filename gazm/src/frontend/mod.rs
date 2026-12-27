@@ -5,6 +5,7 @@ mod error;
 mod expr;
 mod gazmunraveller;
 mod identifier;
+mod indexed_tree;
 mod labeldefinition;
 mod lexer;
 mod macros;
@@ -24,7 +25,8 @@ mod utils;
 
 // Public inside module
 pub use {
-    commands::*, error::*, expr::*, gazmunraveller::*, identifier::*, labeldefinition::*, lexer::*,
-    macros::*, misc::*, newparse::*, node::*, nodeiter::*, nodekind::*, parse::*, parse_operand::*,
-    parsetext::*, struct_def::*, structs::*, token_store::*, tokenize::*, utils::*,
+    commands::*, error::*, expr::*, gazmunraveller::*, identifier::*, indexed_tree::*,
+    labeldefinition::*, lexer::*, macros::*, misc::*, newparse::*, node::*, nodeiter::*,
+    nodekind::*, parse::*, parse_operand::*, parsetext::*, struct_def::*, structs::*,
+    token_store::*, tokenize::*, utils::*,
 };

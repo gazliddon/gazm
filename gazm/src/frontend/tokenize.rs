@@ -290,7 +290,7 @@ impl Assembler {
             return Ok(GetTokensResult::Tokens(tokes));
         }
 
-        let sf = self.read_source(&requested_file)?;
+        let sf = crate::messages::phase("read_source", || self.read_source(&requested_file))?;
 
         let toke_req = TokenizeRequest {
             source_file: sf.clone(),
@@ -397,7 +397,7 @@ where
         }
 
         // Let's tokenize!
-        let tokenized = tokenize_fn(to_tokenize);
+        let tokenized = crate::messages::phase("lex_parse", || tokenize_fn(to_tokenize));
 
         // And lets check the results
         for tokes in tokenized.into_iter() {

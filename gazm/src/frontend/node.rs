@@ -105,3 +105,36 @@ where
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct Dummy {}
 impl CtxTrait for Dummy {}
+
+impl<I: Clone, C: CtxTrait> BaseNode<I, C> {
+    /// Index a cached parse tree without modifying it. The projection
+    /// selects the payload needed by the consumer of the indexed tree.
+    pub fn indexed<T>(&self, project: fn(&Self) -> T) -> super::IndexedTree<T> {
+        let mut tree = super::IndexedTree::new(project(self));
+        let root = tree.root().id();
+        self.index_children(&mut tree, root, project);
+        tree
+    }
+
+    pub(crate) fn index_subtree<T>(
+        &self,
+        tree: &mut super::IndexedTree<T>,
+        project: fn(&Self) -> T,
+    ) -> super::NodeId {
+        let root = tree.orphan(project(self));
+        self.index_children(tree, root, project);
+        root
+    }
+
+    fn index_children<T>(
+        &self,
+        tree: &mut super::IndexedTree<T>,
+        parent: super::NodeId,
+        project: fn(&Self) -> T,
+    ) {
+        for child in &self.children {
+            let id = tree.append(parent, project(child));
+            child.index_children(tree, id, project);
+        }
+    }
+}

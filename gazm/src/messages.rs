@@ -26,6 +26,11 @@ thread_local! {
 #[derive(Debug, Clone, Default)]
 pub struct TimingReport {
     pub stages: Vec<(String, std::time::Duration)>,
+    /// Subphase durations are kept separate from the top-level stage total.
+    pub phases: std::collections::BTreeMap<&'static str, std::time::Duration>,
+    pub plan_entries: usize,
+    #[cfg(feature = "eval-profile")]
+    pub eval_calls: usize,
     pub source_files: usize,
     pub source_lines: usize,
     pub token_cache_hits: usize,
@@ -51,6 +56,41 @@ pub fn capture<R>(f: impl FnOnce() -> R) -> (R, String, TimingReport) {
             (result, output, report)
         })
     })
+}
+
+/// Accumulate repeated batches (e.g. reads at different include depths).
+pub(crate) fn phase<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    let Some(start) = CAPTURED_TIMING.with(|t| t.borrow().is_some().then(Instant::now)) else {
+        return f();
+    };
+    let result = f();
+    let elapsed = start.elapsed();
+    CAPTURED_TIMING.with(|t| {
+        if let Some(report) = t.borrow_mut().as_mut() {
+            *report.phases.entry(name).or_default() += elapsed;
+        }
+    });
+    result
+}
+
+/// Time only the public evaluation boundary, so nested expressions count once.
+#[cfg(feature = "eval-profile")]
+pub(crate) fn measure_eval<T>(f: impl FnOnce() -> T) -> T {
+    let result = phase("expression_eval", f);
+    CAPTURED_TIMING.with(|t| {
+        if let Some(report) = t.borrow_mut().as_mut() {
+            report.eval_calls += 1;
+        }
+    });
+    result
+}
+
+pub(crate) fn record_plan_entries(count: usize) {
+    CAPTURED_TIMING.with(|t| {
+        if let Some(report) = t.borrow_mut().as_mut() {
+            report.plan_entries = count;
+        }
+    });
 }
 
 pub fn record_parse_stats(source_files: usize, source_lines: usize) {
@@ -227,9 +267,9 @@ impl EventFields {
     }
 }
 
-pub fn status<F, Y, S>(text: S, mut f: F) -> Y
+pub fn status<F, Y, S>(text: S, f: F) -> Y
 where
-    F: FnMut(()) -> Y,
+    F: FnOnce(()) -> Y,
     S: Into<String>,
 {
     let text = text.into();
@@ -345,4 +385,25 @@ macro_rules! status_err {
 #[allow(dead_code)]
 pub fn span() -> Span {
     tracing::info_span!("operation")
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn subphases_do_not_inflate_stage_totals_or_leak_between_captures() {
+        let (_, _, report) = capture(|| {
+            status("Compiling", |_| {
+                phase("sizing", || record_plan_entries(3));
+                phase("emission", || ());
+            });
+        });
+        assert_eq!(report.stages.len(), 1);
+        assert_eq!(report.plan_entries, 3);
+        assert!(report.phases["sizing"] + report.phases["emission"] <= report.stages[0].1);
+        let (_, _, next) = capture(|| ());
+        assert!(next.phases.is_empty());
+        assert_eq!(next.plan_entries, 0);
+    }
 }

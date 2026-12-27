@@ -1,4 +1,5 @@
 #![forbid(unused_imports)]
+use crate::frontend::{IndexedTree, NodeId};
 use std::collections::VecDeque;
 
 pub type ScopeId = u64;
@@ -13,13 +14,13 @@ pub struct ScopeEntry {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct StackTree<T> {
-    tree: ego_tree::Tree<T>,
-    current_node: ego_tree::NodeId,
+    tree: IndexedTree<T>,
+    current_node: NodeId,
 }
 
 impl<T> StackTree<T> {
     pub fn new(root: T) -> Self {
-        let tree = ego_tree::Tree::new(root);
+        let tree = IndexedTree::new(root);
         let id = tree.root().id();
 
         Self {
@@ -28,24 +29,22 @@ impl<T> StackTree<T> {
         }
     }
 
-    pub fn get_current_node(&self) -> ego_tree::NodeId {
+    pub fn get_current_node(&self) -> NodeId {
         self.current_node
     }
 
-    pub fn add(&mut self, name: T) -> ego_tree::NodeId {
-        let mut node = self.tree.get_mut(self.current_node).unwrap();
-        let ret = node.append(name);
-        ret.id()
+    pub fn add(&mut self, name: T) -> NodeId {
+        self.tree.append(self.current_node, name)
     }
 
-    pub fn push(&mut self, name: T) -> ego_tree::NodeId {
+    pub fn push(&mut self, name: T) -> NodeId {
         let id = self.add(name);
         self.current_node = id;
         id
     }
 
-    pub fn pop(&mut self) -> ego_tree::NodeId {
-        let mut top = self.tree.get_mut(self.current_node).unwrap();
+    pub fn pop(&mut self) -> NodeId {
+        let top = self.tree.get(self.current_node).unwrap();
 
         if let Some(p) = top.parent() {
             self.current_node = p.id();
@@ -54,7 +53,7 @@ impl<T> StackTree<T> {
         self.get_current_node()
     }
 
-    pub fn get_tree(&self) -> &ego_tree::Tree<T> {
+    pub fn get_tree(&self) -> &IndexedTree<T> {
         &self.tree
     }
 }
@@ -113,15 +112,15 @@ impl ScopeBuilder {
         Self::default()
     }
 
-    pub fn get_current_scope(&self) -> ego_tree::NodeId {
+    pub fn get_current_scope(&self) -> NodeId {
         self.scope_tree.get_current_node()
     }
 
-    pub fn push_new(&mut self, name: &str) -> ego_tree::NodeId {
+    pub fn push_new(&mut self, name: &str) -> NodeId {
         self.scope_tree.push(name.to_string())
     }
 
-    pub fn pop(&mut self) -> ego_tree::NodeId {
+    pub fn pop(&mut self) -> NodeId {
         self.scope_tree.pop()
     }
 
@@ -129,7 +128,7 @@ impl ScopeBuilder {
         self.get_fqn(self.get_current_scope())
     }
 
-    pub fn get_fqn(&self, id: ego_tree::NodeId) -> String {
+    pub fn get_fqn(&self, id: NodeId) -> String {
         let t = self.scope_tree.get_tree();
 
         let mut node = t.get(id).unwrap();

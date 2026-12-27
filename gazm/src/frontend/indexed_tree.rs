@@ -1,0 +1,272 @@
+//! Indexed form of a parsed tree. Slots never move logically or get reused.
+//! A detached subtree remains addressable, e.g. through a macro definition ID.
+use std::num::NonZeroU32;
+
+/// IDs are local to a tree. The nonzero encoding keeps Option<NodeId> compact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(NonZeroU32);
+
+impl NodeId {
+    fn at(index: usize) -> Self {
+        Self(NonZeroU32::new((index + 1).try_into().expect("tree exceeds u32 capacity")).unwrap())
+    }
+    fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
+/// Links are stored separately so walks over IDs needn't load large payloads.
+/// Each child list is doubly linked, with no allocation per parent.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Links {
+    parent: Option<NodeId>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+    first: Option<NodeId>,
+    last: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedTree<T> {
+    values: Vec<T>,
+    links: Vec<Links>,
+}
+
+impl<T> IndexedTree<T> {
+    pub fn new(root: T) -> Self {
+        Self {
+            values: vec![root],
+            links: vec![Links::default()],
+        }
+    }
+
+    pub fn root(&self) -> NodeRef<'_, T> {
+        self.node(NodeId::at(0))
+    }
+
+    pub fn get(&self, id: NodeId) -> Option<NodeRef<'_, T>> {
+        self.values.get(id.index()).map(|_| self.node(id))
+    }
+
+    fn node(&self, id: NodeId) -> NodeRef<'_, T> {
+        NodeRef { tree: self, id }
+    }
+
+    pub fn nodes(&self) -> impl ExactSizeIterator<Item = NodeRef<'_, T>> {
+        (0..self.values.len()).map(|i| self.node(NodeId::at(i)))
+    }
+
+    /// Insertion order, including detached nodes, for local label resolution.
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.values.iter_mut()
+    }
+
+    pub(crate) fn value_mut(&mut self, id: NodeId) -> &mut T {
+        &mut self.values[id.index()]
+    }
+
+    pub(crate) fn orphan(&mut self, value: T) -> NodeId {
+        let id = NodeId::at(self.values.len());
+        self.values.push(value);
+        self.links.push(Links::default());
+        id
+    }
+
+    pub(crate) fn append(&mut self, parent: NodeId, value: T) -> NodeId {
+        let id = self.orphan(value);
+        self.append_detached(parent, id);
+        id
+    }
+
+    fn append_detached(&mut self, parent: NodeId, id: NodeId) {
+        let prev = self.links[parent.index()].last;
+        self.splice(parent, prev, Some(id), None);
+        let child = &mut self.links[id.index()];
+        child.parent = Some(parent);
+        child.prev = prev;
+    }
+
+    /// Repair both neighbours (or parent endpoints) in one place, for
+    /// append, removal and replacement alike.
+    fn splice(
+        &mut self,
+        parent: NodeId,
+        prev: Option<NodeId>,
+        middle: Option<NodeId>,
+        next: Option<NodeId>,
+    ) {
+        if let Some(left) = prev {
+            self.links[left.index()].next = middle.or(next);
+        } else {
+            self.links[parent.index()].first = middle.or(next);
+        }
+        if let Some(right) = next {
+            self.links[right.index()].prev = middle.or(prev);
+        } else {
+            self.links[parent.index()].last = middle.or(prev);
+        }
+    }
+
+    pub(crate) fn detach(&mut self, id: NodeId) {
+        let link = &mut self.links[id.index()];
+        if let Some(parent) = link.parent.take() {
+            let (prev, next) = (link.prev.take(), link.next.take());
+            self.splice(parent, prev, None, next);
+        }
+    }
+
+    /// Macro replacements inherit arguments. Includes bring their own body.
+    pub(crate) fn replace(&mut self, old: NodeId, new: NodeId, take_children: bool) {
+        let old_links = self.links[old.index()];
+        let parent = old_links.parent.expect("cannot replace root or orphan");
+        assert!(self.links[new.index()].parent.is_none() && new != self.root().id());
+        let mut ancestor = Some(parent);
+        while let Some(id) = ancestor {
+            assert_ne!(id, new, "replacement would create a cycle");
+            ancestor = self.links[id.index()].parent;
+        }
+        let mut replacement = self.links[new.index()];
+        if take_children {
+            assert!(replacement.first.is_none());
+            replacement.first = self.links[old.index()].first.take();
+            replacement.last = self.links[old.index()].last.take();
+            let mut child = replacement.first;
+            while let Some(id) = child {
+                self.links[id.index()].parent = Some(new);
+                child = self.links[id.index()].next;
+            }
+        }
+        self.splice(parent, old_links.prev, Some(new), old_links.next);
+        self.links[new.index()] = Links {
+            parent: Some(parent),
+            prev: old_links.prev,
+            next: old_links.next,
+            ..replacement
+        };
+        let removed = &mut self.links[old.index()];
+        removed.parent = None;
+        removed.prev = None;
+        removed.next = None;
+    }
+
+    /// Move terms to the end in postfix order, preserving their subtrees.
+    pub(crate) fn reorder(&mut self, parent: NodeId, order: impl Iterator<Item = NodeId>) {
+        for id in order {
+            assert_eq!(self.links[id.index()].parent, Some(parent));
+            self.detach(id);
+            self.append_detached(parent, id);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NodeRef<'a, T> {
+    tree: &'a IndexedTree<T>,
+    id: NodeId,
+}
+impl<T> Copy for NodeRef<'_, T> {}
+impl<T> Clone for NodeRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T> NodeRef<'a, T> {
+    fn links(self) -> &'a Links {
+        &self.tree.links[self.id.index()]
+    }
+
+    pub fn id(self) -> NodeId {
+        self.id
+    }
+
+    pub fn value(self) -> &'a T {
+        &self.tree.values[self.id.index()]
+    }
+
+    pub fn parent(self) -> Option<Self> {
+        self.links().parent.map(|id| self.tree.node(id))
+    }
+
+    pub fn first_child(self) -> Option<Self> {
+        self.links().first.map(|id| self.tree.node(id))
+    }
+
+    fn next_sibling(self) -> Option<Self> {
+        self.links().next.map(|id| self.tree.node(id))
+    }
+
+    pub fn children(self) -> impl Iterator<Item = Self> + 'a {
+        std::iter::successors(self.first_child(), |node| node.next_sibling())
+    }
+
+    /// Stack-free preorder including self. Never follow this root's sibling.
+    pub fn descendants(self) -> impl Iterator<Item = Self> + 'a {
+        std::iter::successors(Some(self), move |node| {
+            if let Some(first) = node.first_child() {
+                return Some(first);
+            }
+            let mut current = *node;
+            while current.id != self.id {
+                if let Some(next) = current.next_sibling() {
+                    return Some(next);
+                }
+                current = current.parent()?;
+            }
+            None
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{BaseNode, Dummy};
+
+    fn walk(root: NodeRef<'_, char>) -> String {
+        root.descendants().map(|n| *n.value()).collect()
+    }
+
+    #[test]
+    fn parsed_nodes_can_be_indexed_independently_and_included_twice() {
+        let leaf = |x| BaseNode::<char>::new(x, Dummy::default());
+        let parsed = leaf('a').with_child(leaf('b'));
+        let mut tree = leaf('r')
+            .with_children(&[leaf('1'), leaf('2')])
+            .indexed(|n| n.item);
+        let ids: Vec<_> = tree.root().children().map(|n| n.id()).collect();
+        for id in ids {
+            let new = parsed.index_subtree(&mut tree, |n| n.item);
+            tree.replace(id, new, false);
+            assert!(tree.get(id).unwrap().parent().is_none());
+        }
+        let first = tree.root().first_child().unwrap().id();
+        *tree.value_mut(first) = 'x';
+        assert_eq!(walk(tree.root()), "rxbab");
+        assert_eq!(walk(tree.get(first).unwrap()), "xb");
+        assert_eq!(walk(parsed.indexed(|n| n.item).root()), "ab");
+    }
+
+    #[test]
+    fn macro_replacement_reordering_and_detachment_keep_ids_and_links() {
+        let mut tree = IndexedTree::new('r');
+        let root = tree.root().id();
+        let call = tree.append(root, 'm');
+        let a = tree.append(call, 'a');
+        let plus = tree.append(call, '+');
+        let b = tree.append(call, 'b');
+        tree.append(root, 'z');
+        let new = tree.orphan('n');
+        tree.replace(call, new, true);
+        assert_eq!(walk(tree.get(call).unwrap()), "m");
+        assert_eq!(tree.get(a).unwrap().parent().unwrap().id(), new);
+        tree.reorder(new, [a, b, plus].into_iter());
+        assert_eq!(walk(tree.root()), "rnab+z");
+        tree.detach(b);
+        assert_eq!(walk(tree.root()), "rna+z");
+        assert_eq!(walk(tree.get(b).unwrap()), "b");
+        tree.detach(new);
+        assert_eq!(walk(tree.root()), "rz");
+        assert_eq!(walk(tree.get(new).unwrap()), "na+");
+    }
+}

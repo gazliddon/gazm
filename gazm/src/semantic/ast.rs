@@ -21,10 +21,9 @@ use crate::{
 
 use grl_symbols::prelude::{ScopeNav, ScopeNavTrait};
 
-pub type AstTree<T = ItemWithPos> = ego_tree::Tree<T>;
-pub type AstNodeRef<'a, T = ItemWithPos> = ego_tree::NodeRef<'a, T>;
-pub type AstNodeId = ego_tree::NodeId;
-pub type AstNodeMut<'a, T = ItemWithPos> = ego_tree::NodeMut<'a, T>;
+pub type AstTree<T = ItemWithPos> = crate::frontend::IndexedTree<T>;
+pub type AstNodeRef<'a, T = ItemWithPos> = crate::frontend::NodeRef<'a, T>;
+pub type AstNodeId = crate::frontend::NodeId;
 
 fn similar_names<'a, I>(name: &str, candidates: I) -> Vec<String>
 where
@@ -91,44 +90,24 @@ impl std::fmt::Display for Ast {
 
 impl Ast {
     pub fn from_node(node: &Node) -> Self {
-        let mut ret = AstTree::new(ItemWithPos::new(node));
-
-        for c in &node.children {
-            Self::add_node(&mut ret.root_mut(), c);
-        }
-        Ast { tree: ret }
-    }
-
-    fn add_node(parent: &mut AstNodeMut, node: &Node) {
-        let ipos = ItemWithPos::new(node);
-        let mut this_node = parent.append(ipos);
-
-        for n in &node.children {
-            Self::add_node(&mut this_node, n);
+        Self {
+            tree: node.indexed(ItemWithPos::new),
         }
     }
 
     pub fn create_ast_node(&mut self, node: &Node) -> AstNodeId {
-        let ipos = ItemWithPos::new(node);
-
-        let mut this_node = self.as_mut().orphan(ipos);
-
-        for n in &node.children {
-            Self::add_node(&mut this_node, n);
-        }
-        this_node.id()
+        node.index_subtree(&mut self.tree, ItemWithPos::new)
     }
 
     pub fn create_orphan(&mut self, item: AstNodeKind, pos: Position) -> AstNodeId {
-        self.as_mut().orphan(ItemWithPos { item, pos }).id()
+        self.as_mut().orphan(ItemWithPos { item, pos })
     }
 
     pub fn alter_node<F>(&mut self, node_id: AstNodeId, f: F)
     where
         F: Fn(&mut ItemWithPos),
     {
-        let mut this_node_mut = self.as_mut().get_mut(node_id).unwrap();
-        f(this_node_mut.value())
+        f(self.tree.value_mut(node_id))
     }
 }
 
@@ -147,21 +126,11 @@ impl<T> Ast<T> {
     }
 
     pub fn replace_node(&mut self, old_node_id: AstNodeId, new_node_id: AstNodeId) {
-        let mut old_node = self
-            .as_mut()
-            .get_mut(old_node_id)
-            .expect("can't retrieve old node");
-        old_node.insert_id_after(new_node_id);
-        old_node.detach();
+        self.tree.replace(old_node_id, new_node_id, false);
     }
 
     pub fn replace_node_take_children(&mut self, old_node_id: AstNodeId, new_node_id: AstNodeId) {
-        let mut replacement_node = self
-            .as_mut()
-            .get_mut(new_node_id)
-            .expect("Can't fetch replacement node");
-        replacement_node.reparent_from_id_append(old_node_id);
-        self.replace_node(old_node_id, new_node_id);
+        self.tree.replace(old_node_id, new_node_id, true);
     }
 
     pub fn detach_nodes_filter<I, F>(&mut self, i: I, f: F) -> ThinVec<AstNodeId>
@@ -172,7 +141,7 @@ impl<T> Ast<T> {
         i.filter(|id| {
             let node = self.as_ref().get(*id).unwrap();
             if f(node) {
-                self.as_mut().get_mut(*id).unwrap().detach();
+                self.as_mut().detach(*id);
                 true
             } else {
                 false
@@ -256,24 +225,26 @@ impl<'a> AstCtx<'a> {
     }
 
     pub fn from_nodes(ctx: &'a mut Assembler, node: &Node) -> GResult<Self> {
-        let tree = Ast::from_node(node);
+        let tree = status("AST conversion", |_| Ast::from_node(node));
         let r = Self::new(tree, ctx)?;
         Ok(r)
     }
 
     fn process(&mut self) -> GResult<()> {
         status("Semantic analysis", |_| {
-            self.inline_includes()?;
-            self.gather_docs()?;
-            self.create_scopes()?;
-            self.postfix_expressions()?;
-            self.rename_locals();
-            self.process_macros_definitions()?;
-            self.generate_struct_symbols()?;
-            self.scope_assignments()?;
-            self.process_imports()?;
-            self.scope_labels()?;
-            self.evaluate_assignments()?;
+            crate::messages::phase("inline_includes", || self.inline_includes())?;
+            crate::messages::phase("gather_docs", || self.gather_docs())?;
+            crate::messages::phase("create_scopes", || self.create_scopes())?;
+            crate::messages::phase("postfix_expressions", || self.postfix_expressions())?;
+            crate::messages::phase("rename_locals", || self.rename_locals());
+            crate::messages::phase("process_macros_definitions", || {
+                self.process_macros_definitions()
+            })?;
+            crate::messages::phase("generate_struct_symbols", || self.generate_struct_symbols())?;
+            crate::messages::phase("scope_assignments", || self.scope_assignments())?;
+            crate::messages::phase("process_imports", || self.process_imports())?;
+            crate::messages::phase("scope_labels", || self.scope_labels())?;
+            crate::messages::phase("evaluate_assignments", || self.evaluate_assignments())?;
 
             if self.ctx.asm_out.errors.has_errors() {
                 return Err(GazmErrorKind::Diagnostics(self.ctx.asm_out.errors.clone()));
@@ -354,7 +325,7 @@ impl<'a> AstCtx<'a> {
             if let AstNodeKind::Doc(text, ..) = &node.value().item {
                 let parent_id = node.parent().unwrap().id();
                 doc_map.insert(parent_id, text.to_string());
-                self.get_tree_mut().get_mut(id).unwrap().detach();
+                self.get_tree_mut().detach(id);
             }
         }
 
@@ -611,18 +582,9 @@ impl<'a> AstCtx<'a> {
             self.node_error(msg, node_id, true)
         })?;
 
-        // Remove and reappend each node
-
-        for t in ret.iter().map(|t| t.node) {
-            self.get_tree_mut()
-                .get_mut(t)
-                .expect("Couldn't Fetch mut child")
-                .detach();
-            self.get_tree_mut().get_mut(node_id).unwrap().append_id(t);
-        }
-
-        self.get_tree_mut().get_mut(node_id).unwrap().value().item = AstNodeKind::PostFixExpr;
-
+        self.get_tree_mut()
+            .reorder(node_id, ret.iter().map(|t| t.node));
+        self.get_tree_mut().value_mut(node_id).item = AstNodeKind::PostFixExpr;
         Ok(())
     }
 
@@ -1304,7 +1266,7 @@ mod generic_tests {
     #[test]
     fn ast_container_accepts_arbitrary_node_values() {
         let mut tree = AstTree::<String>::new("root".to_owned());
-        tree.root_mut().append("child".to_owned());
+        tree.append(tree.root().id(), "child".to_owned());
         let ast = Ast::new(tree);
 
         assert_eq!(ast.descendants().count(), 2);

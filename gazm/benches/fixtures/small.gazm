@@ -1,0 +1,5 @@
+    org $1000
+    lda #42
+    adda #1
+    rts
+    writebin "fixture.bin", $1000, 5

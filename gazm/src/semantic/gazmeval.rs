@@ -5,14 +5,14 @@ use thiserror::Error;
 
 use crate::{
     error::AstError,
-    frontend::{AstNodeKind, BinaryOp, LabelDefinition, ParsedFrom},
+    frontend::{AstNodeKind, BinaryOp, LabelDefinition},
     gazmsymbols::{SymbolError, SymbolTreeReader},
     semantic::{AstNodeId, AstNodeRef},
 };
 
 use grl_eval::GetPriority;
 use grl_sources::Position;
-use grl_utils::Stack;
+use smallvec::SmallVec;
 
 #[derive(Error, Debug, Clone)]
 pub enum EvalErrorEnum {
@@ -42,6 +42,10 @@ pub enum EvalErrorEnum {
     FloatResult,
     #[error("Bitwise and shift operators require integer operands")]
     FloatBitwiseOp,
+    #[error("Integer division by zero")]
+    DivisionByZero,
+    #[error("Integer division overflow")]
+    DivisionOverflow,
 }
 
 #[derive(Error, Debug, Clone)]
@@ -80,57 +84,55 @@ impl GetPriority for AstNodeKind {
     }
 }
 
-/// Evaluates a node and returns an item
-/// Node can only contain
-///  - Labels that can resolve to a value
-///  - Numbers
-///  - PostFixExpr containing only labels and numbers
-///  - UnaryTerm
-///  - Must eval to a number
-///
+/// Computed values need no token spelling, source location or AST payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Value {
+    Int(i64),
+    Float(f64),
+}
+
+impl Value {
+    fn as_float(self) -> f64 {
+        match self {
+            Self::Int(i) => i as f64,
+            Self::Float(f) => f,
+        }
+    }
+}
+
+/// Recursively evaluate an operand. Floats are allowed internally.
 /// `struct_sizes` maps struct scope ids to their total byte size
 /// (`sizeof(Name)` reads it).
 fn eval_internal(
     symbols: &SymbolTreeReader,
     struct_sizes: &std::collections::HashMap<u64, usize>,
     n: AstNodeRef,
-) -> Result<AstNodeKind, EvalError> {
+) -> Result<Value, EvalError> {
     use AstNodeKind::*;
 
     let i = &n.value().item;
 
-    let get_sym_value = |name: &str, e| {
+    let get_sym_value = |name: &str| {
         symbols
             .get_symbol_info(name)
             .and_then(|si| si.value.ok_or(SymbolError::NoValue))
-            .map(|n| AstNodeKind::from_number(n, ParsedFrom::Expression))
-            .map_err(|_| EvalError::new(e, n))
+            .map(Value::Int)
     };
 
     let rez = match i {
         PostFixExpr => eval_postfix(symbols, struct_sizes, n)?,
 
-        Label(LabelDefinition::Scoped(id)) => {
-            symbols
-                .get_symbol_info_from_id(*id)
-                .and_then(|si| si.value.ok_or(SymbolError::NoValue))
-                .map(|n| AstNodeKind::from_number(n, ParsedFrom::Expression))
-                .map_err(|_| {
-                    // let name = symbols
-                    //     .get_symbol_info_from_id(*id)
-                    //     .expect("Interal error")
-                    //     .name()
-                    //     .to_string();
-                    // EvalError::new(EvalErrorEnum::SymbolNotFoud(name), n);
-                    EvalError::new(EvalErrorEnum::CotainsPcReference, n)
-                })?
-        }
+        Label(LabelDefinition::Scoped(id)) => symbols
+            .get_symbol_info_from_id(*id)
+            .and_then(|si| si.value.ok_or(SymbolError::NoValue))
+            .map(Value::Int)
+            .map_err(|_| EvalError::new(EvalErrorEnum::CotainsPcReference, n))?,
+        Label(LabelDefinition::Text(name)) => get_sym_value(name)
+            .map_err(|_| EvalError::new(EvalErrorEnum::SymbolNotFoud(name.clone()), n))?,
 
-        Label(LabelDefinition::Text(name)) => {
-            get_sym_value(name, EvalErrorEnum::SymbolNotFoud(name.to_string()))?
+        Pc => {
+            get_sym_value("*").map_err(|_| EvalError::new(EvalErrorEnum::CotainsPcReference, n))?
         }
-
-        Pc => get_sym_value("*", EvalErrorEnum::CotainsPcReference)?,
 
         UnaryTerm => {
             let mut c = n.children();
@@ -139,21 +141,21 @@ fn eval_internal(
             let r = eval_internal(symbols, struct_sizes, num)?;
 
             match (&ops.value().item, r) {
-                (AstNodeKind::Sub, AstNodeKind::Num(num, p)) => AstNodeKind::Num(-num, p),
-                (AstNodeKind::Sub, AstNodeKind::Fnum(f, p)) => AstNodeKind::Fnum(-f, p),
+                (Sub, Value::Int(num)) => Value::Int(-num),
+                (Sub, Value::Float(f)) => Value::Float(-f),
                 _ => return Err(EvalError::new(EvalErrorEnum::UnhandledUnaryTerm, n)),
             }
         }
 
-        Num(_, _) => i.clone(),
-        Fnum(_, _) => i.clone(),
+        Num(num, _) => Value::Int(*num),
+        Fnum(f, _) => Value::Float(*f),
 
         // Compile-time function call: builtins execute at assembly time
         // and produce a value. Floats stay transient here; emitting them
         // requires an explicit conversion such as round(). The builtin
         // set is in one place, keyed by name, with per-builtin arity.
         Call(name) => {
-            let args: Vec<AstNodeRef> = n.children().collect();
+            let args: SmallVec<[AstNodeRef; 2]> = n.children().collect();
             let (arity_min, arity_max) = match name.as_str() {
                 "min" | "max" | "atan2" | "pow" => (2, 2),
                 _ => (1, 1),
@@ -191,83 +193,61 @@ fn eval_internal(
                 let size = *struct_sizes.get(&scope).ok_or_else(|| {
                     EvalError::new(EvalErrorEnum::UnknownStruct(struct_name.clone()), n)
                 })?;
-                AstNodeKind::Num(size as i64, ParsedFrom::Expression)
+                Value::Int(size as i64)
             } else {
                 // 1-arg and 2-arg math/bit builtins.
                 let a = eval_internal(symbols, struct_sizes, args[0])?;
                 match name.as_str() {
-                    "sin" => apply_math(a, f64::sin),
-                    "cos" => apply_math(a, f64::cos),
-                    "sqrt" => apply_math(a, f64::sqrt),
+                    "sin" => Value::Float(a.as_float().sin()),
+                    "cos" => Value::Float(a.as_float().cos()),
+                    "sqrt" => Value::Float(a.as_float().sqrt()),
                     "abs" => match a {
-                        AstNodeKind::Num(x, _) => AstNodeKind::Num(x.abs(), ParsedFrom::Expression),
-                        AstNodeKind::Fnum(x, _) => {
-                            AstNodeKind::Fnum(x.abs(), ParsedFrom::Expression)
-                        }
-                        _ => unreachable!(),
+                        Value::Int(x) => Value::Int(x.abs()),
+                        Value::Float(x) => Value::Float(x.abs()),
                     },
-                    // Integer-valued conversions (like round): float
-                    // floors/ceils become integers, ints pass through.
-                    "floor" => match a {
-                        AstNodeKind::Num(x, _) => AstNodeKind::Num(x, ParsedFrom::Expression),
-                        AstNodeKind::Fnum(x, _) => {
-                            AstNodeKind::Num(x.floor() as i64, ParsedFrom::Expression)
-                        }
-                        _ => unreachable!(),
+                    "floor" | "ceil" | "round" => match a {
+                        Value::Int(_) => a,
+                        Value::Float(x) => Value::Int(match name.as_str() {
+                            "floor" => x.floor(),
+                            "ceil" => x.ceil(),
+                            _ => x.round(),
+                        } as i64),
                     },
-                    "ceil" => match a {
-                        AstNodeKind::Num(x, _) => AstNodeKind::Num(x, ParsedFrom::Expression),
-                        AstNodeKind::Fnum(x, _) => {
-                            AstNodeKind::Num(x.ceil() as i64, ParsedFrom::Expression)
-                        }
-                        _ => unreachable!(),
-                    },
-                    "round" => match a {
-                        // round() of an integer is the integer itself.
-                        AstNodeKind::Num(x, _) => AstNodeKind::Num(x, ParsedFrom::Expression),
-                        AstNodeKind::Fnum(x, _) => {
-                            AstNodeKind::Num(x.round() as i64, ParsedFrom::Expression)
-                        }
-                        _ => unreachable!(),
-                    },
-                    // Byte splitting: integers only.
-                    "hi" => match a {
-                        AstNodeKind::Num(x, _) => {
-                            AstNodeKind::Num((x >> 8) & 0xFF, ParsedFrom::Expression)
-                        }
-                        _ => return Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n)),
-                    },
-                    "lo" => match a {
-                        AstNodeKind::Num(x, _) => {
-                            AstNodeKind::Num(x & 0xFF, ParsedFrom::Expression)
-                        }
-                        _ => return Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n)),
-                    },
+                    "hi" | "lo" => {
+                        let Value::Int(x) = a else {
+                            return Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n));
+                        };
+                        Value::Int(if name == "hi" {
+                            (x >> 8) & 0xff
+                        } else {
+                            x & 0xff
+                        })
+                    }
                     // 2-arg: min/max keep ints ints (promoting when a
                     // float is involved); atan2/pow are float math.
                     "min" | "max" => {
                         let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        match (&a, &b) {
-                            (AstNodeKind::Num(x, _), AstNodeKind::Num(y, _)) => {
+                        match (a, b) {
+                            (Value::Int(x), Value::Int(y)) => {
                                 let v = if name == "min" { x.min(y) } else { x.max(y) };
-                                AstNodeKind::Num(*v, ParsedFrom::Expression)
+                                Value::Int(v)
                             }
                             _ => {
-                                let (x, y) = (number_to_f64(&a), number_to_f64(&b));
+                                let (x, y) = (a.as_float(), b.as_float());
                                 let v = if name == "min" { x.min(y) } else { x.max(y) };
-                                AstNodeKind::Fnum(v, ParsedFrom::Expression)
+                                Value::Float(v)
                             }
                         }
                     }
                     "atan2" => {
                         let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        let (y, x) = (number_to_f64(&a), number_to_f64(&b));
-                        AstNodeKind::Fnum(y.atan2(x), ParsedFrom::Expression)
+                        let (y, x) = (a.as_float(), b.as_float());
+                        Value::Float(y.atan2(x))
                     }
                     "pow" => {
                         let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        let (x, y) = (number_to_f64(&a), number_to_f64(&b));
-                        AstNodeKind::Fnum(x.powf(y), ParsedFrom::Expression)
+                        let (x, y) = (a.as_float(), b.as_float());
+                        Value::Float(x.powf(y))
                     }
                     _ => {
                         return Err(EvalError::new(
@@ -284,12 +264,7 @@ fn eval_internal(
         }
     };
 
-    // If this isn't a number return an error
-    if rez.is_number() {
-        Ok(rez)
-    } else {
-        Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n))
-    }
+    Ok(rez)
 }
 
 /// Evaluates a postfix expression
@@ -297,55 +272,41 @@ fn eval_postfix(
     symbols: &SymbolTreeReader,
     struct_sizes: &std::collections::HashMap<u64, usize>,
     n: AstNodeRef,
-) -> Result<AstNodeKind, EvalError> {
-    use AstNodeKind::*;
-
-    let mut s: Stack<AstNodeKind> = Stack::with_capacity(1024);
-    let mut items: Vec<(AstNodeRef, AstNodeKind)> = Vec::with_capacity(1024);
-
-    {
-        for c in n.children() {
-            let i = &c.value().item;
-
-            let item = if i.is_op() {
-                i.clone()
-            } else {
-                eval_internal(symbols, struct_sizes, c)?.clone()
-            };
-
-            items.push((c, item));
-        }
-    }
-
-    for (cn, i) in &items {
-        if i.is_op() {
-            let (rhs, lhs) = s.pop_pair().expect("Can't pop pair!");
-
-            let (_, op) = i
-                .binary_operator()
-                .ok_or_else(|| EvalError::new(EvalErrorEnum::UnexpectedOp, *cn))?;
-
-            // Float promotion: if either operand is a float, both are
-            // widened to f64 and the float semantics apply. Comparisons
-            // and logicals always produce integer 0/1, so they can feed
-            // `if`/`while` conditions directly.
-            let result = match (&lhs, &rhs) {
-                (Num(a, _), Num(b, _)) => Num(apply_int(op, *a, *b), ParsedFrom::Expression),
-                _ => {
-                    let lf = number_to_f64(&lhs);
-                    let rf = number_to_f64(&rhs);
-                    apply_float(op, lf, rf)
-                        .map_err(|_| EvalError::new(EvalErrorEnum::FloatBitwiseOp, *cn))?
+) -> Result<Value, EvalError> {
+    // Three live values cover Stargate and the table benchmark. SmallVec
+    // spills for deeper expressions, so this is not a language limit.
+    let mut stack = SmallVec::<[Value; 3]>::new();
+    let mut terms = n.children();
+    while let Some(term) = terms.next() {
+        let Some((_, op)) = term.value().item.binary_operator() else {
+            stack.push(eval_internal(symbols, struct_sizes, term)?);
+            continue;
+        };
+        let underflow = || EvalError::new(EvalErrorEnum::CantPopTop, term);
+        let rhs = stack.pop().ok_or_else(underflow)?;
+        let lhs = stack.pop().ok_or_else(underflow)?;
+        let result = match (lhs, rhs) {
+            (Value::Int(l), Value::Int(r)) => apply_int(op, l, r).map(Value::Int),
+            _ => apply_float(op, lhs.as_float(), rhs.as_float())
+                .map_err(|_| EvalErrorEnum::FloatBitwiseOp),
+        };
+        match result {
+            Ok(value) => stack.push(value),
+            Err(error) => {
+                // Previously all operands were resolved before applying operators.
+                // Preserve the priority of e.g. an unresolved forward reference.
+                for remaining in terms {
+                    if !remaining.value().item.is_op() {
+                        eval_internal(symbols, struct_sizes, remaining)?;
+                    }
                 }
-            };
-
-            s.push(result)
-        } else {
-            s.push(i.clone());
+                return Err(EvalError::new(error, term));
+            }
         }
     }
-
-    s.pop().ok_or(EvalError::new(EvalErrorEnum::CantPopTop, n))
+    stack
+        .pop()
+        .ok_or_else(|| EvalError::new(EvalErrorEnum::CantPopTop, n))
 }
 
 pub fn eval(
@@ -353,33 +314,27 @@ pub fn eval(
     struct_sizes: &std::collections::HashMap<u64, usize>,
     n: AstNodeRef,
 ) -> Result<i64, EvalError> {
-    let ret = eval_internal(symbols, struct_sizes, n)?;
-    match ret {
-        AstNodeKind::Num(n, _) => Ok(n),
-        // A float reaching the boundary (fcb/fdb/equ/conditions...) is an
-        // error: emitting one requires an explicit conversion.
-        AstNodeKind::Fnum(..) => Err(EvalError::new(EvalErrorEnum::FloatResult, n)),
-        _ => Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n)),
-    }
-}
-
-/// Apply a builtin math function to a number (int or float); the result
-/// is always a float.
-fn apply_math(value: AstNodeKind, f: fn(f64) -> f64) -> AstNodeKind {
-    match value {
-        AstNodeKind::Num(x, _) => AstNodeKind::Fnum(f(x as f64), ParsedFrom::Expression),
-        AstNodeKind::Fnum(x, _) => AstNodeKind::Fnum(f(x), ParsedFrom::Expression),
-        _ => unreachable!(),
-    }
+    let evaluate = || {
+        let ret = eval_internal(symbols, struct_sizes, n)?;
+        match ret {
+            Value::Int(n) => Ok(n),
+            Value::Float(_) => Err(EvalError::new(EvalErrorEnum::FloatResult, n)),
+        }
+    };
+    #[cfg(feature = "eval-profile")]
+    return crate::messages::measure_eval(evaluate);
+    #[cfg(not(feature = "eval-profile"))]
+    evaluate()
 }
 
 /// The integer semantics of a binary operator. Mirrors `apply_float`;
 /// both live here so operator behaviour stays in one place.
-fn apply_int(op: BinaryOp, l: i64, r: i64) -> i64 {
+fn apply_int(op: BinaryOp, l: i64, r: i64) -> Result<i64, EvalErrorEnum> {
     use BinaryOp::*;
-    match op {
+    Ok(match op {
         Mul => l * r,
-        Div => l / r,
+        Div if r == 0 => return Err(EvalErrorEnum::DivisionByZero),
+        Div => l.checked_div(r).ok_or(EvalErrorEnum::DivisionOverflow)?,
         Add => l + r,
         Sub => l - r,
         ShiftL => l << (r as u64),
@@ -395,35 +350,97 @@ fn apply_int(op: BinaryOp, l: i64, r: i64) -> i64 {
         GreaterThanEqual => (l >= r) as i64,
         LogicalAnd => (l != 0 && r != 0) as i64,
         LogicalOr => (l != 0 || r != 0) as i64,
-    }
+    })
 }
 
 /// The float semantics of a binary operator. Comparisons and logicals
 /// yield integer 0/1 (usable in conditions); bitwise/shift operators
 /// have no float meaning and are rejected.
-fn apply_float(op: BinaryOp, l: f64, r: f64) -> Result<AstNodeKind, ()> {
+fn apply_float(op: BinaryOp, l: f64, r: f64) -> Result<Value, ()> {
     use BinaryOp::*;
     Ok(match op {
-        Mul => AstNodeKind::Fnum(l * r, ParsedFrom::Expression),
-        Div => AstNodeKind::Fnum(l / r, ParsedFrom::Expression),
-        Add => AstNodeKind::Fnum(l + r, ParsedFrom::Expression),
-        Sub => AstNodeKind::Fnum(l - r, ParsedFrom::Expression),
-        Equal => AstNodeKind::Num((l == r) as i64, ParsedFrom::Expression),
-        NotEqual => AstNodeKind::Num((l != r) as i64, ParsedFrom::Expression),
-        LessThan => AstNodeKind::Num((l < r) as i64, ParsedFrom::Expression),
-        LessThanEqual => AstNodeKind::Num((l <= r) as i64, ParsedFrom::Expression),
-        GreaterThan => AstNodeKind::Num((l > r) as i64, ParsedFrom::Expression),
-        GreaterThanEqual => AstNodeKind::Num((l >= r) as i64, ParsedFrom::Expression),
-        LogicalAnd => AstNodeKind::Num((l != 0.0 && r != 0.0) as i64, ParsedFrom::Expression),
-        LogicalOr => AstNodeKind::Num((l != 0.0 || r != 0.0) as i64, ParsedFrom::Expression),
+        Mul => Value::Float(l * r),
+        Div => Value::Float(l / r),
+        Add => Value::Float(l + r),
+        Sub => Value::Float(l - r),
+        Equal => Value::Int((l == r) as i64),
+        NotEqual => Value::Int((l != r) as i64),
+        LessThan => Value::Int((l < r) as i64),
+        LessThanEqual => Value::Int((l <= r) as i64),
+        GreaterThan => Value::Int((l > r) as i64),
+        GreaterThanEqual => Value::Int((l >= r) as i64),
+        LogicalAnd => Value::Int((l != 0.0 && r != 0.0) as i64),
+        LogicalOr => Value::Int((l != 0.0 || r != 0.0) as i64),
         ShiftL | ShiftR | BitAnd | BitXor | BitOr => return Err(()),
     })
 }
 
-fn number_to_f64(n: &AstNodeKind) -> f64 {
-    match n {
-        AstNodeKind::Num(x, _) => *x as f64,
-        AstNodeKind::Fnum(x, _) => *x,
-        _ => unreachable!(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        frontend::ParsedFrom,
+        gazmsymbols::SymbolTree,
+        semantic::{AstTree, ItemWithPos},
+    };
+    use AstNodeKind::*;
+
+    fn int(x: i64) -> AstNodeKind {
+        Num(x, ParsedFrom::Expression)
+    }
+
+    fn postfix(terms: impl IntoIterator<Item = AstNodeKind>) -> Result<i64, EvalError> {
+        let item = |item| ItemWithPos {
+            item,
+            pos: Position::default(),
+        };
+        let mut tree = AstTree::new(item(PostFixExpr));
+        for term in terms {
+            tree.append(tree.root().id(), item(term));
+        }
+        let symbols = SymbolTree::new();
+        eval(&symbols.get_root_reader(), &Default::default(), tree.root())
+    }
+
+    #[test]
+    fn spilled_stack_preserves_operand_order_and_integer_precision() {
+        // Four live operands. The first integer cannot round-trip through f64.
+        let large = (1i64 << 53) + 1;
+        assert_eq!(
+            postfix([int(large), int(10), int(8), int(4), Div, Sub, Sub]).unwrap(),
+            large - 8
+        );
+    }
+
+    #[test]
+    fn unresolved_operand_still_takes_priority_over_an_earlier_operator_error() {
+        let missing = Label(LabelDefinition::Text("later".into()));
+        let err = postfix([int(1), int(0), Div, missing, Add]).unwrap_err();
+        assert!(matches!(err.source, EvalErrorEnum::SymbolNotFoud(ref name) if name == "later"));
+    }
+
+    #[test]
+    fn invalid_integer_division_and_stack_underflow_report_errors() {
+        assert!(matches!(
+            postfix([int(1), int(0), Div]).unwrap_err().source,
+            EvalErrorEnum::DivisionByZero
+        ));
+        assert!(matches!(
+            postfix([int(i64::MIN), int(-1), Div]).unwrap_err().source,
+            EvalErrorEnum::DivisionOverflow
+        ));
+        assert!(matches!(
+            postfix([int(1), Add]).unwrap_err().source,
+            EvalErrorEnum::CantPopTop
+        ));
+    }
+
+    #[cfg(feature = "eval-profile")]
+    #[test]
+    fn profiling_counts_one_call_for_a_whole_expression() {
+        let (value, _, report) = crate::messages::capture(|| postfix([int(42), int(6), Div]));
+        assert_eq!(value.unwrap(), 7);
+        assert_eq!(report.eval_calls, 1);
+        assert!(report.phases.contains_key("expression_eval"));
     }
 }

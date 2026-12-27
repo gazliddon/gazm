@@ -71,6 +71,15 @@ fn print_timing_report(rows: &[(Opts, TimingReport)]) {
             writing.map(format_duration).unwrap_or_else(|| "-".into()),
             format_duration(total)
         );
+        eprintln!("       {target} ({} plan entries)", report.plan_entries);
+        for (name, time) in &report.stages {
+            if matches!(name.as_str(), "Clone root" | "AST conversion" | "Lookup") {
+                eprintln!("         {name:<28} {}", format_duration(*time));
+            }
+        }
+        for (name, time) in &report.phases {
+            eprintln!("         {name:<28} {}", format_duration(*time));
+        }
     }
 }
 
@@ -86,6 +95,8 @@ struct TimingRecord<'a> {
     semantic_ms: Option<f64>,
     compile_ms: Option<f64>,
     writing_ms: Option<f64>,
+    plan_entries: usize,
+    phases_ms: std::collections::BTreeMap<&'static str, f64>,
     total_ms: f64,
 }
 
@@ -124,6 +135,21 @@ fn append_timing_history(
             semantic_ms: duration_ms("Semantic analysis"),
             compile_ms: duration_ms("Compiling"),
             writing_ms: duration_ms("Writing files"),
+            plan_entries: report.plan_entries,
+            phases_ms: report
+                .phases
+                .iter()
+                .map(|(&name, time)| (name, time.as_secs_f64() * 1000.0))
+                .chain(
+                    [
+                        ("clone_root", "Clone root"),
+                        ("ast_conversion", "AST conversion"),
+                        ("lookup", "Lookup"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(key, stage)| duration_ms(stage).map(|ms| (key, ms))),
+                )
+                .collect(),
             total_ms,
         };
         serde_json::to_writer(&mut file, &record).map_err(std::io::Error::other)?;
