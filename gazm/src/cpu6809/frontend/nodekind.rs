@@ -1,6 +1,6 @@
 #![forbid(unused_imports)]
+use super::RegisterMask;
 use crate::{cpu6809::NodeKind, frontend::CpuSpecific};
-use std::collections::HashSet;
 
 use emu6809::{
     cpu::{IndexedFlags, RegEnum},
@@ -150,7 +150,7 @@ pub enum NodeKind6809 {
     OpCode(InstructionId, AddrModeParseType),
     Operand(AddrModeParseType),
     OperandIndexed(IndexParseType, bool),
-    RegisterSet(HashSet<RegEnum>),
+    RegisterSet(RegisterMask),
 }
 
 impl From<NodeKind6809> for CpuSpecific {

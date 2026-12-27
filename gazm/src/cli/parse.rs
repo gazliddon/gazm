@@ -177,7 +177,7 @@ pub fn parse_command_line() -> ArgMatches {
                 .action(ArgAction::SetTrue)
                 .global(true)
                 .long("no-async")
-                .help("Disable async build"),
+                .help("Lex and parse source files serially"),
         )
         .arg(
             Arg::new("trace-file")

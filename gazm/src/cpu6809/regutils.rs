@@ -1,7 +1,6 @@
 #![forbid(unused_imports)]
-/// Utilities for handling registers
+//! Utilities for handling registers
 use emu6809::cpu::RegEnum;
-use std::collections::HashSet;
 
 pub fn reg_to_reg_num(a: RegEnum) -> u8 {
     use RegEnum::*;
@@ -26,9 +25,28 @@ pub fn reg_pair_to_flags(source: RegEnum, dest: RegEnum) -> u8 {
     (a << 4) | b
 }
 
+/// Use the unique four-bit TFR register numbers as bit positions. The
+/// push/pull encoding overlaps D with A/B and S with U, so it cannot
+/// distinguish duplicate names from distinct names with shared bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegisterMask(u16);
+
+impl RegisterMask {
+    pub fn insert(&mut self, reg: RegEnum) -> bool {
+        let bit = 1 << reg_to_reg_num(reg);
+        let new = self.0 & bit == 0;
+        self.0 |= bit;
+        new
+    }
+
+    pub fn contains(self, reg: RegEnum) -> bool {
+        self.0 & (1 << reg_to_reg_num(reg)) != 0
+    }
+}
+
 /// The PSHS/PULS register list byte. `D` aliases the `A` and `B` flag
 /// bits, and `U`/`S` share one bit — CPU facts, encoded as a table.
-pub fn registers_to_flags(regs: &HashSet<RegEnum>) -> u8 {
+pub fn registers_to_flags(regs: &RegisterMask) -> u8 {
     use RegEnum::*;
     let mut registers = 0;
     for (reg, bit) in [
@@ -42,11 +60,11 @@ pub fn registers_to_flags(regs: &HashSet<RegEnum>) -> u8 {
         (S, 0x40),
         (PC, 0x80),
     ] {
-        if regs.contains(&reg) {
+        if regs.contains(reg) {
             registers |= bit;
         }
     }
-    if regs.contains(&D) {
+    if regs.contains(D) {
         registers |= 0x02 | 0x04;
     }
     registers

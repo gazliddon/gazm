@@ -1,6 +1,6 @@
 #![deny(unused_imports)]
 
-use unraveler::{alt, many0, match_span as ms, pair, sep_list, sep_list0, Parser};
+use unraveler::{alt, many0, match_span as ms, pair, sep_list, sep_list0, Collection, Parser};
 
 use super::{
     from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser, NodeId,
@@ -22,7 +22,10 @@ impl GazmParser {
     }
 
     pub fn parse_term(input: TSpan) -> PResult<NodeId> {
-        alt((Self::parse_unary_term, Self::parse_non_unary_term))(input)
+        match input.first().map(|token| token.kind) {
+            Some(Minus | GreaterThan) => Self::parse_unary_term(input),
+            _ => Self::parse_non_unary_term(input),
+        }
     }
 
     fn parse_unary_op(input: TSpan) -> PResult<NodeId> {
@@ -52,15 +55,19 @@ impl GazmParser {
     }
 
     pub fn parse_non_unary_term(input: TSpan) -> PResult<NodeId> {
-        let parse_pc = |i| Self::op_to_node(i, Star, AstNodeKind::Pc);
-        alt((
-            Self::parse_bracketed_expr,
-            Self::parse_number,
-            Self::parse_float,
-            Self::parse_call,
-            Self::parse_label,
-            parse_pc,
-        ))(input)
+        match input.first().map(|token| token.kind) {
+            Some(OpenBracket) => Self::parse_bracketed_expr(input),
+            Some(Number(_)) => Self::parse_number(input),
+            Some(Float(_)) => Self::parse_float(input),
+            Some(Star) => Self::op_to_node(input, Star, AstNodeKind::Pc),
+            Some(Identifier) if matches!(input.at(1).map(|t| t.kind), Some(OpenBracket)) => {
+                alt((Self::parse_call, Self::parse_non_scoped_label))(input)
+            }
+            Some(Identifier | Label) => Self::parse_non_scoped_label(input),
+            Some(FqnIdentifier) => Self::parse_scoped_label(input),
+            Some(LocalIdentifier | Pling | At) => Self::parse_local_label(input),
+            _ => super::err_nomatch(input),
+        }
     }
 
     fn parse_unary_term(input: TSpan) -> PResult<NodeId> {
@@ -71,25 +78,32 @@ impl GazmParser {
     }
 
     fn parse_binary_op(input: TSpan) -> PResult<NodeId> {
-        alt((
-            |i| Self::op_to_node(i, Plus, AstNodeKind::Add),
-            |i| Self::op_to_node(i, Minus, AstNodeKind::Sub),
-            |i| Self::op_to_node(i, Star, AstNodeKind::Mul),
-            |i| Self::op_to_node(i, Slash, AstNodeKind::Div),
-            |i| Self::op_to_node(i, Bar, AstNodeKind::BitOr),
-            |i| Self::op_to_node(i, Ampersand, AstNodeKind::BitAnd),
-            |i| Self::op_to_node(i, Caret, AstNodeKind::BitXor),
-            |i| Self::op_to_node(i, DoubleGreaterThan, AstNodeKind::ShiftR),
-            |i| Self::op_to_node(i, DoubleLessThan, AstNodeKind::ShiftL),
-            |i| Self::op_to_node(i, DoubleEquals, AstNodeKind::Equal),
-            |i| Self::op_to_node(i, NotEquals, AstNodeKind::NotEqual),
-            |i| Self::op_to_node(i, LessThan, AstNodeKind::LessThan),
-            |i| Self::op_to_node(i, LessThanEqual, AstNodeKind::LessThanEqual),
-            |i| Self::op_to_node(i, GreaterThan, AstNodeKind::GreaterThan),
-            |i| Self::op_to_node(i, GreaterThanEqual, AstNodeKind::GreaterThanEqual),
-            |i| Self::op_to_node(i, DoubleAmpersand, AstNodeKind::LogicalAnd),
-            |i| Self::op_to_node(i, DoubleBar, AstNodeKind::LogicalOr),
-        ))(input)
+        // End of expression is the common case. Inspect the token once
+        // instead of trying every operator parser in turn.
+        let Some(token) = input.first() else {
+            return super::err_nomatch(input);
+        };
+        let op = match token.kind {
+            Plus => AstNodeKind::Add,
+            Minus => AstNodeKind::Sub,
+            Star => AstNodeKind::Mul,
+            Slash => AstNodeKind::Div,
+            Bar => AstNodeKind::BitOr,
+            Ampersand => AstNodeKind::BitAnd,
+            Caret => AstNodeKind::BitXor,
+            DoubleGreaterThan => AstNodeKind::ShiftR,
+            DoubleLessThan => AstNodeKind::ShiftL,
+            DoubleEquals => AstNodeKind::Equal,
+            NotEquals => AstNodeKind::NotEqual,
+            LessThan => AstNodeKind::LessThan,
+            LessThanEqual => AstNodeKind::LessThanEqual,
+            GreaterThan => AstNodeKind::GreaterThan,
+            GreaterThanEqual => AstNodeKind::GreaterThanEqual,
+            DoubleAmpersand => AstNodeKind::LogicalAnd,
+            DoubleBar => AstNodeKind::LogicalOr,
+            _ => return super::err_nomatch(input),
+        };
+        Self::op_to_node(input, token.kind, op)
     }
 
     pub fn parse_op_term(input: TSpan) -> PResult<(NodeId, NodeId)> {
@@ -132,4 +146,36 @@ pub fn parse_expr(input: TSpan) -> PResult<NodeId> {
         rest,
         from_item_children_tspan(AstNodeKind::PostFixExpr, &children, sp),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena};
+    use crate::opts::Opts;
+
+    #[test]
+    fn operators_depend_on_operand_position() {
+        use AstNodeKind as Node;
+        for (text, operator, operand) in [
+            (" * * 2", Node::Mul, Node::Pc),
+            ("-1 - 2", Node::Sub, Node::UnaryTerm),
+            (">1 > 2", Node::GreaterThan, Node::UnaryTerm),
+        ] {
+            let source = create_source_file(text);
+            let tokens = to_tokens_no_comment(&source);
+            let arena = ParseArena::default();
+            let opts = Opts::default();
+            let input = make_tspan(&tokens, &source, &opts, &arena);
+            let (rest, expr) = parse_expr(input).unwrap();
+            assert_eq!(rest.length(), 0);
+            arena.commit(expr);
+            let tree = arena.finish();
+            let postfix = tree.root().first_child().unwrap();
+            let items: Vec<_> = postfix.children().map(|n| &n.value().item).collect();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0], &operand);
+            assert_eq!(items[2], &operator);
+        }
+    }
 }

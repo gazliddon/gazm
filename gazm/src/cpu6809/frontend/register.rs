@@ -1,12 +1,11 @@
 #![deny(unused_imports)]
+pub use crate::cpu6809::regutils::RegisterMask;
 use crate::help::ErrCode::*;
 use emu6809::cpu::RegEnum;
-use std::collections::HashSet;
-use unraveler::{cut, match_span as ms, sep_list, sep_pair};
+use unraveler::{alt, cut, kind, map, match_span as ms, sep_list, sep_pair};
 
 use crate::frontend::{
-    err_error, err_fatal, error, from_item_tspan, get_label_string, NodeId, PResult, TSpan,
-    TokenKind::*,
+    err_error, err_fatal, error, from_item_tspan, get_str, NodeId, PResult, TSpan, TokenKind::*,
 };
 
 use crate::cpu6809::{
@@ -65,26 +64,21 @@ pub fn get_this_reg(r: RegEnum) -> impl FnMut(TSpan) -> PResult<RegEnum> + Copy 
     move |i| parse_this_reg_local(i, r)
 }
 
-fn get_reg_set(input: TSpan) -> PResult<HashSet<RegEnum>> {
-    use crate::help::ErrCode::*;
-
-    // TODO : Optimisation
-    // rewrite so
-    // - parse for an initial register, error if not
-    // - parse for a comma then a comma sep list
-    // - fatal error if we can't parse a register
-
-    let mut hash_ret = HashSet::new();
-    let (rest, (sp, matched)) = ms(sep_list(get_register, Comma))(input)?;
-
-    for r in matched {
-        if hash_ret.contains(&r) {
-            return err_fatal(sp, DuplicateRegisters6809);
+fn get_reg_set(input: TSpan) -> PResult<RegisterMask> {
+    let mut regs = RegisterMask::default();
+    let mut duplicate = false;
+    // Accumulate directly into the mask. sep_list collects only (), so it
+    // needs no backing allocation. Keep the full list span for diagnostics.
+    let register = map(get_register, |reg| {
+        if !regs.insert(reg) {
+            duplicate = true;
         }
-        hash_ret.insert(r);
+    });
+    let (rest, (sp, _)) = ms(sep_list(register, Comma))(input)?;
+    if duplicate {
+        return err_fatal(sp, DuplicateRegisters6809);
     }
-
-    Ok((rest, hash_ret))
+    Ok((rest, regs))
 }
 
 pub fn get_index_reg(input: TSpan) -> PResult<RegEnum> {
@@ -99,10 +93,61 @@ pub fn get_index_reg(input: TSpan) -> PResult<RegEnum> {
 
 /// Parse a single register
 pub fn get_register(input: TSpan) -> PResult<RegEnum> {
-    let (rest, (sp, text)) = ms(get_label_string)(input)?;
+    let (rest, sp) = alt((kind(Label), kind(Identifier)))(input)?;
 
-    text.as_str()
+    get_str(&sp)
         .parse::<RegEnum>()
         .map(|reg| (rest, reg))
         .map_err(|_| error(sp, ExpectedRegister6809))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cpu6809::regutils::registers_to_flags,
+        frontend::{
+            create_source_file, make_tspan, to_tokens_no_comment, FrontEndError, ParseArena,
+        },
+        opts::Opts,
+    };
+    use unraveler::{Collection, Severity};
+
+    fn parse_list(text: &str) -> Result<RegisterMask, FrontEndError> {
+        let opts = Opts::default();
+        let source = create_source_file(text);
+        let tokens = to_tokens_no_comment(&source);
+        let arena = ParseArena::default();
+        let input = make_tspan(&tokens, &source, &opts, &arena);
+        let (rest, regs) = get_reg_set(input)?;
+        assert_eq!(rest.length(), 0);
+        Ok(regs)
+    }
+
+    #[test]
+    fn register_list_preserves_aliases_until_encoding() {
+        for (names, flags) in [
+            ("D", 0x06),
+            ("a,b", 0x06),
+            ("D,A,B", 0x06),
+            ("u,s", 0x40),
+            ("Cc,Dp,x,y,pC", 0xb9),
+            ("cc,a,b,d,dp,x,y,u,s,pc", 0xff),
+        ] {
+            assert_eq!(
+                registers_to_flags(&parse_list(names).unwrap()),
+                flags,
+                "{names}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_register_is_fatal_even_with_mixed_case() {
+        for names in ["a,A", "pc,x,Pc", "d,a,D", "s,u,S"] {
+            let error = parse_list(names).unwrap_err();
+            assert_eq!(error.kind, DuplicateRegisters6809.into());
+            assert_eq!(error.severity, Severity::Fatal);
+        }
+    }
 }

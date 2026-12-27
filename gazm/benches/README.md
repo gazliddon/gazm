@@ -57,8 +57,10 @@ case, frontend and mode. Rayon case names include `/rayon`. The `threads`
 field records pool capacity, not the number of busy workers. Times are
 milliseconds. DHAT filenames use `-rayon` before the mode for parallel runs. The CLI also supports
 `gazm -v --timings history.jsonl build gazm.toml` for per-target measurements
-including output. Lexing includes read_source and lex_parse. The latter
-includes indexing the parsed file on the worker. AST conversion attaches
+including output. The frontend phase `load_lex_parse` measures each batch
+from source loading through indexed parsing. Rayon workers read uncached files,
+build source snapshots and parse them. The coordinator resolves includes and
+publishes results in discovery order outside that phase. AST conversion attaches
 cached file trees and constructs occurrence links. Older builds charged
 indexing to AST conversion or inline_includes. Compare total times.
 Compiling includes sizing and emission.

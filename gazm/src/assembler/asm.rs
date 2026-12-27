@@ -12,7 +12,7 @@ use crate::{
         GazmErrorKind,
     },
     frontend::{
-        tokenize_async, tokenize_no_async, CpuSpecific, FrontEndError, FrontEndErrorKind,
+        tokenize_parallel, tokenize_serial, CpuSpecific, FrontEndError, FrontEndErrorKind,
         TokenStore, TokenizeResult,
     },
     gazmsymbols::SymbolTree,
@@ -526,9 +526,11 @@ impl Assembler {
     /// Converts errors into a GResult
     fn tokenize_project(&mut self) -> GResult<()> {
         if self.opts.no_async {
-            status("Lexing synchronously", |_| tokenize_no_async(self))
+            status("Lexing and parsing serially", |_| tokenize_serial(self))
         } else {
-            status("Lexing async", |_| tokenize_async(self))
+            status("Lexing and parsing in parallel", |_| {
+                tokenize_parallel(self)
+            })
         }
         .map_err(|errors| {
             let mut err_col = DiagnosticBag::new(1000);

@@ -373,47 +373,23 @@ pub fn to_tokens_no_comment_with_errors(
 /// blank such lines out before lexing: byte offsets stay identical, the
 /// parser simply sees no tokens on those lines, and no lexer errors leak
 /// from inside the comment text.
-fn mask_madmac_comment_lines(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut at_line_start = true;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if at_line_start && b == b'*' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-        } else {
-            // Copy one full UTF-8 char so the output stays valid UTF-8.
-            let ch_len = utf8_char_len(b);
-            out.push_str(&text[i..i + ch_len]);
-            i += ch_len;
-            at_line_start = b == b'\n';
-            continue;
-        }
-        at_line_start = i < bytes.len() && bytes[i] == b'\n';
-        if i < bytes.len() && bytes[i] == b'\n' {
-            out.push('\n');
-            i += 1;
-        }
+fn mask_madmac_comment_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.starts_with('*') && !text.contains("\n*") {
+        return text.into();
     }
-    out
-}
 
-fn utf8_char_len(b: u8) -> usize {
-    if b < 0x80 {
-        1
-    } else if b >> 5 == 0b110 {
-        2
-    } else if b >> 4 == 0b1110 {
-        3
-    } else if b >> 3 == 0b11110 {
-        4
-    } else {
-        1
+    let mut masked = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('*') {
+            // Match byte lengths even for multibyte characters in comments.
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            masked.extend(std::iter::repeat_n(' ', body.len()));
+            masked.push_str(&line[body.len()..]);
+        } else {
+            masked.push_str(line);
+        }
     }
+    masked.into()
 }
 
 fn to_tokens_kinds(
@@ -470,6 +446,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn madmac_comments_keep_byte_offsets_and_only_match_column_one() {
+        let text = "*é\r\n *\n*\nfoo\n*last";
+        assert_eq!(mask_madmac_comment_lines(text), "    \n *\n \nfoo\n     ");
+        assert!(matches!(
+            mask_madmac_comment_lines("x * y\n *"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn final_line_comment_is_tokenized() {

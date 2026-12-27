@@ -9,7 +9,10 @@ use crate::{
     opts::Opts,
 };
 
-use grl_sources::{Position, SourceFile};
+use grl_sources::{
+    fileloader::{PreparedSource, SourceFileLoader},
+    Position, SourceFile,
+};
 use grl_utils::Stack;
 
 use crate::semantic::{AstNodeId, AstTree, ItemWithPos};
@@ -189,6 +192,63 @@ mod tests {
     use grl_sources::{AsmSource, SourceFile};
 
     #[test]
+    fn file_jobs_preserve_ids_editor_snapshots_and_read_errors() {
+        use grl_utils::FileIo;
+        let dir = std::env::temp_dir().join(format!("gazm-file-jobs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root.gazm");
+        let first = dir.join("first.gazm");
+        let second = dir.join("second.gazm");
+        let third = dir.join("third.gazm");
+        std::fs::write(
+            &root,
+            " include \"first.gazm\"\n include \"second.gazm\"\n include \"third.gazm\"\n",
+        )
+        .unwrap();
+        std::fs::write(&first, " fcb 1\n").unwrap();
+        std::fs::write(&second, [0xff]).unwrap();
+        std::fs::write(&third, " fcb 3\n").unwrap();
+
+        for tokenize in [tokenize_serial, tokenize_parallel] {
+            let mut asm = Assembler::new(Opts {
+                project_file: root.clone(),
+                assemble_dir: Some(dir.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let errors = tokenize(&mut asm).unwrap_err().to_vec();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].position.line(), 1);
+            assert!(errors[0].to_string().contains("not UTF-8"));
+            assert_eq!(asm.sources().get_source(&root).unwrap().0, 0);
+            assert_eq!(asm.sources().get_source(&first).unwrap().0, 1);
+            assert!(asm.sources().get_source(&second).is_err());
+            assert_eq!(asm.sources().get_source(&third).unwrap().0, 3);
+
+            // Mix a cached tree, a changed snapshot and a new disk read.
+            asm.sources_mut()
+                .replace_source_file(&first, " fcb 7\n")
+                .unwrap();
+            std::fs::write(&second, " fcb 2\n").unwrap();
+            tokenize(&mut asm).unwrap();
+            let edited = &asm
+                .token_store
+                .get_tokens(&first)
+                .unwrap()
+                .request
+                .source_file;
+            assert_eq!(edited.file_id, AsmSource::FileId(1));
+            assert_eq!(edited.get_entire_source(), " fcb 7\n");
+            assert_eq!(asm.sources().get_source(&second).unwrap().0, 4);
+            assert_eq!(
+                asm.source_file_loader.read_binary(&first).unwrap().1,
+                b" fcb 1\n"
+            );
+            std::fs::write(&second, [0xff]).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn parallel_files_and_cached_trees_share_label_spellings() {
         use crate::frontend::{LabelDefinition, TokenStore};
         use std::sync::Arc;
@@ -305,90 +365,82 @@ impl IncludeStack {
     }
 }
 ////////////////////////////////////////////////////////////////////////////////
-pub enum GetTokensResult<'a> {
-    Tokens(&'a TokenizeResult),
-    Request(Box<TokenizeRequest>),
-}
-
 impl Assembler {
-    fn get_tokens<P: AsRef<Path>>(
-        &mut self,
-        requested_file: P,
-        parent: Option<PathBuf>,
-        opt_pos: Option<Position>,
-    ) -> Result<GetTokensResult<'_>, FrontEndErrorKind> {
-        // The queue contains paths resolved by get_project_file or get_full_path.
-        let expanded_file = requested_file.as_ref();
-
-        if self
-            .get_tokens_from_full_path(expanded_file)
-            .is_some_and(|cached| {
-                let previous = &cached.request.opts;
-                let snapshot = &cached.request.source_file;
-                let grl_sources::AsmSource::FileId(id) = snapshot.file_id else {
-                    return false;
-                };
-                self.sources()
-                    .get_source_file_from_id(id)
-                    .is_ok_and(|current| {
-                        current.file == snapshot.file
-                            && (std::ptr::eq(current.get_text(), snapshot.get_text())
-                                || current.get_entire_source() == snapshot.get_entire_source())
-                    })
-                    && !cached.has_errors()
-                    && previous.cpu == self.opts.cpu
-                    && previous.vars == self.opts.vars
-                    && previous.madmac_compat == self.opts.madmac_compat
-            })
-        {
-            // Keep the cached result borrowed.  Cloning it here duplicates the
-            // complete token and parser tree on every cache hit.
-            let tokes = self.get_tokens_from_full_path(expanded_file).unwrap();
-            return Ok(GetTokensResult::Tokens(tokes));
-        }
-
-        let sf = crate::messages::phase("read_source", || self.read_source(&requested_file))?;
-
-        let toke_req = TokenizeRequest {
-            source_file: sf.clone(),
-            names: self.token_store.names.clone(),
-            requested_file: requested_file.as_ref().to_path_buf(),
-            parent,
-            opts: self.opts.clone(),
-            include_stack: Default::default(),
-            opt_pos,
-        };
-
-        Ok(GetTokensResult::Request(toke_req.into()))
+    fn cached_tokens(&self, path: &Path) -> Option<&TokenizeResult> {
+        self.get_tokens_from_full_path(path).filter(|cached| {
+            let previous = &cached.request.opts;
+            let snapshot = &cached.request.source_file;
+            let grl_sources::AsmSource::FileId(id) = snapshot.file_id else {
+                return false;
+            };
+            self.sources()
+                .get_source_file_from_id(id)
+                .is_ok_and(|current| {
+                    current.file == snapshot.file
+                        && (std::ptr::eq(current.get_text(), snapshot.get_text())
+                            || current.get_entire_source() == snapshot.get_entire_source())
+                })
+                && !cached.has_errors()
+                && previous.cpu == self.opts.cpu
+                && previous.vars == self.opts.vars
+                && previous.madmac_compat == self.opts.madmac_compat
+        })
     }
 }
 
-pub fn tokenize_no_async(ctx: &mut Assembler) -> Result<(), NewErrorCollector<FrontEndError>> {
-    tokenize_project(ctx, |to_tokenize| {
-        to_tokenize.into_iter().map(|req| req.try_into()).collect()
-    })
+enum Input {
+    Snapshot(SourceFile),
+    Read(u64),
 }
 
-pub fn tokenize_async(ctx: &mut Assembler) -> Result<(), NewErrorCollector<FrontEndError>> {
-    tokenize_project(ctx, |to_tokenize| {
-        use rayon::prelude::*;
-        to_tokenize
-            .into_par_iter()
-            .map(|req| req.try_into())
-            .collect()
-    })
+struct FileJob {
+    path: PathBuf,
+    parent: Option<PathBuf>,
+    site: Position,
+    input: Input,
 }
 
-/// Tokenize the entire project
-/// f = handler for tokenize request
-///     allows me to pass async or synchronous versions of this routine
-fn tokenize_project<F>(
+impl FileJob {
+    fn run(
+        self,
+        loader: &SourceFileLoader,
+        opts: &Opts,
+        names: &super::LabelNames,
+    ) -> Result<(Option<PreparedSource>, TokenizeResult), FrontEndError> {
+        let (source_file, pending) = match self.input {
+            Input::Snapshot(source) => (source, None),
+            Input::Read(id) => {
+                let prepared = loader
+                    .prepare_source(&self.path, id)
+                    .map_err(|error| FrontEndError::error_pos(self.site, error))?;
+                (prepared.source().clone(), Some(prepared))
+            }
+        };
+        let request = TokenizeRequest {
+            source_file,
+            names: names.clone(),
+            requested_file: self.path,
+            parent: self.parent,
+            opts: opts.clone(),
+            include_stack: Default::default(),
+            opt_pos: Some(self.site),
+        };
+        Ok((pending, request.to_result()))
+    }
+}
+
+pub fn tokenize_serial(ctx: &mut Assembler) -> Result<(), NewErrorCollector<FrontEndError>> {
+    tokenize_project(ctx, false)
+}
+
+pub fn tokenize_parallel(ctx: &mut Assembler) -> Result<(), NewErrorCollector<FrontEndError>> {
+    tokenize_project(ctx, true)
+}
+
+fn tokenize_project(
     ctx: &mut Assembler,
-    tokenize_fn: F,
-) -> Result<(), NewErrorCollector<FrontEndError>>
-where
-    F: Fn(Vec<TokenizeRequest>) -> Vec<Result<TokenizeResult, FrontEndError>>,
-{
+    parallel: bool,
+) -> Result<(), NewErrorCollector<FrontEndError>> {
     let mut errors: NewErrorCollector<FrontEndError> = NewErrorCollector::new(ctx.opts.max_errors);
 
     // seed the files to process vec with the project file
@@ -409,98 +461,92 @@ where
     let mut paths = std::collections::HashMap::new();
 
     let mut files_to_tokenize = vec![(Position::default(), project_file, None)];
-    // while we have files to tokenize, tokenize those files
-    // and add any includes found in a source file to the list of
-    // files to tokenize (if we haven't tokenized them before)
+    // Only the coordinator assigns IDs. A failed read may leave a gap,
+    // but worker completion order never changes another file's ID.
+    let mut next_id = ctx.sources().get_next_id();
     while !files_to_tokenize.is_empty() {
-        let (to_tokenize, mut incs_to_process) = files_to_tokenize.into_iter().fold(
-            (vec![], vec![]),
-            |(mut to_tok, mut incs), (pos, req_file, parent)| {
-                use GetTokensResult::*;
-
-                let tokes_res = ctx.get_tokens(req_file, parent.clone(), Some(pos));
-
-                match tokes_res {
-                    Err(e) => {
-                        errors.add(FrontEndError::error_pos(pos, e));
+        let mut jobs = Vec::new();
+        let mut next = Vec::new();
+        for (site, path, parent) in files_to_tokenize {
+            if let Some(cached) = ctx.cached_tokens(&path) {
+                crate::messages::record_token_cache_hit();
+                debug_mess!("TOKES: Got {:?}", path);
+                for (site, name) in cached.get_includes() {
+                    if paths.contains_key(&name) {
+                        continue;
                     }
-
-                    Ok(tokes) => {
-                        match tokes {
-                            Tokens(tokes) => {
-                                crate::messages::record_token_cache_hit();
-                                debug_mess!("TOKES: Got {:?}", tokes.request.get_file_name());
-
-                                for (site, name) in tokes.get_includes() {
-                                    if paths.contains_key(&name) {
-                                        continue;
-                                    }
-                                    match ctx.get_full_path(&name) {
-                                        Ok(path) => {
-                                            if discovered.insert(path.clone()) {
-                                                incs.push((site, path.clone(), parent.clone()));
-                                            }
-                                            paths.insert(name, path);
-                                        }
-                                        Err(error) => {
-                                            errors.add(FrontEndError::error_pos(site, error))
-                                        }
-                                    }
-                                }
+                    match ctx.get_full_path(&name) {
+                        Ok(path) => {
+                            if discovered.insert(path.clone()) {
+                                next.push((site, path.clone(), parent.clone()));
                             }
-
-                            // If I don't have tokens then add it to a q of requestes
-                            Request(req) => {
-                                crate::messages::record_token_cache_miss();
-                                debug_mess!("TOKES:Requesting {:?}", req.get_file_name());
-                                to_tok.push(*req)
-                            }
-                        };
+                            paths.insert(name, path);
+                        }
+                        Err(error) => errors.add(FrontEndError::error_pos(site, error)),
                     }
                 }
+                continue;
+            }
 
-                (to_tok, incs)
-            },
-        );
+            crate::messages::record_token_cache_miss();
+            // A token miss may be an editor update. Always prefer its snapshot.
+            let input = match ctx.sources().get_source(&path) {
+                Ok((_, source)) => Input::Snapshot(source.clone()),
+                Err(_) => {
+                    let id = next_id;
+                    next_id += 1;
+                    Input::Read(id)
+                }
+            };
+            jobs.push(FileJob {
+                path,
+                parent,
+                site,
+                input,
+            });
+        }
 
         if errors.is_over_max_errors() {
             return errors.to_result();
         }
 
-        // Let's tokenize!
-        let tokenized = crate::messages::phase("lex_parse", || tokenize_fn(to_tokenize));
-
-        // And lets check the results
-        for tokes in tokenized.into_iter() {
-            match tokes {
-                Ok(tokenize_result) => {
-                    let file = tokenize_result.request.get_file_name_string();
-
-                    if tokenize_result.has_errors() {
-                        // if we have errors copy them
-                        errors.add_errors(tokenize_result.errors.clone());
-                    } else {
-                        // Otherwise scan for includes to process and add them to the q
-                        debug_mess!("Tokenized! {}", file);
-                        let request = &tokenize_result.request;
-
-                        incs_to_process.push((
-                            request.opt_pos.unwrap_or(Position::default()),
-                            request.requested_file.clone(),
-                            request.parent.clone(),
-                        ));
-                    }
-
-                    ctx.get_token_store_mut().add_tokens(tokenize_result);
+        let run =
+            |job: FileJob| job.run(&ctx.source_file_loader, &ctx.opts, &ctx.token_store.names);
+        // Indexed parallel collection preserves discovery order for diagnostics.
+        let results: Vec<Result<_, FrontEndError>> =
+            crate::messages::phase("load_lex_parse", || {
+                if parallel && jobs.len() > 1 {
+                    use rayon::prelude::*;
+                    jobs.into_par_iter().map(run).collect()
+                } else {
+                    jobs.into_iter().map(run).collect()
                 }
-
-                Err(_e) => {
-                    errors.add(_e);
+            });
+        for result in results {
+            let (pending, tokens) = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.add(error);
+                    continue;
+                }
+            };
+            let request = &tokens.request;
+            let site = request.opt_pos.unwrap_or_default();
+            // Even a failed parse needs its source available for diagnostics.
+            if let Some(prepared) = pending {
+                if let Err(error) = ctx.source_file_loader.register_source(prepared) {
+                    errors.add(FrontEndError::error_pos(site, error));
+                    continue;
                 }
             }
+            if tokens.has_errors() {
+                errors.add_errors(tokens.errors.clone());
+            } else {
+                next.push((site, request.requested_file.clone(), request.parent.clone()));
+            }
+            ctx.get_token_store_mut().add_tokens(tokens);
         }
-
-        files_to_tokenize = incs_to_process;
+        files_to_tokenize = next;
     }
     ctx.token_store.include_paths = paths;
     errors.to_result()
