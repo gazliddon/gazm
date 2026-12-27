@@ -74,7 +74,10 @@ pub fn write_relative_byte(
             } else {
                 format!("Branch out of range by {} bytes ({val})", val - 127)
             };
-            Err(asm.make_user_error(message, node, true).into())
+            Err(asm
+                .make_user_error(message, node, true)
+                .with_explanation(crate::help::ErrCode::BranchOutOfRange)
+                .into())
         }
         Err(e) => asm.binary_error_map(node, Err(e)),
     }

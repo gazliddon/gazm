@@ -1,0 +1,4 @@
+test "sound reset vector" {
+    assert word $fffe == idle
+    assert word idle == $20fe
+}

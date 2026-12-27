@@ -1,13 +1,7 @@
 ---
-short: You can't have duplicate registers in a register list
+short: "Duplicate register in list"
 ---
 
-## Duplicate Registers in Register List
+## Duplicate register in list
 
-For opcodes that take a register list as an argument, each register must only appear once.
-
-```
-    pshs x,x,y    ; Illegal, the x register appears twice
-    pshs x,y      ; Legal, each register is unique
-```
-
+List each register once. Write `pshs a,x` instead of `pshs a,x,a`. To save A twice, use two instructions.

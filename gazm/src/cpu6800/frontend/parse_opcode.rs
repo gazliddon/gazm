@@ -101,7 +101,7 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
             sp,
             || info.get_opcode_data(AddrModeEnum::Inherent).map(|i| i.id()),
             |id| OpCode(id, AddrModeParseType::Inherent).into(),
-            CpuAssemblyErrorKind::OnlySupports,
+            CpuAssemblyErrorKind::MissingOperand,
         );
     }
 

@@ -1,11 +1,6 @@
 #![deny(unused_imports)]
 
-use crate::{
-    assembler,
-    frontend::{FrontEndError, FrontEndErrorKind},
-    semantic::AstNodeId,
-    vars::VarsErrorKind,
-};
+use crate::{assembler, frontend::FrontEndError, semantic::AstNodeId, vars::VarsErrorKind};
 
 use thin_vec::ThinVec;
 
@@ -247,7 +242,9 @@ impl UserErrorData {
     }
 
     pub fn from_front_end_error(err: &FrontEndError, sources: &SourceFiles) -> Self {
-        Self::at_position(err.to_string(), false, &err.position, sources)
+        let mut data = Self::at_position(err.to_string(), false, &err.position, sources);
+        data.message = frontend_message(err);
+        data
     }
 
     pub fn from_parse_error(err: &ParseError, sources: &SourceFiles) -> Self {
@@ -650,17 +647,15 @@ fn get_lines(sf: &SourceFile, line: isize) -> String {
     .join("\n")
 }
 
-pub fn to_user_error(e: FrontEndError, sf: &SourceFile) -> UserError {
-    use ErrorMessage::*;
+fn frontend_message(error: &FrontEndError) -> ErrorMessage {
+    match error.kind.help_code() {
+        Some(code) => ErrorMessage::Markdown(error.to_string(), code.help().to_owned()),
+        None => ErrorMessage::Plain(error.to_string()),
+    }
+}
 
-    let message = match e.kind {
-        FrontEndErrorKind::HelpText(ht) => {
-            let short = crate::help::HELP.get_short(ht);
-            let full_text = crate::help::HELP.get(ht);
-            Markdown(short, full_text)
-        }
-        _ => Plain(format!("{e}")),
-    };
+pub fn to_user_error(e: FrontEndError, sf: &SourceFile) -> UserError {
+    let message = frontend_message(&e);
 
     let line = e.position.line();
     let line = get_line(sf, line as isize);
@@ -777,6 +772,10 @@ impl Diagnostic {
         self
     }
 
+    pub(crate) fn with_explanation(self, code: crate::help::ErrCode) -> Self {
+        self.with_help(code.help())
+    }
+
     pub fn with_help<S: Into<String>>(mut self, help: S) -> Self {
         self.help = Some(help.into());
         self
@@ -813,7 +812,7 @@ impl Diagnostic {
         }
         if verbose {
             if let Some(help) = &self.help {
-                println!("help: {help}");
+                eprintln!("\n{help}");
             }
         }
     }

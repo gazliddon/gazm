@@ -513,6 +513,11 @@ fn changed_document(message: &Value) -> Option<(String, String)> {
     Some((uri, text))
 }
 
+fn attach_help(value: &mut Value, uri: &str, help: &str) {
+    value["relatedInformation"] =
+        json!([{"location":{"uri":uri,"range":value["range"]},"message":help}]);
+}
+
 fn publish_diagnostics(
     writer: &mut impl Write,
     uri: &str,
@@ -558,7 +563,7 @@ fn publish_diagnostics(
                     source_line
                 )
             };
-            json!({
+            let mut diagnostic = json!({
                 "range": {
                     "start": {"line": line, "character": column},
                     "end": {"line": line, "character": column + length}
@@ -566,7 +571,11 @@ fn publish_diagnostics(
                 "severity": if error.severity == Severity::Fatal { 1 } else { 2 },
                 "source": "gazm",
                 "message": message
-            })
+            });
+            if let Some(code) = error.kind.help_code() {
+                attach_help(&mut diagnostic, uri, code.help());
+            }
+            diagnostic
         })
         .collect::<Vec<_>>();
     let notification = json!({
@@ -625,6 +634,37 @@ fn document_symbols(text: &str, opts: &Opts) -> Vec<Value> {
         .collect()
 }
 
+/// Classify only the instruction slot. This also works while the operand
+/// is incomplete and avoids offering an opcode for a word in a comment.
+fn opcode_hover(source: &str, column: usize, opts: &Opts) -> Option<String> {
+    use crate::cpukind::CpuKind;
+    use crate::frontend::{classify_identifier, to_tokens_no_comment, TokenKind};
+    if !matches!(opts.cpu, CpuKind::Cpu6809 | CpuKind::Cpu6800) {
+        return None;
+    }
+    let file = SourceFile::new("<hover>", source, AsmSource::FromStr);
+    let tokens = to_tokens_no_comment(&file);
+    let first = tokens.first()?;
+    let token = if tokens.get(1).is_some_and(|t| t.kind == TokenKind::Colon) {
+        tokens.get(2)?
+    } else if first.kind == TokenKind::Identifier
+        && classify_identifier(Some(opts.cpu), first.extra.get_text()) == TokenKind::Label
+    {
+        tokens.get(1)?
+    } else {
+        first
+    };
+    if token.kind != TokenKind::Identifier {
+        return None;
+    }
+    let range = token.extra.as_range();
+    let start = source.get(..range.start)?.encode_utf16().count();
+    if !(start..start + range.len()).contains(&column) {
+        return None;
+    }
+    crate::help::opcode_help(opts.cpu, token.extra.get_text())
+}
+
 fn hover_result(
     message: &Value,
     documents: &HashMap<String, String>,
@@ -648,6 +688,9 @@ fn hover_result(
     let Some(source) = text.lines().nth(line) else {
         return Value::Null;
     };
+    if let Some(text) = opcode_hover(source, column, opts) {
+        return json!({"contents":{"kind":"markdown","value":text}});
+    }
     let path = uri_to_path(&uri);
     let word = analysis
         .symbol_at(&path, line, column)
@@ -662,7 +705,12 @@ fn hover_result(
     let Some(word) = word else {
         return Value::Null;
     };
-    json!({"contents": {"kind": "markdown", "value": format!("`{word}` — Gazm label")}})
+    let mut value = format!("`{word}` — Gazm label");
+    if let Some(doc) = analysis.docs.get(word) {
+        value.push_str("\n\n");
+        value.push_str(doc);
+    }
+    json!({"contents": {"kind": "markdown", "value": value}})
 }
 
 fn definition_result(
@@ -972,6 +1020,19 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn register_error_has_a_located_explanation() {
+        let uri = "file:///tmp/help.gazm";
+        let mut output = Vec::new();
+        publish_diagnostics(&mut output, uri, "    pshs a,x,a\n", &Opts::default()).unwrap();
+        let message = read_message(&mut Cursor::new(output)).unwrap().unwrap();
+        let error = &message["params"]["diagnostics"][0];
+        let help = &error["relatedInformation"][0];
+        assert_eq!(help["location"]["uri"], uri);
+        assert_eq!(help["location"]["range"], error["range"]);
+        assert!(help["message"].as_str().unwrap().contains("pshs a,x"));
+    }
+
+    #[test]
     fn reads_framed_json() {
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#;
         let mut framed = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
@@ -1026,6 +1087,31 @@ mod tests {
         .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("textDocument/publishDiagnostics"));
+    }
+
+    #[test]
+    fn opcode_hover_respects_cpu_and_instruction_position() {
+        use crate::cpukind::CpuKind;
+        let mut opts = Opts::default();
+        let hover = opcode_hover("start: TfR a,b", 8, &opts).unwrap();
+        assert!(hover.contains("TFR · 6809") && hover.contains("$1F"));
+        for (line, col) in [
+            ("lda #1 ; tfr", 10),
+            ("fcb tfr", 5),
+            ("tfr: nop", 0),
+            ("    \"tfr\"", 6),
+            (" tfr x,y", 5),
+            (" ldaa #1", 2),
+        ] {
+            assert!(opcode_hover(line, col, &opts).is_none(), "{line}");
+        }
+        assert!(opcode_hover(" lda #1", 2, &opts).unwrap().contains("$86"));
+        opts.cpu = CpuKind::Cpu6800;
+        assert!(opcode_hover(" ldaa #1", 2, &opts)
+            .unwrap()
+            .contains("LDAA · 6800"));
+        assert!(opcode_hover(" lda #1", 2, &opts).is_none());
+        assert!(opcode_hover(" tfr x,y", 2, &opts).is_none());
     }
 
     #[test]

@@ -1,0 +1,41 @@
+; Three columns per letter, five bits per column, top pixel in bit 0.
+title_origin equ $6714
+glyph_rows   equ 5
+
+;;; Draw the title from column masks. Each source bit covers two rows.
+;;; Clobbers A, B, X and Y. Saves one byte on the system stack.
+title:
+    ldy #.letters
+    ldx #title_origin
+.column:
+    lda ,y+
+    ldb #glyph_rows
+.pixel:
+    lsra
+    bcc .blank
+    pshs a
+    lda #paddle_ink
+    sta ,x
+    sta 1,x
+    puls a
+.blank:
+    leax 2,x
+    decb
+    bne .pixel
+    leax stride-glyph_rows*2,x
+    cmpy #.letters_end
+    blo .column
+    rts
+
+.letters:
+    fcb $17,$15,$1d,$00    ; S
+    fcb $11,$1f,$11,$00    ; I
+    fcb $1f,$11,$1d,$00    ; G
+    fcb $1f,$0e,$1f,$00    ; N
+    fcb $1e,$05,$1e,$00    ; A
+    fcb $1f,$10,$10,$00    ; L
+    fcb $00,$00,$00,$00    ; space
+    fcb $1f,$05,$1a,$00    ; R
+    fcb $1f,$10,$1f,$00    ; U
+    fcb $1f,$0e,$1f,$00    ; N
+.letters_end:

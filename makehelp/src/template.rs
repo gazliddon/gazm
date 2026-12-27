@@ -1,50 +1,46 @@
 pub const TEMPLATE: &str = r#"
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub enum ErrCode {
+    {{#each errors}}
+    {{id}},
+    {{/each}}
+}
 
-    #[derive(Clone,Debug)]
-    pub struct HelpItem {
-        short: String,
-        full_text: String,
-    }
-
-    impl HelpItem {
-        pub fn new(short: &str, full_text: &str) -> Self {
-            HelpItem {
-                short: short.to_string(),
-                full_text: full_text.to_string(),
-            }
+impl ErrCode {
+    pub fn short(self) -> &'static str {
+        match self {
+            {{#each errors}}
+            Self::{{id}} => {{{short}}},
+            {{/each}}
         }
     }
 
-    use std::collections::HashMap;
-
-    #[derive(Eq,Hash,PartialEq,Clone,Debug, Copy)]
-    pub enum ErrCode {
-        {{enums}}
-    }
-
-    pub struct Err {
-        code_to_data : HashMap<ErrCode,HelpItem>,
-    }
-
-    impl Err {
-        pub fn new() -> Self {
-            use ErrCode::*;
-            let xx = [
-                {{{data}}}
-            ];
-
-            Self {
-                code_to_data : xx.into(),
-            }
-        }
-        pub fn get(&self, e : ErrCode) -> String {
-            let di = self.code_to_data.get(&e).unwrap();
-            di.full_text.clone()
-        }
-
-        pub fn get_short(&self, e : ErrCode) -> String {
-            let di = self.code_to_data.get(&e).unwrap();
-            di.short.clone()
+    pub fn help(self) -> &'static str {
+        match self {
+            {{#each errors}}
+            Self::{{id}} => {{{body}}},
+            {{/each}}
         }
     }
+}
+
+pub const ERRORS: &[(&str, ErrCode)] = &[
+{{#each errors}}
+    ("{{topic}}", ErrCode::{{id}}),
+{{/each}}
+];
+pub const OPCODES: &[(&str, &str)] = &[
+{{#each names}}
+    {{{this}}}
+{{/each}}
+];
+
+fn opcode_text(cpu: &str, mnemonic: &str) -> Option<&'static str> {
+    match (cpu, mnemonic) {
+        {{#each opcodes}}
+        {{{this}}}
+        {{/each}}
+        _ => None,
+    }
+}
 "#;

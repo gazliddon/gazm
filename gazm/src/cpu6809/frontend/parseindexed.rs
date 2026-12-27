@@ -25,7 +25,7 @@ fn parse_offset(input: TSpan) -> PResult<NodeId> {
     let (rest, (sp, ((width, expr), reg))) = ms(sep_pair(
         pair(parse_width, parse_expr),
         Comma,
-        get_index_reg,
+        unraveler::cut(get_index_reg),
     ))(input)?;
     let offset = IndexParseType::ConstantOffset(reg, width.unwrap_or(IndexWidth::Auto));
     let item = NodeKind6809::operand_from_index_mode(offset, false);

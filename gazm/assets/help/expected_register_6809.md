@@ -1,21 +1,7 @@
 ---
-short: Expected to see a register
+short: "Expected a 6809 register"
 ---
 
-## Expected a Register
+## Expected a 6809 register
 
-A valid register was expected. These are the valid registers for the 6809:
-
-| Register | Bits | Notes                    | Index? |
-|:--------:|:----:|:-------------------------|:------:|
-| A        | 8    | A accumulator            |        |
-| B        | 8    | B accumulator            |        |
-| D        | 16   | A + D registers combined |        |
-| U        | 16   | User stack pointer       | ✅     |
-| S        | 16   | System stack pointer     | ✅     |
-| X        | 16   | X Index register         | ✅     |
-| Y        | 16   | Y index register         | ✅     |
-| CC       | 8    | Flags                    |        |
-| PC       | 16   | Program counter          | ✅     |
-
-Gazm allows registers to be either lower or upper case 
+The 8-bit registers are A, B, CC and DP. The 16-bit registers are D, X, Y, U, S and PC. D combines A and B. Check which registers the instruction accepts.

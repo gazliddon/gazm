@@ -26,6 +26,26 @@ cargo test --workspace
 
 For a fast syntax/type check, use `cargo check -p gazm`. Formatting is checked with `cargo fmt --all -- --check`.
 
+## Create a game project
+
+```sh
+gazm new --list
+gazm new demo wms/stargate
+cd demo
+gazm build
+mame stargate -rompath roms -window
+```
+
+The binary includes compressed, editable projects. Give it a new directory name and a family/machine identifier. Existing directories are left untouched. The [Stargate example](gazm/assets/examples/wms/stargate/README.md) is a silent homebrew game with a joystick test, hardware notes and an agent guide. In a trusted checkout run `gazm test --machine` in the project with MAME installed to test it headlessly.
+
+Add machines under `gazm/assets/examples/<family>/<machine>/` with a buildable `gazm.toml` including a project name. The build packages root Markdown files, `.gitignore` and text files under `src/`, `docs/` and `tests/`. Run `cargo test -p gazm --test new` to extract and assemble every example.
+
+## Offline help and tests
+
+From a project directory run `gazm explain --list`, `gazm explain --search register` or `gazm explain lda --cpu 6809`. Put `;;;` lines above labels to document routines for hover and `gazm explain`. Project guides live in `docs/*.md`. Multi-target projects default to the target named main. Use `--target` to select another.
+
+Run `gazm test` to assemble once and execute isolated 6809 or 6800 [test blocks](gazm/assets/guides/testing.md). Use `gazm test paddle --trace` for instruction costs or `gazm test --failed --json` for machine-readable failures. Only `--machine` runs the project's shell script. Review it before running it.
+
 ## CLI quick start
 
 Gazm's config-driven commands read `gazm.toml` (or a path supplied as the first argument):

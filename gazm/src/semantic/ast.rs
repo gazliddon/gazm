@@ -137,6 +137,7 @@ impl Ast {
                             site,
                             true,
                         )
+                        .with_explanation(crate::help::ErrCode::CircularInclude)
                         .into());
                 }
                 ancestor = node.parent();
@@ -795,14 +796,18 @@ impl<'a> AstCtx<'a> {
         };
 
         let Some(mut current) = current else {
-            return Err(self.node_error(format!("Scope not found: {name}"), node_id, false));
+            return Err(self
+                .node_error(format!("Scope not found: {name}"), node_id, false)
+                .with_explanation(crate::help::ErrCode::ScopeNotFound));
         };
 
         for part in &parts[1..] {
             match find_child_scope(symbols, current, part) {
                 Some(next) => current = next,
                 None => {
-                    return Err(self.node_error(format!("Scope not found: {name}"), node_id, false))
+                    return Err(self
+                        .node_error(format!("Scope not found: {name}"), node_id, false)
+                        .with_explanation(crate::help::ErrCode::ScopeNotFound))
                 }
             }
         }
@@ -810,7 +815,10 @@ impl<'a> AstCtx<'a> {
         symbols
             .get_symbol_info(&symbol, current)
             .map(|si| si.symbol_id)
-            .map_err(|_| self.node_error(format!("Symbol not found: {name}"), node_id, false))
+            .map_err(|_| {
+                self.node_error(format!("Symbol not found: {name}"), node_id, false)
+                    .with_explanation(crate::help::ErrCode::SymbolNotFound)
+            })
     }
 
     /// Resolve a bare name as a symbol: chain first, then top-level.
@@ -849,20 +857,24 @@ impl<'a> AstCtx<'a> {
                     ),
                     None => format!("Symbol not found: {name}"),
                 };
-                Err(self.node_error(msg, node_id, false))
+                Err(self
+                    .node_error(msg, node_id, false)
+                    .with_explanation(crate::help::ErrCode::SymbolNotFound))
             }
             1 => Ok(matches[0].0),
             _ => {
                 let list: Vec<_> = matches.iter().map(|(_, s)| format!("`{s}`")).collect();
-                Err(self.node_error(
-                    format!(
-                        "Ambiguous symbol {name}: defined in top-level scopes {}. \
+                Err(self
+                    .node_error(
+                        format!(
+                            "Ambiguous symbol {name}: defined in top-level scopes {}. \
                          Use `scope::name` to disambiguate.",
-                        list.join(", ")
-                    ),
-                    node_id,
-                    false,
-                ))
+                            list.join(", ")
+                        ),
+                        node_id,
+                        false,
+                    )
+                    .with_explanation(crate::help::ErrCode::AmbiguousSymbol))
             }
         }
     }

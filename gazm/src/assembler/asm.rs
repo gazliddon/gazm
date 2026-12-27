@@ -309,7 +309,13 @@ impl Assembler {
     }
 
     pub fn binary_error(&self, node: AstNodeRef, e: BinaryError) -> GazmErrorKind {
-        self.make_user_error(e.to_string(), node, true).into()
+        let diagnostic = self.make_user_error(e.to_string(), node, true);
+        match e {
+            BinaryError::DoesNotFit { .. } => diagnostic
+                .with_explanation(crate::help::ErrCode::ValueDoesNotFit)
+                .into(),
+            _ => diagnostic.into(),
+        }
     }
 
     pub fn binary_error_map<T>(
@@ -566,7 +572,13 @@ impl Assembler {
             Ok(source_info) => to_user_error(err, source_info.source_file).into(),
             // Loading/config errors carry a synthetic position with no
             // backing file; report the message alone rather than panicking.
-            Err(_) => Diagnostic::error(err.kind.to_string(), err.position, PathBuf::new()),
+            Err(_) => {
+                let d = Diagnostic::error(err.kind.to_string(), err.position, PathBuf::new());
+                match err.kind.help_code() {
+                    Some(code) => d.with_explanation(code),
+                    None => d,
+                }
+            }
         }
     }
 

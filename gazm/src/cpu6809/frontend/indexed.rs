@@ -1,6 +1,5 @@
 #![allow(unused_imports)]
 
-use serde_yaml::Index;
 use unraveler::{
     alt, and_then, cut, map, match_span as ms, pair, preceded, sep_pair, succeeded, tag_kinds,
     ParseError, Severity,

@@ -43,7 +43,8 @@ pub fn parse_reg_set(input: TSpan) -> PResult<NodeId> {
 /// eg tfr a,b
 pub fn parse_opcode_reg_pair(input: TSpan) -> PResult<NodeId> {
     use AddrModeParseType::RegisterPair;
-    let (rest, (sp, (a, b))) = ms(sep_pair(get_register, Comma, cut(get_register)))(input)?;
+    let (rest, (sp, (a, b))) = ms(sep_pair(get_register, Comma, cut(get_register)))(input)
+        .map_err(|e| e.change_kind(ExpectedRegisterPair6809))?;
     let node = from_item_tspan(Operand(RegisterPair(a, b)), sp);
     Ok((rest, node))
 }

@@ -56,6 +56,34 @@ pub enum FrontEndErrorKind {
     NoCloseBrace,
 }
 
+impl FrontEndErrorKind {
+    pub(crate) fn help_code(&self) -> Option<ErrCode> {
+        use CpuAssemblyErrorKind as Cpu;
+        Some(match self {
+            Self::HelpText(code) => *code,
+            Self::CpuAssembly(kind) => match kind {
+                Cpu::ThisAddrModeUnsupported(_) | Cpu::AddrModeUnsupported => {
+                    ErrCode::UnsupportedAddressingMode
+                }
+                Cpu::MissingOperand => ErrCode::MissingOperand,
+                Cpu::UnknownOpcode(_) => ErrCode::UnknownOpcode,
+                Cpu::OperandsDontMatch => ErrCode::OperandsDontMatch,
+            },
+            Self::FileError(FileError::FileNotFound(..)) => ErrCode::FileNotFound,
+            Self::InvalidNumber => ErrCode::InvalidNumber,
+            Self::InvalidString => ErrCode::InvalidString,
+            Self::InvalidCharacterLiteral => ErrCode::InvalidCharacterLiteral,
+            Self::NoCloseBracket => ErrCode::NoCloseBracket,
+            Self::NoCloseSqBracket => ErrCode::NoCloseSqBracket,
+            Self::NoCloseBrace => ErrCode::NoCloseBrace,
+            Self::Unexpected => ErrCode::Unexpected,
+            Self::IllegalMacroDefinition => ErrCode::IllegalMacroDefinition,
+
+            _ => return None,
+        })
+    }
+}
+
 pub type FeResult<T> = Result<T, FrontEndError>;
 
 /// CPU-backend assembly errors, shared by all backends. Addressing-mode
@@ -66,8 +94,7 @@ pub enum CpuAssemblyErrorKind {
     ThisAddrModeUnsupported(String),
     #[error("Addressing mode is not supported for this opcode")]
     AddrModeUnsupported,
-    #[error("This instruction only supports inherent mode addressing")]
-    OnlySupports,
+
     #[error("Unknown {0} opcode")]
     UnknownOpcode(&'static str),
     #[error("This opcode needs an operand")]

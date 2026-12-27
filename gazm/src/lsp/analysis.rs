@@ -24,6 +24,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub(crate) struct ProjectAnalysis {
     definitions: HashMap<String, Value>,
+    pub(super) docs: HashMap<String, String>,
     occurrences: HashMap<String, Vec<(PathBuf, grl_sources::Position)>>,
     diagnostics: Vec<(PathBuf, Value)>,
     first_reference_mismatch: Option<ReferenceMismatch>,
@@ -78,7 +79,7 @@ impl ProjectAnalysis {
             for diagnostic in diagnostics_from_error(error) {
                 let (line, character) = diagnostic.position.line_col();
                 let length = diagnostic.position.range().len().max(1);
-                let value = json!({
+                let mut value = json!({
                     "range": {
                         "start": {"line": line, "character": character},
                         "end": {"line": line, "character": character + length}
@@ -90,10 +91,16 @@ impl ProjectAnalysis {
                     },
                     "source": "gazm",
                     "message": diagnostic.message,
-                    "code": diagnostic.code,
-                    "relatedInformation": diagnostic.help.as_ref().map(|help| vec![json!({"message": help})])
+                    "code": diagnostic.code
                 });
                 if let Some(file) = source_file_for(&assembler, diagnostic.position.src()) {
+                    if let Some(help) = diagnostic.help {
+                        super::attach_help(
+                            &mut value,
+                            &format!("file://{}", file.to_string_lossy()),
+                            &help,
+                        );
+                    }
                     result.diagnostics.push((file, value));
                 }
             }
@@ -128,6 +135,9 @@ impl ProjectAnalysis {
                     .or_default()
                     .push((file.clone(), position));
                 let (line, character) = position.line_col();
+                if let Some(text) = crate::help::definition_doc(&assembler, &position) {
+                    result.docs.entry(name.clone()).or_insert(text);
+                }
                 result.definitions.entry(name.clone()).or_insert_with(|| {
                     json!({
                         "uri": format!("file://{}", file.to_string_lossy()),

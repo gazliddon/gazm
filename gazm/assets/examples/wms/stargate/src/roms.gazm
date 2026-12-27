@@ -1,0 +1,20 @@
+; Nine switchable and three fixed ROMs, named for the MAME driver.
+    writebin "$(OUT)/stargate_rom_1-a_3002-1.e4", banked_rom, rom_size
+    writebin "$(OUT)/stargate_rom_2-a_3002-2.c4", banked_rom+1*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_3-a_3002-3.a4", banked_rom+2*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_4-a_3002-4.e5", banked_rom+3*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_5-a_3002-5.c5", banked_rom+4*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_6-a_3002-6.a5", banked_rom+5*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_7-a_3002-7.e6", banked_rom+6*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_8-a_3002-8.c6", banked_rom+7*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_9-a_3002-9.a6", banked_rom+8*rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_10-a_3002-10.a7", fixed_rom, rom_size
+    writebin "$(OUT)/stargate_rom_11-a_3002-11.c7", fixed_rom+rom_size, rom_size
+    writebin "$(OUT)/stargate_rom_12-a_3002-12.e7", boot_rom, rom_size
+
+; MAME needs two placeholder files. Keep scratch output outside game RAM.
+    org banked_rom_end
+decoder_blank:
+    zmb $200
+    writebin "$(OUT)/decoder_rom_4.3g", decoder_blank, $200
+    writebin "$(OUT)/decoder_rom_5.3c", decoder_blank, $200

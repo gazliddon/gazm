@@ -1,0 +1,12 @@
+unused_interrupt:
+    rti
+
+    org swi3_vector
+    fdb unused_interrupt    ; SWI3
+    fdb unused_interrupt    ; SWI2
+    fdb unused_interrupt    ; FIRQ
+    fdb unused_interrupt    ; IRQ
+    fdb unused_interrupt    ; SWI
+    fdb unused_interrupt    ; NMI
+    org reset_vector
+    fdb reset

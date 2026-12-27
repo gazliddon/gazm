@@ -1,5 +1,7 @@
 // The rich diagnostic error kind is large by design; see lib.rs.
 #![allow(clippy::result_large_err)]
+mod scaffold;
+
 use gazm::{
     assembler::Assembler,
     cli::{parse_command_line, styling::get_banner, styling::get_title},
@@ -205,7 +207,26 @@ fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let matches = parse_command_line();
-    let trace_file = matches.get_one::<std::path::PathBuf>("trace-file").cloned();
+    if let Some((command @ ("explain" | "test"), args)) = matches.subcommand() {
+        let status = gazm::cli::agent::run(command, args);
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return Ok(());
+    }
+    if let Some(args) = matches.subcommand_matches("new") {
+        scaffold::run(args)?;
+        return Ok(());
+    }
+    let trace_file = matches
+        .get_one::<std::path::PathBuf>("trace-file")
+        .or_else(|| {
+            matches
+                .subcommand()?
+                .1
+                .get_one::<std::path::PathBuf>("trace-file")
+        })
+        .cloned();
     let timings_file = matches
         .get_one::<std::path::PathBuf>("timings-file")
         .cloned();

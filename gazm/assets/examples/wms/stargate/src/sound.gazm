@@ -1,0 +1,8 @@
+; Dedicated 6800-family sound CPU. Idle with interrupts masked.
+    org $f800
+idle:
+    bra idle
+
+    org $fffe
+    fdb idle                ; Sound CPU reset vector
+    writebin "$(OUT)/video_sound_rom_2_std_744.ic12", idle, $0800

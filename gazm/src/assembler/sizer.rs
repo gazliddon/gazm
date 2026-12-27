@@ -930,6 +930,15 @@ CONT:       nop
     }
 
     #[test]
+    fn cwai_and_lbrn_emit_the_full_planned_operand() {
+        let src = "    org $1000\n    cwai #$ef\n    lbrn target\n    nop\ntarget: rts\n";
+        assert_eq!(
+            assemble_bytes("cwai_lbrn", src, 0x1000, 8),
+            [0x3c, 0xef, 0x10, 0x21, 0, 1, 0x12, 0x39]
+        );
+    }
+
+    #[test]
     fn repeat_in_macro_emits_indexed_table() {
         let src = r#"
             macro gen_table(base, count) {

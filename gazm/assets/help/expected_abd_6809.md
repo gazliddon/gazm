@@ -1,15 +1,7 @@
 ---
-short: Expected register a,b or d for this addressing mode
+short: "Expected A, B or D as the offset"
 ---
 
-## Expected register a,b or d for this addressing mode
+## Expected A, B or D as the offset
 
-Valid
-
-```
-    lda a,x         ; valid
-    lda b,x         ; valid
-    lda d,x         ; valid
-    lda y,x         ; invalid
-
-```
+Use `lda a,x` for an 8-bit accumulator offset or `lda d,x` for a 16-bit offset. D combines A as the high byte and B as the low byte.

@@ -108,7 +108,7 @@ fn parse_opcode_no_arg_parts<'a>(
         sp,
         || ins.get_instruction_id(AddrModeEnum::Inherent),
         |ins| OpCode(ins, ParseInherent).into(),
-        CpuAssemblyErrorKind::OnlySupports,
+        CpuAssemblyErrorKind::MissingOperand,
     )
 }
 

@@ -1,0 +1,260 @@
+; Signal Run — catch the amber pulses with the cyan paddle.
+    include "hardware.gazm"
+
+; Work RAM. Reset initialises the five bytes before the first frame.
+    org work_ram
+paddle_y:   rmb 1           ; Top row of the paddle
+pulse_x:    rmb 1           ; Byte column, high byte of the video address
+pulse_y:    rmb 1           ; Row, low byte. Keep next to pulse_x for LDX.
+score:      rmb 1           ; Number of lit lamps
+pace:       rmb 1           ; Frame counter, wraps after 255
+
+state_end:
+
+; The system stack grows down. A push decrements S before writing.
+stack_size equ $100
+    org work_ram_end-stack_size
+stack_base: rmb stack_size  ; Reserve the last 256 bytes of work RAM
+stack_top:                  ; Empty S points one byte past the reservation
+    assert state_end <= stack_base, "Game state overlaps the system stack"
+    assert stack_top == work_ram_end, "The stack must end immediately below I/O"
+
+    assert pulse_y == pulse_x+1, "LDX pulse_x requires adjacent column and row bytes"
+
+; Coordinates use byte columns and pixel rows.
+paddle_x        equ $10
+paddle_height   equ 16
+paddle_step     equ 2
+initial_y       equ 116
+start_x         equ $8c
+first_row       equ 124
+pulse_height    equ 4
+sprite_width    equ 2
+top             equ 36
+bottom          equ 204
+spawn_min       equ 44
+spawn_rows      equ 168
+spawn_step      equ 47      ; Coprime with spawn_rows, so every row is visited
+lamp_count      equ 8
+lamp_origin     equ $1018
+lamp_spacing    equ 4*stride
+rail_origin     equ $0c20
+rail_limit      equ $9020
+rail_gap        equ 192
+tick_spacing    equ 8*stride
+
+; Each byte repeats a single palette index in both nibbles.
+dim_ink         equ $11
+paddle_ink      equ $22
+pulse_ink       equ $33
+lamp_ink        equ $44
+
+    org boot_rom
+;;; Initialise the stack, display, controls and game state.
+;;; Enters the frame loop with IRQ and FIRQ masked. Never returns.
+reset:
+    orcc #$50               ; Mask IRQ and FIRQ while polling the raster
+    lds #stack_top
+    clr bank                ; expose video RAM for reads
+    lda #kick
+    sta watchdog
+    ldx #screen
+    ldd #0
+.wipe:
+    std ,x++
+    cmpx #work_ram
+    blo .wipe
+
+    ; Reset leaves both PIA data direction registers set to input.
+    lda #pia_data
+    sta control_a
+    lda #pia_player_one     ; select player one and the port B data register
+    sta control_b
+    ldx #colours
+    ldy #palette
+.copy_colour:
+    lda ,x+
+    sta ,y+
+    cmpx #colours_end
+    blo .copy_colour
+
+    lda #initial_y
+    sta paddle_y
+    lda #start_x
+    sta pulse_x
+    lda #first_row
+    sta pulse_y
+    clr score
+    clr pace
+    jsr arena
+
+;;; Service the watchdog and wait for one raster wrap.
+;;; Erase both sprites, update the game, then redraw at the new positions.
+frame:
+    lda #kick
+    sta watchdog
+.wait_high:
+    tst scanline
+    bpl .wait_high
+.wait_low:
+    tst scanline
+    bmi .wait_low
+
+    clra
+    jsr paddle
+    clra
+    jsr pulse
+    jsr move
+    jsr advance
+    lda #paddle_ink
+    jsr paddle
+    lda #pulse_ink
+    jsr pulse
+    bra frame
+
+;;; Draw the title, rails, ticks and score lamps once at startup.
+;;; Clobbers A, B, X and Y. Returns through meter.
+arena:
+    jsr title
+    ldx #rail_origin
+.rail:
+    lda #dim_ink
+    sta ,x
+    sta rail_gap,x
+    leax stride,x
+    cmpx #rail_limit
+    blo .rail
+    ldx #rail_origin+1
+.tick:
+    lda #dim_ink
+    sta ,x
+    sta rail_gap-2,x
+    leax tick_spacing,x
+    cmpx #rail_limit+1
+    blo .tick
+    jmp meter
+
+;;; Poll the player-one joystick and clamp movement at the rails.
+;;; Up takes priority. Updates paddle_y and clobbers A.
+move:
+    lda port_b
+    bita #up_mask
+    beq .check_down
+    lda paddle_y
+    cmpa #top
+    bls .stationary
+    suba #paddle_step
+    sta paddle_y
+    rts
+.check_down:
+    lda port_a
+    bita #down_mask
+    beq .stationary
+    lda paddle_y
+    cmpa #bottom
+    bhs .stationary
+    adda #paddle_step
+    sta paddle_y
+.stationary:
+    rts
+
+;;; Move the pulse one byte column left and advance the frame counter.
+;;; On contact, update the streak and spawn the next pulse.
+;;; Clobbers A, B and X when redrawing the meter.
+advance:
+    inc pace
+    dec pulse_x
+    lda pulse_x
+    cmpa #paddle_x+sprite_width
+    bls .contact
+    rts
+.contact:
+    lda pulse_y
+    suba paddle_y
+    adda #pulse_height-1    ; Shift the lowest overlapping delta to zero
+    cmpa #paddle_height+pulse_height-2
+    bhi .missed
+    inc score
+    lda score
+    cmpa #lamp_count+1
+    blo .spawn
+    lda #1
+    sta score
+    bra .spawn
+.missed:
+    clr score
+.spawn:
+    lda #start_x
+    sta pulse_x
+    lda pulse_y
+    adda #spawn_step
+    cmpa #spawn_min+spawn_rows
+    blo .save_y
+    suba #spawn_rows
+.save_y:
+    sta pulse_y
+    bra meter
+
+;;; Draw or erase the paddle using the packed colour in A.
+;;; Clobbers B and X. Returns through paint.
+paddle:
+    ldb paddle_y
+    ldx #paddle_x*stride
+    abx
+    ldb #paddle_height
+    bra paint
+;;; Draw the pulse and its trail. Pass zero in A to erase both.
+;;; Reads pulse_x and pulse_y as one video address. Clobbers B and X.
+pulse:
+    ldx pulse_x             ; consecutive X and Y bytes form a video address
+    ; Two dimmer pixels trail the moving pulse. Clear them on erase too.
+    tsta
+    beq .tail
+    ldb #dim_ink
+    stb sprite_width*stride+1,x
+    stb sprite_width*stride+2,x
+    bra .core
+.tail:
+    clr sprite_width*stride+1,x
+    clr sprite_width*stride+2,x
+.core:
+    ldb #pulse_height
+;;; Fill two byte columns starting at X. A holds the packed colour.
+;;; B must be a nonzero height. Returns with B zero and X advanced by that height.
+paint:
+    sta ,x+
+    sta stride-1,x          ; X already advanced by one row
+    decb
+    bne paint
+    rts
+
+;;; Draw one lit lamp per catch in the current streak.
+;;; Reads score and clobbers A, B and X.
+meter:
+    ldx #lamp_origin
+    clrb
+.lamp:
+    lda #dim_ink
+    cmpb score
+    bhs .dim
+    lda #lamp_ink
+.dim:
+    sta ,x
+    sta 1,x
+    sta stride,x
+    sta stride+1,x
+    leax lamp_spacing,x
+    incb
+    cmpb #lamp_count
+    blo .lamp
+    rts
+
+colours:
+    fcb $00,$91,$f8,$27,$78
+colours_end:
+    assert colours_end-colours <= palette_size, "Too many palette entries"
+
+    include "title.gazm"
+
+    include "vectors.gazm"
+    include "roms.gazm"

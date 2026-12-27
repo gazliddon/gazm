@@ -148,6 +148,14 @@ fn make_config_file_arg() -> Arg {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// The test command uses --trace for CPU steps rather than a trace file.
+fn trace_arg() -> Arg {
+    Arg::new("trace-file")
+        .long("trace")
+        .value_parser(PathBufValueParser::new())
+        .help("Write a Perfetto/Chrome trace (requires --features chrome-trace)")
+}
+
 pub fn parse_command_line() -> ArgMatches {
     use super::styling::{get_banner, get_styles};
 
@@ -158,8 +166,9 @@ pub fn parse_command_line() -> ArgMatches {
         .version(clap::crate_version!())
         .arg(
             Arg::new("verbose-errors")
-                .long("verbose_errors")
-                .help("Verbose errors")
+                .long("verbose-errors")
+                .alias("verbose_errors")
+                .help("Show extended explanations and examples for errors")
                 .short('e')
                 .global(true)
                 .action(ArgAction::SetTrue),
@@ -179,13 +188,7 @@ pub fn parse_command_line() -> ArgMatches {
                 .long("no-async")
                 .help("Lex and parse source files serially"),
         )
-        .arg(
-            Arg::new("trace-file")
-                .long("trace")
-                .global(true)
-                .value_parser(PathBufValueParser::new())
-                .help("Write a Perfetto/Chrome trace (requires --features chrome-trace)"),
-        )
+        .arg(trace_arg())
         .arg(
             Arg::new("timings-file")
                 .long("timings")
@@ -194,23 +197,53 @@ pub fn parse_command_line() -> ArgMatches {
                 .help("Append per-target timing records as JSONL"),
         )
         .subcommand_required(true)
+        .subcommand(agent::explain_command())
+        .subcommand(agent::test_command())
+        .subcommand(
+            Command::new("new")
+                .about("Create a project from a built-in machine example")
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with_all(["project", "system"])
+                        .help("List available systems"),
+                )
+                .arg(
+                    Arg::new("project")
+                        .value_name("PROJECT")
+                        .required_unless_present("list")
+                        .value_parser(PathBufValueParser::new())
+                        .help("New project directory"),
+                )
+                .arg(
+                    Arg::new("system")
+                        .value_name("SYSTEM")
+                        .required_unless_present("list")
+                        .help("Machine identifier, e.g. wms/stargate"),
+                ),
+        )
         .subcommand(
             Command::new("build")
+                .arg(trace_arg())
                 .about("build using the config file")
                 .arg(make_config_file_arg()),
         )
         .subcommand(
             Command::new("check")
+                .arg(trace_arg())
                 .about("Check syntax using the config file")
                 .arg(make_config_file_arg()),
         )
         .subcommand(
             Command::new("lsp")
+                .arg(trace_arg())
                 .about("Launch LSP using config file")
                 .arg(make_config_file_arg()),
         )
         .subcommand(
             Command::new("fmt")
+                .arg(trace_arg())
                 .about("Format a Gazm source file or project in place")
                 .arg(
                     Arg::new("fmt-file")
@@ -236,6 +269,7 @@ pub fn parse_command_line() -> ArgMatches {
         )
         .subcommand(
             Command::new("asm")
+                .arg(trace_arg())
                 .about("Assemble using command line switches")
                 .arg(
                     Arg::new("project-file")

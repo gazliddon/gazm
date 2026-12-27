@@ -1,18 +1,7 @@
 ---
-short: Expected to see a register
+short: "Expected a 6800 register"
 ---
 
-## Expected a Register
+## Expected a 6800 register
 
-A valid register was expected. These are the valid registers for the 6800:
-
-| Register | Bits | Notes                    |
-|:--------:|:----:|:-------------------------|
-| A        | 8    | A accumulator            |
-| B        | 8    | B accumulator            |
-| X        | 16   | X index register         |
-| SP       | 16   | Stack pointer            |
-| PC       | 16   | Program counter          |
-| SR       | 8    | Condition code register  |
-
-Gazm allows registers to be either lower or upper case.
+Indexed addressing on the 6800 uses X. Write `ldaa 4,x` to read the byte four bytes above X. The offset is unsigned and ranges from 0 to 255.

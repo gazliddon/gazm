@@ -1,0 +1,83 @@
+; Williams Stargate main board (6809E). All *_end addresses are exclusive.
+
+;;; Main CPU memory map. The low ROMs overlay video RAM on reads.
+screen          equ $0000   ; Video RAM starts here
+screen_end      equ $9800   ; First byte beyond the framebuffer
+work_ram        equ screen_end
+work_ram_end    equ $c000   ; Stack may grow down from this boundary
+io_base         equ work_ram_end
+fixed_rom       equ $d000   ; ROMs 10–12 are always visible
+rom_size        equ $1000   ; Bytes per main CPU ROM
+banked_rom      equ $0000   ; ROMs 1–9 when enabled
+banked_rom_end  equ banked_rom+9*rom_size
+boot_rom        equ fixed_rom+2*rom_size
+cmos            equ $cc00   ; Battery-backed settings RAM
+
+;;; Video RAM is column-major. A byte holds two pixels, even X in the high nibble.
+stride          equ $100    ; Add one to move down, stride to move two pixels right
+pixels_per_byte equ 2
+video_height    equ stride
+video_columns   equ (screen_end-screen)/stride
+video_width     equ video_columns*pixels_per_byte
+
+;;; Visible rectangle in MAME's Stargate driver, measured in hardware pixels.
+screen_width    equ 292
+screen_height   equ 240
+screen_left     equ 6
+screen_top      equ 7
+screen_right    equ screen_left+screen_width-1   ; Inclusive
+screen_bottom   equ screen_top+screen_height-1   ; Inclusive
+visible_origin  equ screen+(screen_left/pixels_per_byte)*stride+screen_top
+
+;;; Write one BBGGGRRR byte per palette index. Each pixel selects one of 16 entries.
+palette         equ io_base
+palette_size    equ 16
+;;; Write zero for upright video RAM reads. The bits below can be combined.
+bank            equ $c900
+rom_read_mask   equ $01     ; Read low ROMs instead of the video RAM underneath
+flip_mask       equ $02     ; Rotate display for the cocktail cabinet
+;;; Wait for bit 7 to rise then fall for one update per raster wrap.
+scanline        equ $cb00   ; Read the vertical counter
+
+;;; Widget PIA (6821). Control bit 2 selects pin data instead of data direction.
+widget_pia      equ $c804
+port_a          equ widget_pia     ; Read active-high buttons and Down
+control_a       equ widget_pia+1
+port_b          equ widget_pia+2   ; Read active-high Up
+control_b       equ widget_pia+3
+pia_data        equ $04     ; Select the port data register
+pia_player_one  equ $3c     ; Drive the player selector and select data
+
+; Port A
+fire_mask       equ $01
+thrust_mask     equ $02
+bomb_mask       equ $04
+hyperspace_mask equ $08
+start_two_mask  equ $10
+start_one_mask  equ $20
+reverse_mask    equ $40
+down_mask       equ $80
+; Port B
+up_mask         equ $01
+inviso_mask     equ $02
+
+;;; ROM board PIA. Port B sends six bits to the sound board.
+rom_pia         equ $c80c
+rom_port_a      equ rom_pia
+rom_control_a   equ rom_pia+1
+sound_port      equ rom_pia+2
+sound_control   equ rom_pia+3
+sound_mask      equ $3f
+
+;;; Write kick to this address each frame to prevent a watchdog reset.
+watchdog        equ $cbff
+kick            equ $39     ; LDA #kick followed by STA watchdog
+
+; Big-endian 6809 vectors in the final fixed ROM
+swi3_vector     equ $fff2
+swi2_vector     equ $fff4
+firq_vector     equ $fff6
+irq_vector      equ $fff8
+swi_vector      equ $fffa
+nmi_vector      equ $fffc
+reset_vector    equ $fffe
