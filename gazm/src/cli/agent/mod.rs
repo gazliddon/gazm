@@ -1,6 +1,7 @@
 mod case;
 mod cpu;
 mod explain;
+mod machine;
 mod suite;
 
 use super::TomlConfig;
@@ -41,7 +42,7 @@ pub fn explain_command() -> Command {
     )
 }
 pub fn test_command() -> Command {
-    common(
+    common(machine::options(
         Command::new("test")
             .about("Assemble and run tests/*.test.gazm in isolated CPU memory")
             .arg(Arg::new("filter").help("Case-insensitive substring of the test name"))
@@ -58,7 +59,7 @@ pub fn test_command() -> Command {
                 )
                 .conflicts_with_all(["filter", "failed", "trace", "list", "target"]),
             ),
-    )
+    ))
 }
 
 fn project(args: &ArgMatches) -> Result<Opts> {

@@ -1,7 +1,7 @@
 use super::{case, cpu::Execution, *};
 use crate::{assembler::Assembler, cpukind::CpuKind, error::GazmErrorKind};
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, process};
+use std::{collections::BTreeSet, fs};
 
 pub(super) fn assemble(opts: Opts) -> Result<Assembler> {
     let mut asm = Assembler::new(opts).map_err(anyhow::Error::msg)?;
@@ -41,55 +41,14 @@ fn source(asm: &Assembler, pc: u16) -> Option<String> {
     ))
 }
 
-// Machine tests are opt-in. Ordinary tests never execute project shell scripts.
-fn machine(args: &ArgMatches, json: bool) -> Result<bool> {
-    ensure!(
-        Path::new("tests/play.sh").is_file(),
-        "Missing tests/play.sh"
-    );
-    let build = process::Command::new(std::env::current_exe()?)
-        .arg("build")
-        .output()?;
-    let output = if build.status.success() {
-        let asm = assemble(project(args)?)?;
-        let mut symbols = String::new();
-        for sym in asm.get_symbols().symbols().values() {
-            if let Some(v) = sym.value {
-                symbols.push_str(&format!("{}\t{v}\n", sym.scoped_name()));
-            }
-        }
-        fs::create_dir_all("build")?;
-        fs::write("build/gazm-test-symbols.tsv", symbols)?;
-        process::Command::new("sh")
-            .arg("tests/play.sh")
-            .env("GAZM_TEST_SYMBOLS", "build/gazm-test-symbols.tsv")
-            .output()?
-    } else {
-        build
-    };
-    let ok = output.status.success();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if json {
-        println!(
-            "{}",
-            json!({"ok":ok,"stdout":stdout,"stderr":stderr,"rerun":"gazm test --machine"})
-        )
-    } else {
-        print!("{stdout}");
-        eprint!("{stderr}");
-    }
-    Ok(ok)
-}
-
-fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     format!("'{}'", name.replace('\'', "'\"'\"'"))
 }
 
 pub fn run(args: &ArgMatches) -> Result<bool> {
     let json = args.get_flag("json");
     if args.get_flag("machine") {
-        return machine(args, json);
+        return machine::run(args, json);
     }
     let opts = project(args)?;
     ensure!(

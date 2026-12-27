@@ -24,3 +24,13 @@ The machine test in `tests/play.lua` reads addresses from the symbol file Gazm e
 ## Routine contracts
 
 Document inputs, clobbered registers, permitted writes and worst-case work for new hot routines. For example, `paint` takes packed colour in A, a nonzero height in B and a video address in X. It writes B rows at X and X+$100, advances X by the height and leaves B zero. A starting count of zero would run 256 iterations. Check bounds before entering the loop.
+
+## Inspect a few frames
+
+Run this from a trusted project root to compare the paddle before and after five ticks of Up.
+
+```sh
+gazm test --machine --frames 20 --input up@10..15 --snapshot 10 --snapshot 20 --expect paddle_y=106@20 --json
+```
+
+Open the two PNGs listed in `snapshots`. Frame 10 shows the initial position. Frames 11 to 15 receive Up, then the paddle should stay still. Use `down` for the other direction. A custom run replaces the 244-frame smoke test, so run the full test separately. See `gazm explain testing` for the runner protocol.

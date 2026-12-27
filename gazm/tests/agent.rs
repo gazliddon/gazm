@@ -50,3 +50,61 @@ fn routine_reports_failures_replays_and_stops() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn machine_scenarios_require_explicit_runner_support() {
+    let root = std::env::temp_dir().join(format!("gazm-machine-{}", std::process::id()));
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("gazm.toml"),
+        "[opts]\ncpu=\"Cpu6809\"\nproject-file=\"src.gazm\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src.gazm"), "    org $1000\nscore: fcb 0\n").unwrap();
+    let runner = root.join("tests/play.sh");
+    let run = |args: &[&str], success| {
+        let output = Command::new(env!("CARGO_BIN_EXE_gazm"))
+            .current_dir(&root)
+            .args(["test", "--machine", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), success, "{data}");
+        data
+    };
+    fs::write(&runner, "echo 'PASS default'\n").unwrap();
+    run(&[], true);
+    let options = [
+        "--frames",
+        "20",
+        "--input",
+        "up@10..15",
+        "--expect",
+        "score=0@20",
+        "--snapshot",
+        "10",
+        "--snapshot",
+        "20",
+    ];
+    assert!(run(&options, false)["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("GAZM_TEST_SCENARIO"));
+    fs::write(&runner, "echo 'SNAP frame.png'\necho 'PASS frames=20'\n").unwrap();
+    let data = run(&options, true);
+    assert_eq!(data["snapshots"][0], "frame.png");
+    assert_eq!(
+        fs::read_to_string(root.join("build/gazm-test-scenario.txt")).unwrap(),
+        "frames 20\ninput up 10 15\nexpect score 0 20\nsnapshot 10\nsnapshot 20\n"
+    );
+    for (key, value) in [
+        ("--input", "up@15..10"),
+        ("--snapshot", "21"),
+        ("--expect", "score=256@1"),
+    ] {
+        assert!(run(&["--frames", "20", key, value], false)["error"].is_string());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

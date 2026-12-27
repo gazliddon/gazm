@@ -14,3 +14,5 @@ The game starts automatically. MAME warns about mismatched checksums because the
 The example targets MAME's Stargate driver. The sound CPU idles silently and the two decoder images are placeholders. **Do not burn this set for a real board.**
 
 Run `gazm test` for the 6809 routines and `gazm test --target sound` for the sound image. In a trusted project run `gazm test --machine` for a headless gameplay test on a POSIX shell with Gazm and MAME on PATH. Tested with MAME 0.289. See [the machine overview](docs/machine.md), [6809 techniques](docs/6809.md) and [the editing workflow](docs/agents.md).
+
+For a screenshot of the first catch, run `gazm test --machine --frames 122 --expect score=1@122 --snapshot 122`. Open `build/snap/frame-0122.png` and look for the first green lamp.

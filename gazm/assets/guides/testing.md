@@ -24,3 +24,19 @@ Run `gazm test --list`, `gazm test paddle --trace` or `gazm test --failed --json
 * `assert writes_only screen..work_ram,stack_base..stack_top` permits writes in two half-open ranges. Use `..=` for an inclusive end or `writes_only none` to forbid writes. Actual stores count even when a byte is restored. Setup and the synthetic return address are excluded.
 
 Only run `gazm test --machine` in a trusted project. It builds the project and runs `sh tests/play.sh` with the default target's symbol file in GAZM_TEST_SYMBOLS. The script's exit status determines success. No shell script runs during ordinary routine tests.
+
+## Machine scenarios
+
+With the WMS Stargate runner and MAME installed, try a short custom run in a trusted project.
+
+```sh
+gazm test --machine --frames 20 --input up@10..15 --expect paddle_y=106@20 --snapshot 20 --json
+```
+
+`--frames` replaces the default gameplay test with a scenario starting on the first game tick. Repeat any of these options. Frame numbers start at 1 and extend through the requested frame count.
+
+- `--input up@10..15` presses Up after tick 10 and releases it after tick 15. The game sees it on ticks 11 through 15. This runner supports `up` and `down`.
+- `--expect paddle_y=106@20` reads a byte at a global symbol on tick 20. Values are decimal from 0 to 255.
+- `--snapshot 20` writes `build/snap/frame-0020.png`, replacing an earlier capture for that tick. JSON includes the paths captured during this run and a command to replay it.
+
+For a custom runner, read the file named by `GAZM_TEST_SCENARIO` when set. Its first line is `frames N`, followed by zero or more `input CONTROL START END`, `expect SYMBOL BYTE FRAME` and `snapshot FRAME` lines. Print `SNAP path` for each capture. Finish with `PASS frames=N` and exit successfully only after completing all requested checks. Without the variable, run the project's usual smoke test.
