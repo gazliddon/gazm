@@ -46,6 +46,7 @@ fn every_embedded_project_builds_offline() {
                 vec!["test"],
                 vec!["test", "--target", "sound"],
                 vec!["explain", "frame"],
+                vec!["explain", "runtime"],
                 vec!["explain", "watchdog"],
             ] {
                 let result = gazm()
@@ -56,6 +57,11 @@ fn every_embedded_project_builds_offline() {
                     .unwrap();
                 let data: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
                 assert_eq!(data["ok"], true, "{args:?} {data}");
+            }
+            let runtime = dest.join("tests/runtime");
+            for args in [vec!["test"], vec!["explain", "tasks_tick"]] {
+                let result = gazm().current_dir(&runtime).args(args).output().unwrap();
+                assert!(result.status.success(), "{result:?}");
             }
             let roms = dest.join("roms/stargate");
             assert_eq!(fs::read_dir(&roms).unwrap().count(), 15);

@@ -1,0 +1,3 @@
+[opts]
+cpu = "Cpu6809"
+project-file = "demo.gazm"

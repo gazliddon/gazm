@@ -1,0 +1,83 @@
+test "sleep skips a tick" {
+    call two_ticks
+    assert flashes == 1
+    assert finished == 0
+}
+
+test "continuation reads private state and releases its slot" {
+    call three_ticks
+    assert finished == 1
+    assert word scheduler == slots
+    assert preserved s
+}
+
+test "a full scheduler returns a null pointer" {
+    call fill_queue
+    assert @x == 0
+}
+
+test "both tasks run once even when the first retires" {
+    call two_effects
+    assert flashes == 2
+    assert finished == 1
+}
+
+test "a child waits for the next tick" {
+    call parent_tick
+    assert flashes == 0
+}
+
+test "the child survives its parent" {
+    call child_tick
+    assert flashes == 1
+}
+
+test "an active object leaves the free list" {
+    call make_object
+    assert word active == object
+    assert word objects == 0
+    assert colour == 7
+}
+
+test "a reused object has a clean payload" {
+    call recycle
+    assert @x == object
+    assert word active == 0
+    assert colour == 0
+}
+
+test "empty pool writes nothing" {
+    set @y, objects
+    call pool_take
+    assert @x == 0
+    assert writes_only none
+}
+
+test "short task records are rejected" {
+    set @a, 2
+    set @b, 4
+    set @y, scheduler
+    set @x, slots
+    call tasks_init
+    assert word scheduler == 0
+}
+
+test "one tick delay runs every frame" {
+    call three_updates
+    assert flashes == 3
+    assert word scheduler == second_slot
+}
+
+test "idle tick keeps the queue empty" {
+    set @y, scheduler
+    call tasks_tick
+    assert writes_only none
+    assert preserved y,s
+}
+
+test "empty list pop returns zero" {
+    set @y, active
+    call list_pop
+    assert @x == 0
+    assert writes_only none
+}

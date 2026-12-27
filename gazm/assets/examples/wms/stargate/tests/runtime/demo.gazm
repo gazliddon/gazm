@@ -1,0 +1,119 @@
+; Standalone example. Each task has one private counter after its header.
+slot_size       equ task_data+1
+slot_count      equ 2
+    org $9800
+scheduler:  rmb tasks_size
+slots:      rmb slot_count*slot_size
+second_slot equ slots+slot_size
+flashes:    rmb 1
+finished:   rmb 1
+objects:    rmb pool_size
+active:     rmb 2
+object:     rmb pool_data
+colour:     rmb 1
+
+    org $d000
+    include "../../src/lib/pool.gazm"
+    include "../../src/lib/tasks.gazm"
+
+;;; Queue a two-step effect. Call tasks_tick once per frame with Y = scheduler.
+begin_effect:
+    ldy #scheduler
+    ldx #slots
+    lda #slot_count
+    ldb #slot_size
+    jsr tasks_init
+    ldx #flash
+    jmp task_spawn
+
+;;; First tick. Record a flash and switch to the completion callback.
+flash:
+    inc flashes
+    inc task_data,u
+    ldx #finish
+    stx task_entry,u
+    lda #2                  ; Skip tick 2 and resume on tick 3
+    rts
+
+;;; Third tick. Copy the saved counter and retire the task.
+finish:
+    lda task_data,u
+    sta finished
+    clra
+    rts
+
+two_ticks:
+    jsr begin_effect
+    jsr tasks_tick
+    jmp tasks_tick
+
+three_ticks:
+    jsr two_ticks
+    jmp tasks_tick
+
+; Reserve both slots, then try to add a third task.
+fill_queue:
+    jsr begin_effect
+    ldx #flash
+    jsr task_spawn
+    ldx #flash
+    jmp task_spawn
+
+two_effects:
+    jsr fill_queue
+    jsr tasks_tick
+    jsr tasks_tick
+    jmp tasks_tick
+
+spawn_child:
+    ldx #flash
+    jsr task_spawn
+    clra
+    rts
+
+parent_tick:
+    jsr begin_effect
+    ldd #spawn_child
+    std task_entry,x
+    jmp tasks_tick
+
+child_tick:
+    jsr parent_tick
+    jmp tasks_tick
+
+;;; Allocate one object and move it onto the active list.
+make_object:
+    ldy #objects
+    ldx #object
+    lda #1
+    ldb #pool_data+1
+    jsr pool_init
+    jsr pool_take
+    beq !done
+    lda #7
+    sta pool_data,x
+    ldy #active
+    jsr list_push
+!done:
+    rts
+
+recycle:
+    jsr make_object
+    jsr list_pop
+    ldy #objects
+    jsr pool_release
+    jmp pool_take
+
+; A task returning 1 should run at every tick, including the first.
+every_tick:
+    inc flashes
+    lda #1
+    rts
+
+three_updates:
+    jsr begin_effect
+    ldd #every_tick
+    std task_entry,x
+    jsr tasks_tick
+    jsr tasks_tick
+    jmp tasks_tick

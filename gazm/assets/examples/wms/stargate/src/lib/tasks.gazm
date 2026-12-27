@@ -1,0 +1,80 @@
+; Cooperative 6809 tasks. Include pool.gazm first.
+; Y points at a pool followed by a FIFO queue. The tail points at the word
+; where the next record address goes, including when the queue is empty.
+tasks_head      equ pool_size
+tasks_tail      equ tasks_head+2
+tasks_size      equ tasks_tail+2
+task_entry      equ pool_data
+task_delay      equ task_entry+2
+task_data       equ task_delay+1
+
+;;; Initialise scheduler Y with A slots at X, B bytes per slot (5..127).
+;;; Invalid sizes give an empty scheduler. Clobbers D and X.
+tasks_init:
+    cmpb #task_data
+    bhs !valid
+    clra
+!valid:
+    jsr pool_init
+    leax tasks_head,y
+    clr ,x
+    clr 1,x
+    stx tasks_tail,y
+    rts
+
+;;; Queue callback X on scheduler Y for the next tick. Returns the cleared
+;;; task in X with header initialised, or X = 0 and Z set if full.
+;;; Clobbers D and X. Preserves Y and U so callbacks can spawn children.
+task_spawn:
+    pshs x
+    jsr pool_take
+    puls d                  ; PULS leaves the Z result from pool_take intact
+    beq !full
+    std task_entry,x
+    inc task_delay,x
+    bra task_append
+!full:
+    rts
+
+; Append X to the next tick. X is a nonzero record address, so STX clears Z.
+task_append:
+    clr ,x
+    clr 1,x
+    stx [tasks_tail,y]
+    stx tasks_tail,y
+    rts
+
+;;; Run one tick on scheduler Y. Clobbers D, X and U. Preserves Y.
+;;; A callback gets Y = scheduler and U = task. Return A = 1..255 ticks
+;;; to sleep or A = 0 to release the slot. Change task_entry,U to resume
+;;; in a different routine. Return with RTS. Do not call tasks_tick recursively.
+tasks_tick:
+    ldu tasks_head,y
+    beq !done
+    ; Detach this tick's queue. New tasks cannot extend the current pass.
+    leax tasks_head,y
+    clr ,x
+    clr 1,x
+    stx tasks_tail,y
+!next:
+    dec task_delay,u
+    bne !keep
+    pshs y,u
+    jsr [task_entry,u]
+    puls y,u
+    sta task_delay,u
+    beq !release
+!keep:
+    tfr u,x
+    ldu ,u                  ; Save the successor before reusing the link
+    bsr task_append
+    bra !advance
+!release:
+    tfr u,x
+    ldu ,u
+    jsr pool_release
+!advance:
+    cmpu #0
+    bne !next
+!done:
+    rts

@@ -1,0 +1,77 @@
+; Fixed-size 6809 records. The first word links records, zero ends a list.
+pool_head       equ 0
+pool_stride     equ 2
+pool_size       equ 3       ; Bytes in a pool header
+pool_data       equ 2       ; First byte available to the owner of a record
+
+;;; Build a free list at Y over A records at X, each B bytes including the link.
+;;; Count 0, address 0 or a stride outside 2..127 gives an empty pool.
+;;; Clobbers D and X. The caller reserves the header and all record storage.
+pool_init:
+    clr pool_head,y
+    clr pool_head+1,y
+    stb pool_stride,y
+    tsta
+    beq !done
+    cmpx #0
+    beq !done
+    cmpb #pool_data
+    blo !done
+    tstb
+    bmi !done               ; B is a signed index in LEAX
+    stx pool_head,y
+!next:
+    deca
+    beq !last
+    leax b,x
+    negb
+    stx b,x                 ; Store the new address in the previous link
+    negb
+    bra !next
+!last:
+    clr ,x
+    clr 1,x
+!done:
+    rts
+
+;;; Take a cleared record from pool Y. X points to the record on success.
+;;; BEQ after the call handles exhaustion (X = 0). Clobbers D and X.
+pool_take:
+    ldx pool_head,y
+    beq !done
+    ldd ,x
+    std pool_head,y
+    ldb pool_stride,y
+!clear:
+    decb
+    clr b,x
+    tstb
+    bne !clear
+    cmpx #0                 ; Report success after CLR set Z
+!done:
+    rts
+
+;;; Push detached record X onto the list whose head word is at Y.
+;;; With a pool header in Y this releases the record. Clobbers D only.
+;;; A record must belong to just one list. Never release it twice.
+pool_release:
+;;; Link detached record X at the front of the list headed by the word at Y.
+;;; Preserves X, Y and U. Clobbers D. The caller owns the head word.
+list_push:
+    ldd ,y
+    std ,x
+    stx ,y
+    rts
+
+;;; Detach the first record from the list at Y without clearing its payload.
+;;; X = 0 and Z set for an empty list. Clobbers D and X.
+list_pop:
+    ldx ,y
+    beq !done
+    ldd ,x
+    std ,y
+    clr ,x
+    clr 1,x
+    cmpx #0
+!done:
+    rts
