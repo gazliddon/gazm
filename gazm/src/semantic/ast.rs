@@ -796,7 +796,7 @@ impl<'a> AstCtx<'a> {
         let symbols = self.ctx.get_symbols();
         let root = symbols.get_root_scope_id();
         let mut matches: Vec<(SymbolScopeId, String)> = Vec::new();
-        for (sid, info) in symbols.symbols() {
+        for (sid, info) in symbols.symbols().iter() {
             if info.name() != name {
                 continue;
             }
@@ -1008,7 +1008,7 @@ impl<'a> AstCtx<'a> {
                             .ctx
                             .get_symbols_mut()
                             .get_writer(scopes.scope())
-                            .create_symbol(name);
+                            .create_shared_symbol(name.clone());
                         match result {
                             Ok(sym_id) => {
                                 self.ast_tree.alter_node(node_id, |ipos| {
