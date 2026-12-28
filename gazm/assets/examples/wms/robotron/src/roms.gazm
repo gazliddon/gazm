@@ -1,0 +1,20 @@
+; Nine switchable and three fixed ROMs, named for the MAME driver.
+    writebin "$(OUT)/2084_rom_1b_3005-13.e4", banked_rom, rom_size
+    writebin "$(OUT)/2084_rom_2b_3005-14.c4", banked_rom+rom_size, rom_size
+    writebin "$(OUT)/2084_rom_3b_3005-15.a4", banked_rom+2*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_4b_3005-16.e5", banked_rom+3*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_5b_3005-17.c5", banked_rom+4*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_6b_3005-18.a5", banked_rom+5*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_7b_3005-19.e6", banked_rom+6*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_8b_3005-20.c6", banked_rom+7*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_9b_3005-21.a6", banked_rom+8*rom_size, rom_size
+    writebin "$(OUT)/2084_rom_10b_3005-22.a7", fixed_rom, rom_size
+    writebin "$(OUT)/2084_rom_11b_3005-23.c7", fixed_rom+rom_size, rom_size
+    writebin "$(OUT)/2084_rom_12b_3005-24.e7", boot_rom, rom_size
+
+; MAME needs two placeholder files. Keep scratch output outside game RAM.
+    org banked_rom_end
+decoder_blank:
+    zmb $200
+    writebin "$(OUT)/decoder_rom_4.3g", decoder_blank, $200
+    writebin "$(OUT)/decoder_rom_6.3c", decoder_blank, $200

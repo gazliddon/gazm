@@ -1,0 +1,29 @@
+; Track missed frames independently of rendering. One byte per budget.
+budget_trim     equ 2
+budget_shed     equ 4
+
+;;; A = elapsed frame ticks since the last update, X = pressure byte.
+;;; A missed deadline adds two, a timely update subtracts one, zero is idle.
+;;; Returns A = pressure (0..4). Preserves B,X,Y,U. Initialise the byte to zero.
+budget_sample:
+    tsta
+    beq !unchanged
+    cmpa #1
+    beq !recover
+    lda ,x
+    adda #2
+    cmpa #budget_shed
+    blo !save
+    lda #budget_shed
+!save:
+    sta ,x
+    rts
+!recover:
+    lda ,x
+    beq !done
+    deca
+    bra !save
+!unchanged:
+    lda ,x
+!done:
+    rts

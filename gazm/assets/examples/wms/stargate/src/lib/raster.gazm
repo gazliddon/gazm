@@ -1,0 +1,106 @@
+; Reserve raster_size bytes at raster_state and point the IRQ vector at raster_irq.
+; Three pages let the foreground build a frame while the IRQ owns two generations.
+raster_frames   equ raster_state       ; Wrapping frame counter
+raster_pending  equ raster_state+1     ; Set only after all commands are written
+raster_redraw   equ raster_state+2
+raster_old      equ raster_state+3     ; Previous visible command page
+raster_front    equ raster_state+5     ; Current command page
+raster_back     equ raster_state+7     ; Foreground's writable page
+raster_hook     equ raster_state+9     ; Optional frame callback, zero disables it
+raster_pages    equ raster_state+11
+raster_size     equ 11+3*sprite_page
+raster_control  equ $35                ; CB2 low, port data, falling CB1 edge with IRQ
+
+;;; Initialise the three pages and enable the ROM PIA's CB1 source.
+;;; Call with IRQ masked, video RAM readable and S initialised. Clobbers D,Y.
+;;; The caller unmasks IRQ with ANDCC #$EF and services the watchdog.
+raster_init:
+    clr raster_hook
+    clr raster_hook+1
+    clr raster_frames
+    clr raster_pending
+    clr raster_redraw
+    ldy #raster_pages
+    sty raster_old
+    jsr sprites_clear
+    leay sprite_page,y
+    sty raster_front
+    jsr sprites_clear
+    leay sprite_page,y
+    sty raster_back
+    jsr sprites_clear
+    lda #raster_control
+    sta sound_control
+    lda sound_port          ; Acknowledge any previous CB1 edge
+    rts
+
+;;; Obtain a clean page in Y, or Y = 0 with Z set while publication is pending.
+;;; One foreground producer. Finish with raster_publish before beginning again.
+raster_begin:
+    ldy #0
+    tst raster_pending
+    bne !busy
+    ldy raster_back
+    jsr sprites_clear
+!busy:
+    cmpy #0
+    rts
+
+;;; Hand the completed page to the IRQ. Stop writing to it until acquired again.
+;;; Clobbers A. The byte store publishes the whole page in one instruction.
+raster_publish:
+    lda #1
+    sta raster_pending
+    rts
+
+;;; Normal IRQ vector for a dedicated ROM PIA CB1 source. Returns with RTI.
+;;; The falling edge occurs at scanlines 0, 64, 128 and 192.
+raster_irq:
+    lda sound_port
+    lda scanline
+    jsr raster_service
+    rti
+
+;;; Process one IRQ sample in A. Clobbers D,X,Y,U. At line zero accept a
+;;; completed page, then paint the preceding 64-line band at each interrupt.
+raster_service:
+    anda #$c0
+    bne !inside
+    inc raster_frames
+    ldx raster_hook
+    beq !accept
+    jsr ,x                  ; Keep this short, before visible scanout
+!accept:
+    lda raster_pending
+    sta raster_redraw
+    beq !done               ; No submission. Leave the last pixels intact.
+    ldx raster_old
+    ldy raster_front
+    sty raster_old
+    ldy raster_back
+    sty raster_front
+    stx raster_back
+    clr raster_pending
+    ldb #3*sprite_band
+    bra !paint
+!inside:
+    tst raster_redraw
+    beq !done
+    ldb #0
+    cmpa #$40
+    beq !paint
+    ldb #sprite_band
+    cmpa #$80
+    beq !paint
+    ldb #2*sprite_band
+!paint:
+    pshs b
+    ldy raster_old
+    leay b,y
+    jsr sprites_paint
+    puls b
+    ldy raster_front
+    leay b,y
+    jmp sprites_paint
+!done:
+    rts

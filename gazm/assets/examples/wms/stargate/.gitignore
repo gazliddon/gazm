@@ -4,3 +4,10 @@
 /nvram/
 /snap/
 /sta/
+/tests/raster/roms/
+/tests/raster/build/
+/tests/raster/cfg/
+/tests/raster/nvram/
+/tests/raster/snap/
+/tests/raster/sta/
+/tests/runtime/build/

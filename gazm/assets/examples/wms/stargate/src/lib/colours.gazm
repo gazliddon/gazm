@@ -1,0 +1,21 @@
+; Palette slots 0..3 belong to the game. The strip rotates through 4..15.
+cycle_first     equ 4
+cycle_count     equ palette_size-cycle_first
+
+;;; X points at two consecutive copies of a twelve-byte BBGGGRRR strip.
+;;; B is the current phase (0..11). Return the next phase in B and write
+;;; that window to palette slots 4..15. Clobbers A,X and uses one stack byte.
+;;; Call from the frame hook while the beam is above the visible picture.
+colours_rotate:
+    incb
+    cmpb #cycle_count
+    blo !copy
+    clrb
+!copy:
+    abx
+    pshs b
+    repeat 6, pair {
+        ldd ,x++
+        std palette+cycle_first+pair*2
+    }
+    puls b,pc

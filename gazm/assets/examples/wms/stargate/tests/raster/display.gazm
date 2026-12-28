@@ -1,0 +1,133 @@
+; Static artwork uses colours 4..15. Changing twelve palette bytes animates
+; the whole field, while 0..3 stay available for the moving lights and sparks.
+colours:
+    fcb $00,$f8,$27,$ff
+spectrum:
+    repeat 2, copy {
+        ; Indigo, violet, rose, peach, gold, mint and cyan, in BBGGGRRR.
+        fcb $c3,$cc,$d6,$df,$9f,$77,$3f,$7c,$fa,$f8,$e8,$d9
+    }
+
+;;; Frame hook. Every fourth tick copy a moving window from the doubled
+;;; colour strip. Unrolled word stores finish before the visible top row.
+cycle_palette:
+    lda raster_frames
+    bita #3
+    bne !done
+    ldx #spectrum
+    ldb hue
+    jsr colours_rotate
+    stb hue
+!done:
+    rts
+
+;;; Four amber segments show foreground pressure. Preserve the level in A.
+load_meter:
+    pshs a,x
+    ldx #$7a10
+    ldb #4
+!bar:
+    pshs b
+    ldb #$44
+    tsta
+    beq !unlit
+    deca
+    ldb #$22
+!unlit:
+    stb ,x
+    stb 1,x
+    stb 2,x
+    stb stride,x
+    stb stride+1,x
+    stb stride+2,x
+    leax stride*3,x
+    puls b
+    decb
+    bne !bar
+    puls a,x,pc
+
+;;; Paint once at boot. Title, rails and distant lights share the IRQ palette.
+backdrop:
+    ldx #$0a0e
+    ldy #title_masks
+    ldu #inks
+!column:
+    lda ,y+
+    ldb #5
+!row:
+    lsra
+    bcc !blank
+    pshs a
+    lda ,u
+    sta ,x
+    sta 1,x
+    puls a
+!blank:
+    leax 2,x
+    decb
+    bne !row
+    leax stride-10,x
+    leau 1,u
+    cmpu #inks_end
+    blo !next
+    ldu #inks
+!next:
+    cmpy #title_end
+    blo !column
+
+    ldx #$091b
+    ldu #inks
+!rail:
+    lda ,u+
+    sta ,x
+    sta 214,x
+    cmpu #inks_end
+    blo !advance
+    ldu #inks
+!advance:
+    leax stride,x
+    cmpx #$8f1b
+    blo !rail
+
+    ; Short streaks are separated vertically from the moving object paths.
+    ldy #lanes
+!lane:
+    ldx ,y++
+    ldu #inks
+!streak:
+    lda ,u+
+    sta ,x
+    sta stride,x
+    cmpu #inks_end
+    blo !continue
+    ldu #inks
+!continue:
+    leax stride*5,x
+    cmpx #$8d00
+    blo !streak
+    cmpy #lanes_end
+    blo !lane
+    rts
+
+lanes:
+    fdb $0b47,$0b80,$0bbf
+lanes_end:
+inks:
+    fcb $44,$55,$66,$77,$88,$99,$aa,$bb,$cc,$dd,$ee,$ff
+inks_end:
+title_masks:
+    fcb $1f,$11,$1f,0   ; O
+    fcb $1f,$05,$1a,0   ; R
+    fcb $1f,$15,$0a,0   ; B
+    fcb $11,$1f,$11,0   ; I
+    fcb $01,$1f,$01,0   ; T
+    fcb $1e,$05,$1e,0   ; A
+    fcb $1f,$10,$10,0   ; L
+    fcb 0,0,0,0
+    fcb $1f,$10,$10,0   ; L
+    fcb $11,$1f,$11,0   ; I
+    fcb $1f,$11,$1d,0   ; G
+    fcb $1f,$04,$1f,0   ; H
+    fcb $01,$1f,$01,0   ; T
+    fcb $17,$15,$1d,0   ; S
+title_end:

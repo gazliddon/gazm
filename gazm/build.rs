@@ -61,6 +61,15 @@ fn pack_examples(out: &Path) -> Result<()> {
                 let path = entry?;
                 if path.is_file() {
                     let name = path.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
+                    // Nested example projects may have been built in place.
+                    // Their generated ROMs, test state and MAME files are local.
+                    if name.starts_with("tests/")
+                        && name.split('/').any(|part| {
+                            matches!(part, "roms" | "build" | "cfg" | "nvram" | "snap" | "sta")
+                        })
+                    {
+                        continue;
+                    }
                     let text =
                         fs::read_to_string(&path).with_context(|| path.display().to_string())?;
                     files.insert(name, text);

@@ -47,6 +47,10 @@ fn every_embedded_project_builds_offline() {
                 vec!["test", "--target", "sound"],
                 vec!["explain", "frame"],
                 vec!["explain", "runtime"],
+                vec!["explain", "tasker"],
+                vec!["explain", "objects"],
+                vec!["explain", "raster"],
+                vec!["explain", "colours"],
                 vec!["explain", "watchdog"],
             ] {
                 let result = gazm()
@@ -61,6 +65,11 @@ fn every_embedded_project_builds_offline() {
             let runtime = dest.join("tests/runtime");
             for args in [vec!["test"], vec!["explain", "tasks_tick"]] {
                 let result = gazm().current_dir(&runtime).args(args).output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+            let raster = dest.join("tests/raster");
+            for args in [vec!["build"], vec!["test"], vec!["explain", "raster_irq"]] {
+                let result = gazm().current_dir(&raster).args(args).output().unwrap();
                 assert!(result.status.success(), "{result:?}");
             }
             let roms = dest.join("roms/stargate");

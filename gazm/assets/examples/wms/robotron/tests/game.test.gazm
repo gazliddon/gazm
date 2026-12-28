@@ -1,0 +1,47 @@
+test "reset vector" {
+    assert word reset_vector == reset
+}
+
+test "paddle moves up" {
+    set @s, stack_top
+    set paddle_y, 116
+    set port_a, up_mask
+    call move
+    assert paddle_y == 114
+    assert preserved x,y,u,s
+    assert cycles <= 40
+    assert writes_only paddle_y
+}
+
+test "paddle stops at the upper rail" {
+    set paddle_y, top
+    set port_a, up_mask
+    call move
+    assert paddle_y == top
+    assert writes_only none
+}
+
+test "paddle moves down" {
+    set paddle_y, 116
+    set port_a, down_mask
+    call move
+    assert paddle_y == 118
+}
+
+test "catch lights the first lamp" {
+    set pulse_x, 19
+    set pulse_y, 113
+    set paddle_y, 116
+    set score, 0
+    call advance
+    assert score == 1
+    assert lamp_origin == $44
+}
+
+test "title uses the top of the reserved stack" {
+    set @s, stack_top
+    call title
+    assert preserved s
+    assert stack_used == 1
+    assert writes_only screen..work_ram,stack_base..stack_top
+}

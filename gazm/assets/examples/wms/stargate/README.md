@@ -18,3 +18,11 @@ Run `gazm test` for the 6809 routines and `gazm test --target sound` for the sou
 For a screenshot of the first catch, run `gazm test --machine --frames 122 --expect score=1@122 --snapshot 122`. Open `build/snap/frame-0122.png` and look for the first green lamp.
 
 For delayed actions and reusable object lists, see the [optional 6809 library](docs/runtime.md) or run `gazm explain runtime`. The standalone examples live in `tests/runtime/`.
+
+## Orbital Lights
+
+The [raster demo](docs/raster.md) is a separate project. It combines the
+[tasker](docs/tasker.md), [objects](docs/objects.md) and [colour cycling](docs/colours.md).
+In a trusted checkout run `(cd tests/raster && gazm test && gazm test --machine)`.
+Hold Up in MAME to simulate overload. From this directory, use `gazm explain runtime`
+for the library index.

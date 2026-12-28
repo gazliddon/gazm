@@ -1,4 +1,8 @@
-# Optional 6809 tasks and object lists
+# Williams 6809 support library
+
+Start with the [tasker](tasker.md) for timed behaviour and the [object system](objects.md) for pooled movement. The [raster guide](raster.md) covers sprites, interrupts and overload. See [colour cycling](colours.md) for palette animation. Open these pages from the project root with `gazm explain tasker`, `gazm explain objects`, `gazm explain raster` and `gazm explain colours`.
+
+## Scheduling and storage
 
 Use a task for behaviour that waits between updates, such as a timed explosion.
 Use an object for state you need to draw or collide with, such as a projectile.

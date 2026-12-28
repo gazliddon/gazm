@@ -1,0 +1,227 @@
+; Orbital Lights. Independent Stargate ROM demo for the optional libraries.
+    include "../../src/hardware.gazm"
+    org work_ram
+raster_state:   rmb raster_size
+scene:          rmb objects_size
+storage:        rmb pool_size
+lights:         rmb light_count*object_size
+scheduler:      rmb tasks_size
+blink_slot:     rmb task_data
+pressure:       rmb 1
+last_frame:     rmb 1
+dropped:        rmb 1
+twinkle:        rmb 1
+hue:            rmb 1
+state_end:
+stack_size      equ $100
+    org work_ram_end-stack_size
+stack_base:     rmb stack_size
+stack_top:
+    assert state_end <= stack_base, "Scene overlaps the stack"
+
+    org boot_rom
+;;; Initialise video, the object pool and a periodic palette task.
+reset:
+    orcc #$50
+    lds #stack_top
+    clr bank
+    lda #kick
+    sta watchdog
+    ldx #screen
+    ldd #0
+!clear:
+    std ,x++
+    cmpx #state_end
+    blo !clear
+    ldx #colours
+    ldy #palette
+!palette:
+    lda ,x+
+    sta ,y+
+    cmpy #palette+palette_size
+    blo !palette
+    lda #pia_player_one
+    sta control_b
+    jsr backdrop
+    jsr setup_scene
+    jsr raster_init
+    ldx #cycle_palette
+    stx raster_hook
+    andcc #$ef
+!sync:
+    tst raster_frames       ; Start on a full frame after clearing video RAM
+    beq !sync
+
+;;; Build a complete scene while the IRQ paints the last one. Hold Up to
+;;; simulate slow foreground work without blocking raster interrupts.
+frame:
+    lda #kick
+    sta watchdog
+    lda port_b
+    bita #up_mask
+    beq !ready
+    lda raster_frames
+    suba last_frame
+    cmpa #3
+    blo frame
+!ready:
+    jsr raster_begin
+    beq frame
+    pshs y
+    ldb raster_frames
+    tfr b,a
+    suba last_frame
+    stb last_frame
+    ldx #pressure
+    jsr budget_sample
+    jsr load_meter
+    ldy #scene
+    cmpa #budget_shed
+    bhs !park
+    tsta
+    bne !advance
+    jsr objects_restore
+    bra !advance
+!park:
+    jsr objects_park
+!advance:
+    jsr objects_step
+    ldy #scheduler
+    jsr tasks_tick
+    puls y
+    ldx #scene
+    jsr objects_queue
+    stb dropped
+    lda pressure
+    cmpa #budget_trim
+    bhs !submit
+    ldx #spark
+    ldd #$2034
+    jsr sprite_queue
+    ldd #$6146
+    jsr sprite_queue
+    ldd #$3caa
+    jsr sprite_queue
+    ldd #$68db
+    jsr sprite_queue
+!submit:
+    jsr raster_publish
+    bra frame
+
+;;; Fill the object pool from the scene table and schedule a palette change.
+setup_scene:
+    ldy #scene
+    jsr objects_init
+    ldy #storage
+    ldx #lights
+    lda #light_count
+    ldb #object_size
+    jsr pool_init
+    ldu #seeds
+!next:
+    ldy #storage
+    jsr pool_take
+    beq !end
+    ldd ,u++
+    std object_x,x
+    ldd ,u++
+    std object_dx,x
+    ldd ,u++
+    std object_image,x
+    lda ,u+
+    sta object_optional,x
+    ldy #scene
+    jsr list_push
+    cmpu #seeds_end
+    blo !next
+!end:
+    ldy #scheduler
+    ldx #blink_slot
+    lda #1
+    ldb #task_data
+    jsr tasks_init
+    ldx #blink
+    jmp task_spawn
+
+;;; Change the spark colour once every 20 foreground updates.
+blink:
+    lda twinkle
+    eora #$3f
+    sta twinkle
+    ora #$48
+    sta palette+3
+    lda #20
+    rts
+
+; Each seed supplies column, row, signed velocities, image and optional flag.
+seeds:
+    fcb 20,32,1,0
+    fdb comet
+    fcb 0
+    fcb 103,50,-1,0
+    fdb amber
+    fcb 1
+    fcb 128,89,-1,0
+    fdb comet
+    fcb 0
+    fcb 33,111,1,0
+    fdb amber
+    fcb 1
+    fcb 68,150,1,0
+    fdb comet
+    fcb 0
+    fcb 115,168,-1,0
+    fdb amber
+    fcb 1
+    fcb 95,207,-1,0
+    fdb comet
+    fcb 0
+    fcb 9,230,1,0
+    fdb amber
+    fcb 1
+seeds_end:
+seed_size       equ object_size-pool_data
+light_count     equ 8
+    assert light_count*seed_size == seeds_end-seeds, "Incomplete scene seed"
+
+    include "../../src/lib/colours.gazm"
+    include "display.gazm"
+
+; Two columns of packed pixels, each read from top to bottom.
+comet:
+    fcb $00,$01,$11,$14,$14,$11,$01,$00
+    fcb $10,$10,$11,$41,$41,$11,$10,$10
+amber:
+    fcb $00,$02,$02,$24,$24,$02,$02,$00
+    fcb $00,$20,$20,$42,$42,$20,$20,$00
+spark:
+    fcb $00,$00,$03,$33,$03,$00,$00,$00
+    fcb $00,$00,$00,$30,$00,$00,$00,$00
+
+    include "../../src/lib/pool.gazm"
+    include "../../src/lib/tasks.gazm"
+    include "../../src/lib/sprites.gazm"
+    include "../../src/lib/objects.gazm"
+    include "../../src/lib/budget.gazm"
+    include "../../src/lib/raster.gazm"
+
+unused:
+    rti
+code_end:
+    assert code_end <= swi3_vector, "Code overlaps interrupt vectors"
+    org swi3_vector
+    fdb unused,unused,unused,raster_irq,unused,unused,reset
+    include "../../src/roms.gazm"
+
+; Named probes for the isolated tests and MAME watches.
+band_one        equ raster_pages+sprite_band
+second_command  equ band_one+1
+last_command    equ raster_pages+3*sprite_band+1
+sleepers        equ scene+objects_asleep
+phase           equ scene+objects_phase
+parked          equ scene+objects_parked
+first_x         equ lights+object_x
+first_y         equ lights+object_y
+first_dx        equ lights+object_dx
+second_light    equ lights+object_size
+can_park        equ second_light+object_optional

@@ -1,0 +1,17 @@
+[project]
+name = "Signal Run"
+
+[[targets]]
+name = "main"
+cpu = "Cpu6809"
+project-file = "src/main.gazm"
+mem-size = 65536
+
+[[targets]]
+name = "sound"
+cpu = "Cpu6800"
+project-file = "src/sound.gazm"
+mem-size = 65536
+
+[vars]
+OUT = "roms/robotron"

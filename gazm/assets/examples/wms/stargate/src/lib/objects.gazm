@@ -1,0 +1,204 @@
+; Intrusive lists backed by pool.gazm. Include sprites.gazm for screen bounds.
+; Y points to three list heads and the shared eight-tick scan phase.
+objects_active  equ 0
+objects_asleep  equ 2
+objects_parked  equ 4
+objects_phase   equ 6
+objects_size    equ 7
+
+; The first two bytes belong to the pool. Position and velocity use byte
+; columns and pixel rows, with wrap at 256 in both axes.
+object_x        equ pool_data
+object_y        equ object_x+1
+object_dx       equ object_y+1
+object_dy       equ object_dx+1
+object_image    equ object_dy+1
+object_optional equ object_image+2   ; Nonzero lets the budget park this record
+object_size     equ object_optional+1
+objects_period  equ 8
+
+;;; Empty all three heads at Y and reset the update phase. Clobbers D.
+;;; Call on startup before linking records with list_push.
+objects_init:
+    ldd #0
+    std objects_active,y
+    std objects_asleep,y
+    std objects_parked,y
+    sta objects_phase,y
+    rts
+
+;;; Test object X against the visible rectangle. A = 0 with Z set if visible.
+;;; Clobbers A only. Both columns and all eight rows must fit.
+object_visible:
+    lda object_x,x
+    cmpa #sprite_left
+    blo !outside
+    cmpa #sprite_right
+    bhi !outside
+    lda object_y,x
+    cmpa #screen_top
+    blo !outside
+    cmpa #sprite_bottom
+    bhi !outside
+    clra
+    rts
+!outside:
+    lda #1
+    rts
+
+;;; Advance the lists at Y by one tick. Preserves Y. Clobbers D,X,U.
+;;; Every eighth tick sleepers integrate eight steps, then recheck visibility.
+;;; Active records leaving the viewport sleep only at that same boundary.
+objects_step:
+    inc objects_phase,y
+    lda objects_phase,y
+    anda #objects_period-1
+    sta objects_phase,y
+    tfr y,u                 ; U points at the link to the current record
+!next:
+    ldx ,u
+    beq !end_active
+    lda object_x,x
+    adda object_dx,x
+    sta object_x,x
+    lda object_y,x
+    adda object_dy,x
+    sta object_y,x
+    tfr x,u
+    bra !next
+!end_active:
+    tst objects_phase,y
+    bne !done
+    ; First partition the active list. Keep the old sleepers on S so a
+    ; newly hidden object cannot receive an extra eight steps this tick.
+    ldx objects_asleep,y
+    pshs x
+    clr objects_asleep,y
+    clr objects_asleep+1,y
+    tfr y,u
+!scan:
+    ldx ,u
+    beq !old
+    bsr object_visible
+    beq !keep
+    ldd ,x
+    std ,u
+    ldd objects_asleep,y
+    std ,x
+    stx objects_asleep,y
+    bra !scan
+!keep:
+    tfr x,u
+    bra !scan
+!old:
+    puls u
+!sleepers:
+    cmpu #0
+    beq !done
+    tfr u,x
+    ldu ,x
+    lda object_dx,x
+    asla
+    asla
+    asla
+    adda object_x,x
+    sta object_x,x
+    lda object_dy,x
+    asla
+    asla
+    asla
+    adda object_y,x
+    sta object_y,x
+    jsr object_visible
+    bne !sleep
+    jsr list_push
+    bra !sleepers
+!sleep:
+    ldd objects_asleep,y
+    std ,x
+    stx objects_asleep,y
+    bra !sleepers
+!done:
+    rts
+
+;;; Park the first optional active object, freezing its position until restored.
+;;; Y = lists. Returns X = parked object or zero. Preserves Y. Clobbers D,X,U.
+objects_park:
+    tfr y,u
+!next:
+    ldx ,u
+    beq !done
+    tst object_optional,x
+    bne !park
+    tfr x,u
+    bra !next
+!park:
+    ldd ,x
+    std ,u
+    ldd objects_parked,y
+    std ,x
+    stx objects_parked,y
+!done:
+    rts
+
+;;; Restore one parked object to the active head at Y. X = object or zero.
+;;; Preserves Y and U. Clobbers D and X.
+objects_restore:
+    ldx objects_parked,y
+    beq !done
+    ldd ,x
+    std objects_parked,y
+    jmp list_push
+!done:
+    rts
+
+;;; Queue the active list at X onto sprite page Y. B counts full-band drops.
+;;; Offscreen records are skipped. Preserves Y. Clobbers D,X,U.
+objects_queue:
+    clrb
+    pshs b
+    ldu objects_active,x
+!next:
+    cmpu #0
+    beq !done
+    ldd object_x,u
+    ldx object_image,u
+    jsr sprite_queue
+    cmpa #2
+    bne !advance
+    inc ,s
+!advance:
+    ldu ,u
+    bra !next
+!done:
+    puls b,pc
+
+;;; Detach record X from any of the three lists at Y, leaving its payload intact.
+;;; Returns X = 0 and Z set if absent. Preserves Y. Clobbers D,X,U.
+;;; Release a successful result to its original pool or link it again.
+objects_detach:
+    cmpx #0
+    beq !done
+    pshs y
+    ldb #3
+!list:
+    tfr y,u
+!scan:
+    cmpx ,u
+    beq !found
+    ldu ,u
+    bne !scan
+    leay 2,y
+    decb
+    bne !list
+    ldx #0
+    puls y,pc
+!found:
+    ldd ,x
+    std ,u
+    clr ,x
+    clr 1,x
+    cmpx #0
+    puls y,pc
+!done:
+    rts

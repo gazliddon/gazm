@@ -1,0 +1,92 @@
+; Stargate 4 x 8 XOR sprites. Include hardware.gazm first.
+; A command contains the video address followed by the image address.
+sprite_columns  equ 2
+sprite_rows     equ 8
+sprite_left     equ screen_left/pixels_per_byte
+sprite_right    equ (screen_right+1)/pixels_per_byte-sprite_columns
+sprite_bottom   equ screen_bottom+1-sprite_rows
+sprite_limit    equ 4       ; Per 64-line band
+sprite_command  equ 4
+sprite_band     equ 1+sprite_limit*sprite_command
+sprite_page     equ 4*sprite_band
+
+;;; Clear all four command counts on page Y. Preserves all registers.
+sprites_clear:
+    clr ,y
+    clr sprite_band,y
+    clr 2*sprite_band,y
+    clr 3*sprite_band,y
+    rts
+
+;;; Queue image X at byte column A and row B on page Y. Preserves X,Y,U.
+;;; A returns 0 on success, 1 outside the visible area, 2 if the band is full.
+;;; Image data must remain stable until the image has been erased.
+sprite_queue:
+    cmpa #sprite_left
+    blo !outside
+    cmpa #sprite_right
+    bhi !outside
+    cmpb #screen_top
+    blo !outside
+    cmpb #sprite_bottom
+    bhi !outside
+    pshs d,y
+    ; Choose the band containing the last row, so the whole image has scanned.
+    addb #sprite_rows-1
+    lsrb
+    lsrb
+    lsrb
+    lsrb
+    lsrb
+    lsrb
+    lda #sprite_band
+    mul
+    leay d,y
+    ldb ,y
+    cmpb #sprite_limit
+    bhs !full
+    inc ,y
+    aslb
+    aslb
+    leay b,y
+    puls d
+    std 1,y
+    stx 3,y
+    clra
+    puls y,pc
+!full:
+    puls d,y
+    lda #2
+    rts
+!outside:
+    lda #1
+    rts
+
+;;; XOR every command in the single band at Y. Clobbers D,X,Y,U.
+;;; Each image is two columns of eight packed bytes. Repeating the operation
+;;; restores the original pixels, including where two images overlap.
+sprites_paint:
+    ldb ,y+
+    beq !done
+!next:
+    pshs b
+    ldx ,y++
+    ldu ,y++
+    repeat 4, pair {
+        ldd pair*2,x
+        eora ,u+
+        eorb ,u+
+        std pair*2,x
+    }
+    leax stride,x
+    repeat 4, pair {
+        ldd pair*2,x
+        eora ,u+
+        eorb ,u+
+        std pair*2,x
+    }
+    puls b
+    decb
+    bne !next
+!done:
+    rts

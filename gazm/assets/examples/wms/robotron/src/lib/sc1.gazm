@@ -1,0 +1,57 @@
+; Williams Special Chip 1. Include hardware.gazm before this file.
+; Writing control starts a synchronous transfer. Use only from the foreground.
+dma_control     equ $ca00
+dma_colour      equ dma_control+1
+dma_source      equ dma_control+2
+dma_dest        equ dma_control+4
+dma_size        equ dma_control+6
+dma_src_screen  equ $01
+dma_dst_screen  equ $02
+dma_slow        equ $04     ; Required for RAM sources
+dma_transparent equ $08     ; Suppress zero nibbles independently
+dma_solid       equ $10
+dma_shift       equ $20     ; Pad each row on the right before shifting
+dma_bias        equ $04     ; SC1 inverts bit 2 on BOTH dimensions
+dma_shape       equ dma_dst_screen+dma_transparent
+dma_save_mode   equ dma_src_screen+dma_slow
+dma_load_mode   equ dma_dst_screen+dma_slow
+
+;;; A = byte width, B = height. Sizes must be nonzero. Clobbers D.
+sc1_size:
+    eora #dma_bias
+    eorb #dma_bias
+    std dma_size
+    rts
+
+;;; X = screen address, U = linear save buffer. Set size first.
+;;; Both routines preserve pointers and size. RAM must be visible.
+sc1_save:
+    stx dma_source
+    stu dma_dest
+    lda #dma_save_mode
+    sta dma_control
+    rts
+sc1_restore:
+    stu dma_source
+    stx dma_dest
+    lda #dma_load_mode
+    sta dma_control
+    rts
+
+;;; X = screen address, U = row-major ROM source, A = flags.
+;;; Enable ROM only for the transfer. IRQ handlers must not read video RAM.
+sc1_draw:
+    stu dma_source
+    stx dma_dest
+    ldb #rom_read_mask
+    stb bank
+    sta dma_control
+    clr bank
+    rts
+
+;;; B = packed colour, X = screen address. Read dummy data from low ROM.
+sc1_fill:
+    stb dma_colour
+    ldu #banked_rom
+    lda #dma_dst_screen+dma_solid
+    bra sc1_draw

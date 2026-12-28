@@ -1,0 +1,279 @@
+test "normal IRQ vector points to renderer" {
+    assert word irq_vector == raster_irq
+}
+
+test "zero elapsed leaves budget unchanged" {
+    set @x, pressure
+    set pressure, 2
+    set @a, 0
+    call budget_sample
+    assert pressure == 2
+    assert writes_only none
+}
+
+test "a missed update trims detail" {
+    set @x, pressure
+    set @a, 2
+    call budget_sample
+    assert @a == budget_trim
+    assert pressure == budget_trim
+}
+
+test "pressure saturates" {
+    set @x, pressure
+    set pressure, 3
+    set @a, 255
+    call budget_sample
+    assert pressure == budget_shed
+}
+
+test "a timely tick recovers one level" {
+    set @x, pressure
+    set pressure, 4
+    set @a, 1
+    call budget_sample
+    assert pressure == 3
+}
+
+test "a pending page is never handed back" {
+    set raster_pending, 1
+    call raster_begin
+    assert @y == 0
+    assert writes_only none
+}
+
+test "no submission leaves pixels intact" {
+    set raster_frames, 255
+    set raster_redraw, 1
+    set @a, 0
+    call raster_service
+    assert raster_frames == 0
+    assert raster_redraw == 0
+    assert writes_only raster_frames,raster_redraw
+}
+
+test "reject partial right edge" {
+    set @a, 148
+    set @b, 16
+    set @x, spark
+    set @y, raster_pages
+    call sprite_queue
+    assert @a == 1
+    assert writes_only none
+}
+
+test "reject partial bottom edge" {
+    set @a, 30
+    set @b, 240
+    set @x, spark
+    set @y, raster_pages
+    call sprite_queue
+    assert @a == 1
+    assert writes_only none
+}
+
+test "last visible origin fits" {
+    set @a, 147
+    set @b, 239
+    set @x, spark
+    set @y, raster_pages
+    call sprite_queue
+    assert @a == 0
+    assert word last_command == $93ef
+    assert preserved x,y,u
+}
+
+test "a crossing sprite waits for its last scanline" {
+    set @a, 40
+    set @b, 57
+    set @x, spark
+    set @y, raster_pages
+    call sprite_queue
+    assert raster_pages == 0
+    assert band_one == 1
+    assert word second_command == $2839
+}
+
+test "a full band refuses a fifth command" {
+    set @a, 40
+    set @b, 40
+    set @x, spark
+    set @y, raster_pages
+    set raster_pages, 4
+    call sprite_queue
+    assert @a == 2
+    assert raster_pages == 4
+    assert band_one == 0
+}
+
+test "sleeping motion wraps and wakes at eight ticks" {
+    set @y, scene
+    set word sleepers, lights
+    set phase, 7
+    set first_x, 252
+    set first_y, 24
+    set first_dx, 1
+    call objects_step
+    assert first_x == 4
+    assert word scene == lights
+    assert word sleepers == 0
+}
+
+test "a new sleeper moves only once on the scan tick" {
+    set @y, scene
+    set word scene, lights
+    set phase, 7
+    set first_x, 147
+    set first_y, 24
+    set first_dx, 1
+    call objects_step
+    assert first_x == 148
+    assert word scene == 0
+    assert word sleepers == lights
+}
+
+test "sleepers stay still between scans" {
+    set @y, scene
+    set word sleepers, lights
+    set first_x, 180
+    set first_dx, 255
+    call objects_step
+    assert first_x == 180
+    assert phase == 1
+}
+
+test "park skips protected head and preserves links" {
+    set @y, scene
+    set word scene, lights
+    set word lights, second_light
+    set can_park, 1
+    call objects_park
+    assert word scene == lights
+    assert word lights == 0
+    assert word parked == second_light
+    assert @x == second_light
+}
+
+test "restore returns one object to active list" {
+    set @y, scene
+    set word scene, lights
+    set word parked, second_light
+    call objects_restore
+    assert word scene == second_light
+    assert word second_light == lights
+    assert word parked == 0
+}
+
+test "palette rotates without changing reserved slots" {
+    set @x, spectrum
+    set @b, 0
+    set $c003, $75
+    call colours_rotate
+    assert @b == 1
+    assert $c003 == $75
+    assert $c004 == $cc
+    assert $c00f == $c3
+    assert cycles <= 120
+}
+
+test "last phase wraps to the first colour" {
+    set @x, spectrum
+    set @b, 11
+    call colours_rotate
+    assert @b == 0
+    assert $c004 == $c3
+    assert $c00f == $d9
+}
+
+test "another raster band cannot swap the page" {
+    set @a, 64
+    set raster_pending, 1
+    call raster_service
+    assert raster_pending == 1
+    assert raster_frames == 0
+    assert writes_only none
+}
+
+test "first frame rotates the three page pointers" {
+    set @a, 0
+    set raster_pending, 1
+    set word raster_old, $a000
+    set word raster_front, $a100
+    set word raster_back, $a200
+    call raster_service
+    assert word raster_front == $a200
+    assert word raster_back == $a000
+    assert word raster_old == $a100
+    assert raster_pending == 0
+    assert raster_redraw == 1
+}
+
+test "full band with palette update stays within a quarter frame" {
+    set @a, 0
+    set raster_frames, 3
+    set word raster_hook, cycle_palette
+    set raster_pending, 1
+    set word raster_old, $a000
+    set word raster_front, $a100
+    set word raster_back, $a200
+    ; The fourth band begins 3 * 17 bytes into each page.
+    set $a133, 4
+    set word $a134, $19c0
+    set word $a136, comet
+    set word $a138, $1dc0
+    set word $a13a, comet
+    set word $a13c, $21c0
+    set word $a13e, comet
+    set word $a140, $25c0
+    set word $a142, comet
+    set $a233, 4
+    set word $a234, $19c0
+    set word $a236, comet
+    set word $a238, $1dc0
+    set word $a23a, comet
+    set word $a23c, $21c0
+    set word $a23e, comet
+    set word $a240, $25c0
+    set word $a242, comet
+    set $19c3, $91
+    call raster_service
+    assert hue == 1
+    assert $19c3 == $91
+    assert cycles <= 3400
+}
+
+test "remove a sleeping object without losing its successor" {
+    set @y, scene
+    set @x, lights
+    set word sleepers, lights
+    set word lights, second_light
+    set first_x, 212
+    call objects_detach
+    assert @x == lights
+    assert preserved y
+    assert word sleepers == second_light
+    assert word lights == 0
+    assert first_x == 212
+}
+
+test "missing object cannot be released twice" {
+    set @x, second_light
+    set @y, scene
+    set word parked, lights
+    call objects_detach
+    assert @x == 0
+    assert word parked == lights
+}
+
+test "XOR restores a previous image over a nonzero background" {
+    set @y, $a000
+    set $a000, 1
+    set word $a001, $2020
+    set word $a003, comet
+    set $2023, $85
+    set $2123, $c6
+    call sprites_paint
+    assert $2023 == $91
+    assert $2123 == $87
+    assert writes_only $2020..$2028,$2120..$2128,$bffc
+}
