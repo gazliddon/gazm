@@ -1,0 +1,3 @@
+interface:
+  display_name: "Gazm Reverse Engineering"
+  short_description: "Analyse retro binaries and verify reconstructed Gazm source"
