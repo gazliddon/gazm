@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "gazm-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gazm-analysis = {path="../gazm-analysis"}
+emu6502 = {path="../../crates/emu6502"}
+emucore = {path="../../crates/emucore"}
+rmcp = {version="=3.17.0",features=["transport-io"]}
+tokio = {version="1",features=["macros","rt-multi-thread"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+schemars="1"
+toml="0.8"
+sha2="0.11"
+png="0.17"
+base64="0.22"
+toml_edit="0.22"
