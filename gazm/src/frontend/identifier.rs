@@ -163,7 +163,7 @@ pub fn get_identifier(input: TSpan) -> PResult<TokenKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::{create_source_file, make_tspan, to_tokens_no_comment};
+    use crate::frontend::{create_source_file, to_tokens_no_comment, ParseInputs};
     use crate::opts::Opts;
 
     #[test]
@@ -176,7 +176,8 @@ mod tests {
             let source = create_source_file(input);
             let tokens = to_tokens_no_comment(&source);
             let arena = crate::frontend::ParseArena::default();
-            let span = make_tspan(&tokens, &source, &opts, &arena);
+            let inputs = ParseInputs::new(&source, &opts, &arena);
+            let span = inputs.span(&tokens);
             let (rest, (_, text)) = ident_and_suffix(span).unwrap();
             assert_eq!(text, expected);
             assert!(rest.is_empty());
@@ -184,7 +185,8 @@ mod tests {
         let source = create_source_file("LDA PaRaM");
         let tokens = to_tokens_no_comment(&source);
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let span = inputs.span(&tokens);
         let (rest, (_, text)) = ident_and_suffix(span).unwrap();
         assert_eq!(text, "lda");
         assert_eq!(rest.first().unwrap().extra.get_text(), "PaRaM");

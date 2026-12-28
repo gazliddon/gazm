@@ -6,11 +6,25 @@ use unraveler::Collection;
 
 #[derive(Copy, Clone, Debug)]
 pub struct ParseContext<'a> {
+    pub(crate) inputs: &'a ParseInputs<'a>,
+    pub is_parsing_macro_def: bool,
+    pub cpu_kind: Option<CpuKind>,
+}
+
+impl<'a> std::ops::Deref for ParseContext<'a> {
+    type Target = ParseInputs<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.inputs
+    }
+}
+
+/// Shared by every cursor in one parse. CPU and macro state stay on the
+/// cursor so backtracking automatically restores both.
+#[derive(Debug)]
+pub struct ParseInputs<'a> {
     pub(crate) arena: &'a super::ParseArena,
     pub(crate) names: Option<&'a super::LabelNames>,
     pub source_file: &'a SourceFile,
-    pub is_parsing_macro_def: bool,
-    pub cpu_kind: Option<CpuKind>,
     pub opts: &'a Opts,
 }
 
@@ -72,27 +86,28 @@ pub fn get_start_end_token(input: TSpan) -> Option<(Token, Token)> {
     }
 }
 
-pub fn make_tspan<'a>(
-    tokens: &'a [Token],
-    sf: &'a grl_sources::SourceFile,
-    opts: &'a Opts,
-    arena: &'a super::ParseArena,
-) -> TSpan<'a> {
-    let span = TSpan::from_slice(
-        tokens,
-        ParseContext {
+impl<'a> ParseInputs<'a> {
+    pub fn new(source_file: &'a SourceFile, opts: &'a Opts, arena: &'a super::ParseArena) -> Self {
+        Self {
+            source_file,
+            opts,
             arena,
             names: None,
-            source_file: sf,
-            is_parsing_macro_def: false,
-            opts,
-            cpu_kind: Some(opts.cpu),
-        },
-    );
-    span
+        }
+    }
+
+    pub fn span(&'a self, tokens: &'a [Token<'a>]) -> TSpan<'a> {
+        TSpan::from_slice(
+            tokens,
+            ParseContext {
+                inputs: self,
+                is_parsing_macro_def: false,
+                cpu_kind: Some(self.opts.cpu),
+            },
+        )
+    }
 }
 
-////////////////////////////////////////////////////////////////////////////////
 impl unraveler::Item for Token<'_> {
     type Kind = TokenKind;
 

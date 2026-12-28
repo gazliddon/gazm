@@ -102,7 +102,7 @@ impl GazmParser {
 mod tests {
     use super::*;
     use crate::{
-        frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena},
+        frontend::{create_source_file, to_tokens_no_comment, ParseArena, ParseInputs},
         opts::Opts,
     };
 
@@ -112,7 +112,8 @@ mod tests {
         let source = create_source_file(" fcb 1,2,3\n fcb 1,2+3,4");
         let tokens = to_tokens_no_comment(&source);
         let arena = ParseArena::default();
-        let input = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let input = inputs.span(&tokens);
         let (rest, first) = GazmParser::parse_next_source_chunk(input).unwrap();
         use crate::frontend::AstNodeKind;
         arena.inspect(first, |item| {
@@ -132,7 +133,8 @@ mod tests {
             let source = create_source_file(&text);
             let tokens = to_tokens_no_comment(&source);
             let arena = ParseArena::default();
-            let input = make_tspan(&tokens, &source, &opts, &arena);
+            let inputs = ParseInputs::new(&source, &opts, &arena);
+            let input = inputs.span(&tokens);
             let errors = GazmParser::parse_all_with_resume(input).unwrap_err();
             assert_eq!(errors.num_of_errors(), 1);
             // Before compaction only the root and each valid label/value pair remain.

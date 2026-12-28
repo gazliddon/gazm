@@ -104,7 +104,8 @@ mod test {
         println!("{:?}", ts);
 
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &sf, &opts, &arena);
+        let inputs = ParseInputs::new(&sf, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         let (rest, matched) = GazmParser::parse_struct(span).unwrap();
 

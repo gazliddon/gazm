@@ -85,7 +85,7 @@ pub fn parse_indexed(input: TSpan) -> PResult<NodeId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena};
+    use crate::frontend::{create_source_file, to_tokens_no_comment, ParseArena, ParseInputs};
     use crate::opts::Opts;
     use IndexParseType::*;
     use RegEnum::{S, U, X, Y};
@@ -97,7 +97,8 @@ mod tests {
         let opts = Opts::default();
         let tokens = to_tokens_no_comment(&source);
         let arena = ParseArena::default();
-        let input = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let input = inputs.span(&tokens);
         let (rest, node) = parse_indexed(input)?;
         assert!(rest.is_empty(), "{text}");
         Ok((arena.inspect(node, Clone::clone), arena.checkpoint()))

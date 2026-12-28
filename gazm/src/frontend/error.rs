@@ -147,11 +147,11 @@ pub fn fatal<E: Into<FrontEndErrorKind>>(sp: TSpan, kind: E) -> FrontEndError {
 }
 
 impl FrontEndError {
+    #[inline]
     pub fn new<E: Into<FrontEndErrorKind>>(sp: TSpan, kind: E, severity: Severity) -> Self {
-        let position = to_pos(sp);
         Self {
+            position: to_pos(sp),
             kind: kind.into(),
-            position,
             severity,
         }
     }
@@ -164,28 +164,20 @@ impl FrontEndError {
     }
 
     pub fn fatal<E: Into<FrontEndErrorKind>>(sp: TSpan, kind: E) -> Self {
-        let position = to_pos(sp);
-        Self {
-            kind: kind.into(),
-            position,
-            severity: Severity::Fatal,
-        }
+        Self::new(sp, kind, Severity::Fatal)
     }
 
     pub fn error_pos<E: Into<FrontEndErrorKind>>(position: Position, kind: E) -> Self {
         Self {
-            kind: kind.into(),
             position,
+            kind: kind.into(),
             severity: Severity::Error,
         }
     }
+
+    #[inline]
     pub fn error<E: Into<FrontEndErrorKind>>(sp: TSpan, kind: E) -> Self {
-        let position = to_pos(sp);
-        Self {
-            kind: kind.into(),
-            position,
-            severity: Severity::Error,
-        }
+        Self::new(sp, kind, Severity::Error)
     }
 
     pub fn no_match_error(sp: TSpan) -> Self {
@@ -198,19 +190,13 @@ impl FrontEndError {
 }
 
 impl<'a> ParseError<TSpan<'a>> for FrontEndError {
+    #[inline]
     fn from_error_kind(input: TSpan, kind: ParseErrorKind, severity: Severity) -> Self {
-        Self {
-            position: to_pos(input),
-            kind: FrontEndErrorKind::ParseError(kind),
-            severity,
-        }
+        Self::new(input, kind, severity)
     }
 
     fn change_kind(self, kind: ParseErrorKind) -> Self {
-        Self {
-            kind: FrontEndErrorKind::ParseError(kind),
-            ..self
-        }
+        FrontEndError::change_kind(self, kind)
     }
 
     fn set_severity(self, severity: Severity) -> Self {
@@ -222,6 +208,7 @@ impl<'a> ParseError<TSpan<'a>> for FrontEndError {
     }
 
     fn merge(self, other: Self) -> Self {
+        // Keep the furthest diagnostic, preserving fatal severity from either branch.
         let severity = if self.severity == Severity::Fatal || other.severity == Severity::Fatal {
             Severity::Fatal
         } else {
@@ -236,34 +223,45 @@ impl<'a> ParseError<TSpan<'a>> for FrontEndError {
     }
 
     fn append(input: TSpan, kind: ParseErrorKind, other: Self) -> Self {
-        // Keep the diagnostic that got furthest through the input. If either
-        // branch is fatal, preserve that severity while still preferring the
-        // furthest position for useful editor diagnostics.
-        let current = Self::from_error_kind(input, kind, Severity::Error);
-        if current.position.offset() >= other.position.offset() {
-            Self {
-                severity: if current.severity == Severity::Fatal
-                    || other.severity == Severity::Fatal
-                {
-                    Severity::Fatal
-                } else {
-                    current.severity
-                },
-                ..current
-            }
-        } else {
-            Self {
-                severity: if current.severity == Severity::Fatal
-                    || other.severity == Severity::Fatal
-                {
-                    Severity::Fatal
-                } else {
-                    other.severity
-                },
-                ..other
-            }
-        }
+        // Put the current diagnostic first to keep it on a tie.
+        Self::from_error(input, kind).merge(other)
     }
 }
 
-// TODO: Remove6809
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{create_source_file, to_tokens_no_comment, ParseArena, ParseInputs};
+    use crate::opts::Opts;
+
+    #[test]
+    fn merging_misses_keeps_the_furthest_position_and_fatal_severity() {
+        let source = create_source_file("1 + 2");
+        let tokens = to_tokens_no_comment(&source);
+        let opts = Opts::default();
+        let arena = ParseArena::default();
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let start = inputs.span(&tokens);
+        let last = start.drop(2).unwrap();
+        let first = FrontEndError::fatal(start, FrontEndErrorKind::Unexpected);
+        let miss = FrontEndError::from_error(last, ParseErrorKind::NoMatch);
+        for error in [
+            first.clone().merge(miss.clone()),
+            miss.clone().merge(first.clone()),
+            FrontEndError::append(last, ParseErrorKind::NoMatch, first),
+        ] {
+            assert_eq!(error.position.offset(), 4);
+            assert_eq!(
+                error.kind,
+                FrontEndErrorKind::ParseError(ParseErrorKind::NoMatch)
+            );
+            assert_eq!(error.severity, Severity::Fatal);
+        }
+        let tied = FrontEndError::append(last, ParseErrorKind::UnconsumedInput, miss);
+        assert_eq!(
+            tied.kind,
+            FrontEndErrorKind::ParseError(ParseErrorKind::UnconsumedInput)
+        );
+        assert_eq!(tied.severity, Severity::Error);
+    }
+}

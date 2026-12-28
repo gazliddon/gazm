@@ -195,7 +195,8 @@ mod test {
         println!("{:?}", ts);
 
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &sf, &opts, &arena);
+        let inputs = ParseInputs::new(&sf, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         let x = take_line(span);
         let ts: Vec<_> = x.as_slice().iter().map(|t| t.kind).collect();

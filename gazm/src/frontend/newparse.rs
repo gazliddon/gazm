@@ -363,7 +363,7 @@ impl GazmParser {
 mod tests {
     use super::*;
     use crate::{
-        frontend::{create_source_file, make_tspan, to_tokens_no_comment, AstNodeKind},
+        frontend::{create_source_file, to_tokens_no_comment, AstNodeKind, ParseInputs},
         opts::Opts,
     };
 
@@ -378,7 +378,8 @@ mod tests {
             for suffix in ["", ":", "::"] {
                 let source = create_source_file(&format!("{text}{suffix}"));
                 let tokens = to_tokens_no_comment(&source);
-                let input = make_tspan(&tokens, &source, &opts, &arena);
+                let inputs = ParseInputs::new(&source, &opts, &arena);
+                let input = inputs.span(&tokens);
                 let (rest, id) = GazmParser::parse_statement(input).unwrap();
                 assert!(rest.is_empty());
                 arena.inspect(id, |item| {
@@ -398,7 +399,8 @@ mod tests {
         let source = create_source_file("start: nop");
         let tokens = to_tokens_no_comment(&source);
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         let (rest, label) = GazmParser::parse_statement(span).unwrap();
         assert!(arena.inspect(label, |kind| matches!(
@@ -419,7 +421,8 @@ mod tests {
         let source = create_source_file("value: equ 1");
         let tokens = to_tokens_no_comment(&source);
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         let (rest, equate) = GazmParser::parse_statement(span).unwrap();
         assert!(arena.inspect(equate, |kind| matches!(kind, AstNodeKind::Assignment(_))));
@@ -432,7 +435,8 @@ mod tests {
         let source = create_source_file("lda #1 : sta 0");
         let tokens = to_tokens_no_comment(&source);
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         let (rest, opcode) = GazmParser::parse_statement(span).unwrap();
         assert!(arena.inspect(opcode, |kind| matches!(
@@ -451,7 +455,8 @@ mod tests {
         let source = create_source_file("start nop");
         let tokens = to_tokens_no_comment(&source);
         let arena = crate::frontend::ParseArena::default();
-        let span = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let span = inputs.span(&tokens);
 
         assert!(GazmParser::parse_statement(span).is_err());
     }

@@ -108,7 +108,7 @@ mod tests {
     use crate::{
         cpu6809::regutils::registers_to_flags,
         frontend::{
-            create_source_file, make_tspan, to_tokens_no_comment, FrontEndError, ParseArena,
+            create_source_file, to_tokens_no_comment, FrontEndError, ParseArena, ParseInputs,
         },
         opts::Opts,
     };
@@ -119,7 +119,8 @@ mod tests {
         let source = create_source_file(text);
         let tokens = to_tokens_no_comment(&source);
         let arena = ParseArena::default();
-        let input = make_tspan(&tokens, &source, &opts, &arena);
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let input = inputs.span(&tokens);
         let (rest, regs) = get_reg_set(input)?;
         assert_eq!(rest.length(), 0);
         Ok(regs)

@@ -1,6 +1,8 @@
 #![deny(unused_imports)]
 
-use unraveler::{alt, many0, match_span as ms, pair, sep_list, sep_list0, Collection, Parser};
+use unraveler::{
+    alt, many0_into, match_span as ms, pair, sep_list0_into, sep_list_into, Collection, Parser,
+};
 
 use super::{
     from_item_children_tspan, from_item_tspan, parse_bracketed, AstNodeKind, GazmParser, NodeId,
@@ -8,17 +10,20 @@ use super::{
     TokenKind::{self, *},
 };
 
+pub type ExprList = smallvec::SmallVec<[NodeId; 4]>;
+type OpTerms = smallvec::SmallVec<[(NodeId, NodeId); 2]>;
+
 impl GazmParser {
     pub fn op_to_node(input: TSpan, toke: TokenKind, item: AstNodeKind) -> PResult<NodeId> {
         let (rest, (sp, _)) = ms(toke)(input)?;
         Ok((rest, from_item_tspan(item, sp)))
     }
 
-    pub fn parse_expr_list0(input: TSpan) -> PResult<Vec<NodeId>> {
-        sep_list0(parse_expr, Comma)(input)
+    pub fn parse_expr_list0(input: TSpan) -> PResult<ExprList> {
+        sep_list0_into(parse_expr, Comma)(input)
     }
-    pub fn parse_expr_list(input: TSpan) -> PResult<Vec<NodeId>> {
-        sep_list(parse_expr, Comma)(input)
+    pub fn parse_expr_list(input: TSpan) -> PResult<ExprList> {
+        sep_list_into(parse_expr, Comma)(input)
     }
 
     pub fn parse_term(input: TSpan) -> PResult<NodeId> {
@@ -77,13 +82,9 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    fn parse_binary_op(input: TSpan) -> PResult<NodeId> {
-        // End of expression is the common case. Inspect the token once
-        // instead of trying every operator parser in turn.
-        let Some(token) = input.first() else {
-            return super::err_nomatch(input);
-        };
-        let op = match token.kind {
+    fn binary_op(input: TSpan) -> Option<(TokenKind, AstNodeKind)> {
+        let kind = input.first()?.kind;
+        let op = match kind {
             Plus => AstNodeKind::Add,
             Minus => AstNodeKind::Sub,
             Star => AstNodeKind::Mul,
@@ -101,22 +102,33 @@ impl GazmParser {
             GreaterThanEqual => AstNodeKind::GreaterThanEqual,
             DoubleAmpersand => AstNodeKind::LogicalAnd,
             DoubleBar => AstNodeKind::LogicalOr,
-            _ => return super::err_nomatch(input),
+            _ => return None,
         };
-        Self::op_to_node(input, token.kind, op)
+        Some((kind, op))
     }
 
     pub fn parse_op_term(input: TSpan) -> PResult<(NodeId, NodeId)> {
-        let (rest, (op, term)) = pair(Self::parse_binary_op, Self::parse_term)(input)?;
+        let Some((kind, op)) = Self::binary_op(input) else {
+            return super::err_nomatch(input);
+        };
+        let (rest, op) = Self::op_to_node(input, kind, op)?;
+        let (rest, term) = Self::parse_term(rest)?;
         Ok((rest, (op, term)))
+    }
+
+    fn parse_op_terms(input: TSpan) -> PResult<OpTerms> {
+        // Most expressions are a single term. Avoid constructing a diagnostic
+        // for the common case where there is no binary operator at all.
+        if Self::binary_op(input).is_none() {
+            return Ok((input, OpTerms::new()));
+        }
+        many0_into(Self::parse_op_term)(input)
     }
 }
 
 pub fn parse_expr(input: TSpan) -> PResult<NodeId> {
-    let (rest, (sp, (term, pairs))) = ms(pair(
-        GazmParser::parse_term,
-        many0(GazmParser::parse_op_term),
-    ))(input)?;
+    let (rest, (sp, (term, pairs))) =
+        ms(pair(GazmParser::parse_term, GazmParser::parse_op_terms))(input)?;
 
     if pairs.is_empty() {
         return Ok((rest, term));
@@ -151,8 +163,23 @@ pub fn parse_expr(input: TSpan) -> PResult<NodeId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena};
+    use crate::frontend::{create_source_file, to_tokens_no_comment, ParseArena, ParseInputs};
     use crate::opts::Opts;
+
+    #[test]
+    fn expression_lists_spill_only_after_four_items() {
+        for (text, count) in [("1", 1), ("1,2,3,4", 4), ("1,2,3,4,5", 5)] {
+            let source = create_source_file(text);
+            let tokens = to_tokens_no_comment(&source);
+            let arena = ParseArena::default();
+            let opts = Opts::default();
+            let inputs = ParseInputs::new(&source, &opts, &arena);
+            let (rest, items) = GazmParser::parse_expr_list(inputs.span(&tokens)).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(items.len(), count);
+            assert_eq!(items.spilled(), count > 4);
+        }
+    }
 
     #[test]
     fn operators_depend_on_operand_position() {
@@ -166,7 +193,8 @@ mod tests {
             let tokens = to_tokens_no_comment(&source);
             let arena = ParseArena::default();
             let opts = Opts::default();
-            let input = make_tspan(&tokens, &source, &opts, &arena);
+            let inputs = ParseInputs::new(&source, &opts, &arena);
+            let input = inputs.span(&tokens);
             let (rest, expr) = parse_expr(input).unwrap();
             assert_eq!(rest.length(), 0);
             arena.commit(expr);

@@ -119,7 +119,7 @@ impl TokenizeRequest {
     }
 
     pub fn tokenize(&mut self) -> (AstTree, NewErrorCollector<FrontEndError>) {
-        use crate::frontend::{make_tspan, to_tokens_no_comment_with_errors, LexErrorKind};
+        use crate::frontend::{to_tokens_no_comment_with_errors, LexErrorKind};
 
         // The JRISC backend uses rmac-style text macros (`MACRO name` /
         // `ENDM` with `\1`..`\N` parameters and `\~label` local labels),
@@ -172,12 +172,11 @@ impl TokenizeRequest {
         #[cfg(feature = "frontend-profile")]
         let started = std::time::Instant::now();
         let arena = ParseArena::new(item, tokens.len());
-        let mut span = make_tspan(&tokens, source, &self.opts, &arena).lift_extra(|extra| {
-            super::ParseContext {
-                names: Some(&self.names),
-                ..extra
-            }
-        });
+        let inputs = super::ParseInputs {
+            names: Some(&self.names),
+            ..super::ParseInputs::new(source, &self.opts, &arena)
+        };
+        let mut span = inputs.span(&tokens);
 
         #[cfg(feature = "frontend-profile")]
         super::profile::record(|p| p.arena_setup_ns = super::profile::elapsed(started));

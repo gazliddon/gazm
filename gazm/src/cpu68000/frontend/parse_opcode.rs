@@ -602,7 +602,7 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
             ms(crate::frontend::GazmParser::parse_expr_list)(rest)?
         } else {
             let (rest, (esp, e)) = ms(crate::frontend::parse_expr)(rest)?;
-            (rest, (esp, vec![e]))
+            (rest, (esp, smallvec::smallvec![e]))
         };
         let node = match item {
             AstNodeKind::EmitBytes(_) => {
