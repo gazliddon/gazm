@@ -1,4 +1,5 @@
 use crate::{frontend::AstNodeKind, gazmsymbols::SymbolScopeId, semantic::AstNodeId};
+use std::num::NonZeroUsize;
 use thin_vec::ThinVec;
 
 /// Statements in emission order. Most keep their AST encoding. Store only
@@ -20,7 +21,8 @@ pub struct PlanEntry {
     pub pc: usize,
     /// Loop indices in application order, empty outside indexed loops.
     pub bindings: ThinVec<(SymbolScopeId, i64)>,
-    fixup: Option<usize>,
+    // One-based so statements without a fixup need no separate tag.
+    fixup: Option<NonZeroUsize>,
 }
 
 impl AssemblyPlan {
@@ -30,9 +32,12 @@ impl AssemblyPlan {
 
     /// Pair each statement with its optional replacement in emission order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&PlanEntry, Option<&AstNodeKind>)> {
-        self.entries
-            .iter()
-            .map(|entry| (entry, entry.fixup.map(|index| &self.fixups[index])))
+        self.entries.iter().map(|entry| {
+            (
+                entry,
+                entry.fixup.map(|index| &self.fixups[index.get() - 1]),
+            )
+        })
     }
 
     pub(super) fn push(
@@ -43,10 +48,9 @@ impl AssemblyPlan {
         fixup: Option<AstNodeKind>,
         bindings: &[(SymbolScopeId, i64)],
     ) {
-        let fixup = fixup.map(|kind| {
-            let index = self.fixups.len();
+        let fixup = fixup.and_then(|kind| {
             self.fixups.push(kind);
-            index
+            NonZeroUsize::new(self.fixups.len())
         });
         self.entries.push(PlanEntry {
             scope_id,

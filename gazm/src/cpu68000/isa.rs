@@ -102,10 +102,12 @@ impl Table {
     /// The 16-bit branch row for a Bcc8 mnemonic (used by the sane-mode
     /// auto-extension of out-of-range short branches).
     pub fn branch_w_row(&self, mn: &str) -> Option<usize> {
-        self.db
-            .entries
+        self.by_name
+            .get(mn)?
+            .word_branch
             .iter()
-            .position(|i| i.mnemonic == mn && i.form == Form::Bcc16)
+            .copied()
+            .find(|&i| self.row(i).form == Form::Bcc16)
     }
 
     /// Default to word, then long (moveq). For size-less instructions
@@ -125,33 +127,51 @@ impl Table {
         };
         (!selected.is_empty()).then_some(selected)
     }
-}
 
-/// The mnemonic spellings the identifier classifier recognises: every
-/// bare mnemonic, every `mnemonic.size` spelling, and `.w` for the
-/// 8-bit branch mnemonics (the 16-bit spelling).
-pub static MNEMONICS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-
-pub fn mnemonic_set() -> &'static std::collections::HashSet<String> {
-    MNEMONICS.get_or_init(|| {
-        let db = Dbase::get();
-        let mut set = std::collections::HashSet::new();
-        for insn in &db.entries {
-            set.insert(insn.mnemonic.to_string());
-            if insn.size != Size::None {
-                set.insert(format!("{}.{}", insn.mnemonic, insn.size.suffix()));
-            } else {
-                // MadMac accepts a size suffix on any mnemonic; for
-                // size-less rows the suffix is an annotation (`btst.b`,
-                // `bra.w`).
-                set.insert(format!("{}.b", insn.mnemonic));
-                set.insert(format!("{}.w", insn.mnemonic));
-                set.insert(format!("{}.l", insn.mnemonic));
-            }
-            if insn.form == Form::Bcc8 {
-                set.insert(format!("{}.w", insn.mnemonic));
+    /// Classify mnemonics from the same rows used to select instructions.
+    /// Bare spellings are valid even if the default size will later be
+    /// rejected. Size-less instructions accept all three annotations.
+    pub fn recognizes(&self, name: &str) -> bool {
+        if let Some((base, suffix)) = name.rsplit_once('.') {
+            let size = match suffix {
+                "b" => Some(Size::B),
+                "w" => Some(Size::W),
+                "l" => Some(Size::L),
+                _ => None,
+            };
+            if size.is_some() && self.lookup(base, size).is_some() {
+                return true;
             }
         }
-        set
-    })
+        self.by_name.contains_key(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifier_matches_instruction_spellings() {
+        let db = table();
+        for insn in &db.db.entries {
+            let name = insn.mnemonic;
+            assert!(db.recognizes(name));
+            assert_eq!(
+                name == "movem",
+                matches!(insn.form, Form::MovemRe | Form::MovemEr | Form::MovemPd)
+            );
+            for size in [Size::B, Size::W, Size::L] {
+                let spelling = format!("{name}.{}", size.suffix());
+                let valid = db.db.entries.iter().any(|row| {
+                    row.mnemonic == name
+                        && (row.size == size
+                            || row.size == Size::None
+                            || (row.form == Form::Bcc8 && size == Size::W))
+                });
+                assert_eq!(db.recognizes(&spelling), valid, "{spelling}");
+            }
+        }
+        assert!(!db.recognizes("move.x"));
+    }
 }

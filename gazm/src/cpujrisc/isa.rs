@@ -152,7 +152,12 @@ pub static OPS: &[JriscOp] = &[
 
 /// Look up a mnemonic (lowercase) in the JRISC table.
 pub fn find(name: &str) -> Option<&'static JriscOp> {
-    OPS.iter().find(|o| o.name == name)
+    use std::{collections::HashMap, sync::OnceLock};
+    static INDEX: OnceLock<HashMap<&str, &JriscOp>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| OPS.iter().map(|op| (op.name, op)).collect())
+        .get(name)
+        .copied()
 }
 
 /// The mnemonic vocabulary for identifier classification.
@@ -192,12 +197,23 @@ pub static CONDS: &[(&str, u8)] = &[
 
 /// Look up a condition-code name (any case) -> number.
 pub fn cond(name: &str) -> Option<u8> {
-    let l = name.to_ascii_lowercase();
     CONDS
         .iter()
-        .find(|(n, _)| n.to_ascii_lowercase() == l)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, v)| *v)
 }
 
 /// The two JRISC index registers (rmac: only R14/R15 can be indexed).
 pub const INDEX_REGS: [u8; 2] = [14, 15];
+
+#[test]
+fn opcode_index_and_condition_aliases() {
+    for op in OPS {
+        assert_eq!(find(op.name), Some(op));
+    }
+    for &(name, code) in CONDS {
+        assert_eq!(cond(&name.to_ascii_lowercase()), Some(code));
+    }
+    assert_eq!(cond("n_nZ"), Some(25));
+    assert_eq!(cond("counter"), None);
+}

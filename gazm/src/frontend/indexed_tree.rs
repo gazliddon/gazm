@@ -168,17 +168,35 @@ impl<T> IndexedTree<T> {
     where
         T: Clone,
     {
-        let i = match self.slots.get(id.index()) {
-            None => id.index(),
-            Some(Slot::Local(i)) => *i as usize,
-            Some(Slot::File(_)) => {
-                let i = self.values.len();
-                self.values.push(self.value(id).clone());
-                self.slots[id.index()] = Slot::Local(i.try_into().unwrap());
-                i
-            }
+        let i = match self.local_index(id) {
+            Some(i) => i,
+            None => self.make_local(id, self.value(id).clone()),
         };
         &mut self.values[i]
+    }
+
+    /// Replacing a file-backed value needs no copy of the old payload.
+    pub(crate) fn set_value(&mut self, id: NodeId, value: T) {
+        if let Some(i) = self.local_index(id) {
+            self.values[i] = value;
+        } else {
+            self.make_local(id, value);
+        }
+    }
+
+    fn local_index(&self, id: NodeId) -> Option<usize> {
+        match self.slots.get(id.index()) {
+            None => Some(id.index()),
+            Some(Slot::Local(i)) => Some(*i as usize),
+            Some(Slot::File(_)) => None,
+        }
+    }
+
+    fn make_local(&mut self, id: NodeId, value: T) -> usize {
+        let i = self.values.len();
+        self.values.push(value);
+        self.slots[id.index()] = Slot::Local(i.try_into().unwrap());
+        i
     }
 
     /// Only an uncommitted suffix can be dropped. Earlier statements have
@@ -475,7 +493,8 @@ mod tests {
         let second = view.attach_file(&file);
         let other = local.in_instance(second);
         assert!(std::ptr::eq(view.value(local), view.value(other)));
-        *view.value_mut(other) = 'x';
+        view.set_value(other, 'x');
+        assert_eq!(*view.value(other), 'x');
         *view.value_mut(other) = 'y';
         assert_eq!(view.values.len(), 1);
         assert_eq!(walk(view.root()), "fa");

@@ -40,6 +40,7 @@ mod tests {
             ("ldaa >5", &[0xb6, 0x00, 0x05]), // forced extended
             ("ldaa $1000", &[0xb6, 0x10, 0x00]),
             ("ldaa 5,x", &[0xa6, 0x05]),
+            ("LdAa 5,X", &[0xa6, 0x05]),
             ("ldab #5", &[0xc6, 0x05]),
             ("ldab $1000", &[0xf6, 0x10, 0x00]),
             ("staa 5", &[0x97, 0x05]),

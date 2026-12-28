@@ -1,8 +1,7 @@
 use emu6800::cpu_core::RegEnum;
-use std::str::FromStr;
 
 use crate::{
-    frontend::{err_error, error, get_label_string, PResult, TSpan},
+    frontend::{err_error, error, get_str, PResult, TSpan, TokenKind},
     help::ErrCode::ExpectedRegister6800,
 };
 
@@ -26,9 +25,9 @@ pub fn get_this_reg(r: RegEnum) -> impl FnMut(TSpan) -> PResult<RegEnum> + Copy 
 
 /// Parse a single register
 pub fn get_register(input: TSpan) -> PResult<RegEnum> {
-    let (rest, (sp, text)) = ms(get_label_string)(input)?;
+    let (rest, sp) = unraveler::alt((TokenKind::Identifier, TokenKind::Label))(input)?;
 
-    text.as_str()
+    get_str(&sp)
         .parse::<RegEnum>()
         .map(|reg| (rest, reg))
         .map_err(|_| error(sp, ExpectedRegister6800))

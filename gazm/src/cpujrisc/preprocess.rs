@@ -26,34 +26,26 @@
 pub fn expand_jrisc_macros(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
 
-    // Pass 1: collect macro definitions.
-    // `body` maps lowercase macro name -> raw body lines.
-    let mut defs: Vec<(String, Vec<String>)> = Vec::new();
-    {
-        let mut i = 0;
-        while i < lines.len() {
-            if first_word(lines[i]).is_some_and(|w| w.eq_ignore_ascii_case("macro")) {
-                // `MACRO name` — the name is the second word.
-                let name = second_word(lines[i])
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let mut body: Vec<String> = Vec::new();
-                i += 1;
-                while i < lines.len() {
-                    if first_word(lines[i]).is_some_and(|w| w.eq_ignore_ascii_case("endm")) {
-                        i += 1;
-                        break;
-                    }
-                    body.push(lines[i].to_string());
-                    i += 1;
-                }
-                if !name.is_empty() {
-                    defs.push((name, body));
-                }
-            } else {
-                i += 1;
-            }
+    // Keep names and bodies borrowed, including forward and duplicate
+    // definitions. The first matching definition wins.
+    let mut defs = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if !first_word(line).is_some_and(|w| w.eq_ignore_ascii_case("macro")) {
+            continue;
         }
+        let start = i;
+        while i < lines.len()
+            && !first_word(lines[i]).is_some_and(|w| w.eq_ignore_ascii_case("endm"))
+        {
+            i += 1;
+        }
+        if let Some(name) = second_word(line) {
+            defs.push((name, &lines[start..i]));
+        }
+        i += 1;
     }
 
     if defs.is_empty() {
@@ -63,104 +55,86 @@ pub fn expand_jrisc_macros(text: &str) -> String {
     // Pass 2: expand invocations, skipping macro-definition regions.
     let mut uniq = 0usize;
     let mut in_def = false;
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out = String::with_capacity(text.len());
     for line in &lines {
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('*') {
             if in_def {
                 continue;
             }
-            out.push((*line).to_string());
+            out.push_str(line);
+            out.push('\n');
             continue;
         }
         let (label, rest_of_line) = strip_label_prefix(trimmed);
-        let word = rest_of_line
-            .trim_start()
-            .split(|c: char| c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let word = first_word(rest_of_line).unwrap_or_default();
         if in_def {
-            if word == "endm" {
+            if word.eq_ignore_ascii_case("endm") {
                 in_def = false;
             }
             continue;
         }
-        if word == "macro" {
+        if word.eq_ignore_ascii_case("macro") {
             in_def = true;
             continue;
         }
-        let Some((_, body)) = defs.iter().find(|(n, _)| *n == word) else {
-            out.push((*line).to_string());
+        let Some((_, body)) = defs.iter().find(|(n, _)| n.eq_ignore_ascii_case(word)) else {
+            out.push_str(line);
+            out.push('\n');
             continue;
         };
 
         // Parse the invocation arguments: everything after the name,
         // split on commas, with any trailing comment stripped.
         let rest_trimmed = rest_of_line.trim_start();
-        let rest = &rest_trimmed[word.len().min(rest_trimmed.len())..];
+        let rest = &rest_trimmed[word.len()..];
         let rest = rest.split(';').next().unwrap_or("");
-        let args: Vec<&str> = rest.split(',').map(|a| a.trim()).collect();
+        let args: smallvec::SmallVec<[&str; 4]> = rest.split(',').map(|a| a.trim()).collect();
 
         let uniq_id = uniq;
         uniq += 1;
 
         for (i, body_line) in body.iter().enumerate() {
-            let mut expanded = expand_body_line(body_line, &args, uniq_id);
             if i == 0 {
                 if let Some(lbl) = label {
-                    expanded = format!("{lbl}: {expanded}");
+                    out.push_str(lbl);
+                    out.push_str(": ");
                 }
             }
-            out.push(expanded);
+            expand_body_line(&mut out, body_line, &args, uniq_id);
+            out.push('\n');
         }
     }
-
-    // The `.lines()` iterator strips line terminators; rejoin with the
-    // original style. We cannot cheaply detect the original terminator
-    // here, so default to '\n' — the lexer treats '\r\n' and '\n' alike
-    // (the skip pattern includes both).
-    let _ = text.contains("\r\n");
-    out.join("\n")
+    // Match lines().join("\n"), including any final empty line.
+    out.pop();
+    out
 }
 
-/// Substitute `\N` args and `\~label` uniques in one macro body line.
-fn expand_body_line(line: &str, args: &[&str], uniq: usize) -> String {
-    let mut out = String::with_capacity(line.len() + 8);
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            if chars[i + 1] == '~' {
-                // `\~label` — the label name runs to the next
-                // non-identifier character.
-                let mut j = i + 2;
-                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-                    j += 1;
-                }
-                let name: String = chars[i + 2..j].iter().collect();
-                out.push_str(&format!("{name}__u{uniq}"));
-                i = j;
-                continue;
-            }
-            if chars[i + 1].is_ascii_digit() {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let n: String = chars[i + 1..j].iter().collect();
-                let n: usize = n.parse().unwrap_or(0);
-                if (1..=args.len()).contains(&n) {
-                    out.push_str(args[n - 1]);
-                }
-                i = j;
-                continue;
+/// Append a macro line, borrowing literal runs between substitutions.
+fn expand_body_line(out: &mut String, mut line: &str, args: &[&str], uniq: usize) {
+    use std::fmt::Write;
+    while let Some((literal, tail)) = line.split_once('\\') {
+        out.push_str(literal);
+        if let Some(label) = tail.strip_prefix('~') {
+            line = label.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            out.push_str(&label[..label.len() - line.len()]);
+            let _ = write!(out, "__u{uniq}");
+        } else {
+            line = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+            let digits = &tail[..tail.len() - line.len()];
+            if digits.is_empty() {
+                out.push('\\');
+            } else if let Some(arg) = digits
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| args.get(i))
+            {
+                out.push_str(arg);
             }
         }
-        out.push(chars[i]);
-        i += 1;
     }
-    out
+    out.push_str(line);
 }
 
 /// Split `label: rest` off a line (an optional identifier followed by a
@@ -234,4 +208,13 @@ mod tests {
         let src = "move r1,r0\nload (r0),r1\n";
         assert_eq!(expand_jrisc_macros(src), src);
     }
+}
+
+#[test]
+fn labelled_forward_call_and_multidigit_arguments() {
+    let source = "start: Foo a,b,c,d,e,f,g,h,i,j ; comment\r\nmacro FOO\r\n\\~α_1: move \\10,\\1 ; \\0\\11\\?\r\nendm\r\n";
+    assert_eq!(
+        expand_jrisc_macros(source),
+        "start: α_1__u0: move j,a ; \\?"
+    );
 }

@@ -1,5 +1,5 @@
 use crate::frontend::{
-    err_fatal, err_kind_nomatch, fatal, from_item_tspan, get_text, parse_expr, parse_inherent,
+    err_fatal, err_kind_nomatch, fatal, from_item_tspan, get_str, parse_expr, parse_inherent,
     parse_opcode_operand, parse_prefixed_operand, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific,
     FrontEndError, FrontEndErrorKind, NodeId, PResult, ParsedFrom, TSpan, TokenKind,
 };
@@ -16,10 +16,10 @@ use emu6800::cpu_core::{AddrModeEnum, Instruction, OpcodeData, OpcodeId, RegEnum
 use unraveler::{alt, match_span as ms, opt, sep_pair, Collection};
 
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &Instruction)> {
-    let (rest, (sp, matched)) = ms(alt((TokenKind::Identifier, TokenKind::CpuOpcode(Cpu))))(input)?;
-    let text = get_text(matched).to_lowercase();
+    let (rest, sp) = alt((TokenKind::Identifier, TokenKind::CpuOpcode(Cpu)))(input)?;
+    let text = crate::frontend::ascii_lowercase(get_str(&sp));
     let info = DBASE
-        .get_opcode(text.as_str())
+        .get_opcode(&text)
         .ok_or_else(|| err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }
@@ -110,23 +110,18 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         sp,
         parse_opcode_arg,
         |arg| -> Result<(AddrModeParseType, OpcodeId), FrontEndError> {
-            if let AstNodeKind::TargetSpecific(CpuSpecific::Cpu6800(Operand(
-                parsed_addressing_mode,
-            ))) = arg
-            {
-                if info.supports(AddrModeEnum::Relative)
-                    && matches!(parsed_addressing_mode, AddrModeParseType::Extended(_))
-                {
-                    let instruction = get_instruction(AddrModeParseType::Relative, info).unwrap();
-                    Ok((AddrModeParseType::Relative, instruction.id()))
-                } else if let Some(instruction) = get_instruction(*parsed_addressing_mode, info) {
-                    Ok((*parsed_addressing_mode, instruction.id()))
-                } else {
-                    Err(fatal(sp, FrontEndErrorKind::Unexpected))
+            let AstNodeKind::TargetSpecific(CpuSpecific::Cpu6800(Operand(mode))) = arg else {
+                return Err(fatal(sp, FrontEndErrorKind::Unexpected));
+            };
+            // Only an address expression can stand for a branch target.
+            if matches!(mode, AddrModeParseType::Extended(_)) {
+                if let Some(branch) = info.get_opcode_data(AddrModeEnum::Relative) {
+                    return Ok((AddrModeParseType::Relative, branch.id()));
                 }
-            } else {
-                panic!()
             }
+            get_instruction(*mode, info)
+                .map(|row| (*mode, row.id()))
+                .ok_or_else(|| fatal(sp, FrontEndErrorKind::Unexpected))
         },
         |amode, id| NodeKind6800::opcode(id, amode).into(),
     )

@@ -582,6 +582,27 @@ impl Binary {
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<WriteStatus, BinaryError> {
+        // Copy an entire value when there are no per-byte checks. Keep
+        // the sequential path for partial writes and precise diagnostics.
+        if !bytes.is_empty()
+            && self.access_type != AccessType::ReadOnly
+            && self.watches.is_empty()
+            && self.bin_refs.is_empty()
+        {
+            let start = self.get_write_address_with_offset();
+            if let Some(dest) = self
+                .data
+                .get_mut(start..)
+                .and_then(|tail| tail.get_mut(..bytes.len()))
+            {
+                dest.copy_from_slice(bytes);
+                let end = start + bytes.len() - 1;
+                let (lo, hi) = self.range.unwrap_or((start, end));
+                self.range = Some((lo.min(start), hi.max(end)));
+                self.write_address += bytes.len();
+                return Ok(WriteStatus::Checked);
+            }
+        }
         let mut did_check = WriteStatus::Checked;
 
         for b in bytes {
@@ -616,13 +637,7 @@ impl Binary {
             Endianness::Big => val.to_be_bytes(),
             Endianness::Little => val.to_le_bytes(),
         };
-        let mut status = WriteStatus::Checked;
-        for b in bytes {
-            let loc = self.get_write_location();
-            let p = self.write_byte_internal(b)?;
-            status = self.check_byte(loc, p, b)?;
-        }
-        Ok(status)
+        self.write_bytes(&bytes)
     }
 
     pub fn write_long(&mut self, val: u32) -> Result<WriteStatus, BinaryError> {
@@ -630,13 +645,7 @@ impl Binary {
             Endianness::Big => val.to_be_bytes(),
             Endianness::Little => val.to_le_bytes(),
         };
-        let mut status = WriteStatus::Checked;
-        for b in bytes {
-            let loc = self.get_write_location();
-            let p = self.write_byte_internal(b)?;
-            status = self.check_byte(loc, p, b)?;
-        }
-        Ok(status)
+        self.write_bytes(&bytes)
     }
 
     pub fn write_quad(&mut self, val: u64) -> Result<WriteStatus, BinaryError> {
@@ -644,19 +653,55 @@ impl Binary {
             Endianness::Big => val.to_be_bytes(),
             Endianness::Little => val.to_le_bytes(),
         };
-        let mut status = WriteStatus::Checked;
-        for b in bytes {
-            let loc = self.get_write_location();
-            let p = self.write_byte_internal(b)?;
-            status = self.check_byte(loc, p, b)?;
-        }
-        Ok(status)
+        self.write_bytes(&bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_writes_track_physical_range_and_logical_pc() {
+        let mut b = Binary::new(16, AccessType::ReadWrite);
+        b.set_write_address(100, -90);
+        b.write_word(0x1234).unwrap();
+        assert_eq!(b.get_write_address(), 102);
+        assert_eq!(&b.data[10..12], &[0x12, 0x34]);
+        b.set_write_address(0, 2);
+        b.write_long(1).unwrap();
+        b.write_bytes(&[]).unwrap();
+        assert_eq!(b.get_range(), Some((2, 11)));
+        assert_eq!(b.get_write_address(), 4);
+    }
+
+    #[test]
+    fn word_writes_stop_at_the_failing_byte() {
+        let mut b = Binary::new(1, AccessType::ReadWrite);
+        assert!(
+            matches!(b.write_word(0x1234), Err(BinaryError::IllegalWrite(loc)) if loc.physical==1)
+        );
+        assert_eq!(b.data, [0x12]);
+        assert_eq!(b.get_write_address(), 1);
+
+        let mut b = Binary::new(2, AccessType::ReadWrite);
+        b.add_watch(1..2);
+        assert!(matches!(b.write_word(0x1234), Err(BinaryError::Halt(loc)) if loc.logical==1));
+        assert_eq!(b.data, [0x12, 0]);
+
+        let mut b = Binary::new(2, AccessType::ReadOnly);
+        assert!(matches!(
+            b.write_word(0x1234),
+            Err(BinaryError::IllegalWrite(_))
+        ));
+        assert_eq!(b.get_write_address(), 0);
+
+        let mut b = Binary::new(2, AccessType::ReadWrite);
+        b.add_reference_chunk("ref.bin".into(), 0..2, vec![0x12, 0x35]);
+        assert!(
+            matches!(b.write_word(0x1234),Err(BinaryError::DoesNotMatchReference(m)) if m.addr==1)
+        );
+    }
 
     #[test]
     fn long_and_quad_are_big_endian() {

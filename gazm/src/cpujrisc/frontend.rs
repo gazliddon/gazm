@@ -8,15 +8,14 @@
 //! `REGEQU`/`EQU` symbols evaluating to 0..31, exactly like rmac.
 
 use crate::frontend::{
-    err_fatal, fatal, from_item_child_tspan, from_item_children_tspan, from_item_tspan,
-    get_label_string, get_text, parse_expr, AstNodeKind, CpuAssemblyErrorKind, NodeId, PResult,
-    TSpan, TokenKind,
+    err_fatal, fatal, from_item_child_tspan, from_item_children_tspan, from_item_tspan, get_str,
+    parse_expr, AstNodeKind, CpuAssemblyErrorKind, NodeId, PResult, TSpan, TokenKind,
 };
 
 use crate::cpujrisc::isa::{cond, find, JriscOp, JriscType};
 use crate::cpukind::CpuKind::CpuJagrisc as Cpu;
 
-use unraveler::{alt, match_span as ms, preceded, Collection, Parser};
+use unraveler::{alt, Collection, Parser};
 
 /// A register operand position: a literal `rN` or an expression child
 /// (REGEQU/EQU name) that must evaluate to 0..31.
@@ -89,27 +88,28 @@ pub fn lex_identifier(text: &str) -> TokenKind {
     }
 }
 
-/// A literal `r0..r31` register token.
+// A parenthesised base, its displacement and a second register can each
+// contribute an expression child.
+type Operands = smallvec::SmallVec<[NodeId; 3]>;
+
+fn register(text: &str) -> Option<u8> {
+    let digits = text.strip_prefix(['r', 'R'])?;
+    digits.parse::<u8>().ok().filter(|&n| n < 32)
+}
+
 fn parse_reg_lit(input: TSpan) -> Option<(u8, TSpan)> {
-    let (rest, (sp, _)) = ms(get_label_string)(input).ok()?;
-    let t = get_text(sp).to_ascii_uppercase();
-    if t.starts_with('R') {
-        if let Ok(n) = t[1..].parse::<u8>() {
-            if n < 32 {
-                return Some((n, rest));
-            }
-        }
+    let token = input.first()?;
+    if !matches!(token.kind, TokenKind::Identifier | TokenKind::Label) {
+        return None;
     }
-    None
+    let n = register(token.extra.get_text())?;
+    Some((n, input.drop(1).ok()?))
 }
 
 /// A register operand: `rN` literal, or an expression (REGEQU/EQU symbol)
 /// that must evaluate to a register number. Pushes the expression child
 /// when needed.
-fn reg_operand<'a>(
-    input: TSpan<'a>,
-    children: &mut Vec<NodeId>,
-) -> Option<(JriscOperand, TSpan<'a>)> {
+fn reg_operand<'a>(input: TSpan<'a>, children: &mut Operands) -> Option<(JriscOperand, TSpan<'a>)> {
     if let Some((n, rest)) = parse_reg_lit(input) {
         return Some((JriscOperand::RegLit(n), rest));
     }
@@ -120,7 +120,7 @@ fn reg_operand<'a>(
 
 /// A `#expr` immediate operand (with the `#` already consumed).
 fn imm_after_hash<'a>(
-    children: &mut Vec<NodeId>,
+    children: &mut Operands,
     input: TSpan<'a>,
 ) -> Option<(JriscOperand, TSpan<'a>)> {
     let (rest, expr) = parse_expr(input).ok()?;
@@ -134,29 +134,19 @@ fn imm_after_hash<'a>(
 /// assembler it was parenthesised).
 fn paren_operand<'a>(
     input: TSpan<'a>,
-    children: &mut Vec<NodeId>,
+    children: &mut Operands,
 ) -> Option<(JriscOperand, TSpan<'a>)> {
     let (rest, _) = TokenKind::OpenBracket.parse(input).ok()?;
 
     // The base must be a register name (rN literal or a single REGEQU/
     // EQU symbol); the offset after '+' is a full expression.
-    let (base, after_base): (JriscReg, TSpan) = if let Some((n, rest)) = parse_reg_lit(rest) {
-        (JriscReg::Lit(n), rest)
-    } else if rest
-        .first()
-        .is_some_and(|t| matches!(t.kind, TokenKind::Identifier | TokenKind::Label))
-    {
-        let (rest, (sp, _)) = ms(get_label_string)(rest).ok()?;
-        let node = from_item_tspan(
-            AstNodeKind::Label(crate::frontend::LabelDefinition::Text(
-                sp.extra().intern(crate::frontend::get_str(&sp)),
-            )),
-            sp,
-        );
-        children.push(node);
-        (JriscReg::Expr(children.len() - 1), rest)
+    let (after_base, sp) = alt((TokenKind::Identifier, TokenKind::Label))(rest).ok()?;
+    let text = get_str(&sp);
+    let base = if let Some(n) = register(text) {
+        JriscReg::Lit(n)
     } else {
-        return None;
+        children.push(symbol_node(text, sp));
+        JriscReg::Expr(children.len() - 1)
     };
 
     let (operand, after_plus) = if after_base
@@ -165,19 +155,13 @@ fn paren_operand<'a>(
     {
         let (rest, _) = TokenKind::Plus.parse(after_base).ok()?;
         if let Some((n, rest)) = parse_reg_lit(rest) {
-            (
-                JriscOperand::ParenIndex {
-                    base: base.clone(),
-                    index: n,
-                },
-                rest,
-            )
+            (JriscOperand::ParenIndex { base, index: n }, rest)
         } else {
             let (rest, expr) = parse_expr(rest).ok()?;
             children.push(expr);
             (
                 JriscOperand::ParenSum {
-                    base: base.clone(),
+                    base,
                     offset: children.len() - 1,
                 },
                 rest,
@@ -197,22 +181,15 @@ fn paren_operand<'a>(
     Some((operand, rest))
 }
 
-/// A condition-code name in the first operand position.
-fn parse_cond(input: TSpan) -> Option<(u8, TSpan)> {
-    let (rest, (sp, _)) = ms(get_label_string)(input).ok()?;
-    let name = get_text(sp);
-    cond(&name).map(|n| (n, rest))
-}
-
 /// Parse one JRISC instruction. Returns the node and the rest of the input.
 pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     use TokenKind::{Comma, CpuOpcode, Identifier};
 
-    let (rest, (msp, matched)) = ms(alt((CpuOpcode(Cpu), Identifier)))(input)?;
-    let name = get_text(matched).to_ascii_lowercase();
+    let (rest, msp) = alt((Identifier, CpuOpcode(Cpu)))(input)?;
+    let name = crate::frontend::ascii_lowercase(get_str(&msp));
     let op = find(&name).ok_or_else(|| fatal(msp, CpuAssemblyErrorKind::UnknownOpcode("JRISC")))?;
 
-    let mut children: Vec<NodeId> = Vec::new();
+    let mut children = Operands::new();
     let mut rest = rest;
     let mut op1: Option<JriscOperand> = None;
     let mut op2: Option<JriscOperand> = None;
@@ -239,20 +216,7 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
             rest = r;
         }
 
-        JriscType::Num15 | JriscType::Num31 | JriscType::Num32 => {
-            let (r, _) = TokenKind::Hash.parse(rest).map_err(|_| missing())?;
-            rest = r;
-            let (opd, r) = imm_after_hash(&mut children, rest).ok_or_else(missing)?;
-            op1 = Some(opd);
-            rest = r;
-            let (r, _) = Comma.parse(rest)?;
-            rest = r;
-            let (opd, r) = reg_operand(rest, &mut children).ok_or_else(missing)?;
-            op2 = Some(opd);
-            rest = r;
-        }
-
-        JriscType::Movei => {
+        JriscType::Num15 | JriscType::Num31 | JriscType::Num32 | JriscType::Movei => {
             let (r, _) = TokenKind::Hash.parse(rest).map_err(|_| missing())?;
             rest = r;
             let (opd, r) = imm_after_hash(&mut children, rest).ok_or_else(missing)?;
@@ -267,17 +231,11 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
 
         JriscType::Move => {
             // `PC` or a register as the source.
-            if rest
-                .first()
-                .is_some_and(|t| t.kind == TokenKind::Identifier)
-                && {
-                    let (_, (_, txt)) = ms(get_label_string)(rest).ok().unwrap();
-                    txt.eq_ignore_ascii_case("pc")
-                }
-            {
-                let (r, _) = ms(get_label_string)(rest)?;
+            if rest.first().is_some_and(|t| {
+                t.kind == Identifier && t.extra.get_text().eq_ignore_ascii_case("pc")
+            }) {
                 op1 = Some(JriscOperand::Pc);
-                rest = r;
+                rest = Identifier.parse(rest)?.0;
             } else {
                 let (opd, r) = reg_operand(rest, &mut children).ok_or_else(missing)?;
                 op1 = Some(opd);
@@ -315,16 +273,14 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         JriscType::Jr | JriscType::Jump => {
             // Optional condition code as the first operand. A leading '('
             // means "jump always" (cc = 0).
-            let has_cond = rest
+            if let Some(code) = rest
                 .first()
-                .is_some_and(|t| t.kind == TokenKind::Identifier)
-                && parse_cond(rest).is_some();
-            if has_cond {
-                let (n, r) = parse_cond(rest).unwrap();
-                op1 = Some(JriscOperand::Cond(n));
-                rest = r;
-                let (r, _) = Comma.parse(rest)?;
-                rest = r;
+                .filter(|t| t.kind == Identifier)
+                .and_then(|t| cond(t.extra.get_text()))
+            {
+                op1 = Some(JriscOperand::Cond(code));
+                rest = Identifier.parse(rest)?.0;
+                rest = Comma.parse(rest)?.0;
             }
             if op.typ == JriscType::Jr {
                 let (r, expr) = parse_expr(rest)?;
@@ -359,19 +315,10 @@ pub fn parse_reg_equate(input: TSpan) -> PResult<NodeId> {
 
     let (rest, _) = opt(TokenKind::Colon).parse(rest)?;
     let (rest, _) = keyword("regequ")(rest)?;
-    let (rest, (tsp, _)) = ms(get_label_string)(rest)?;
-
-    let t = get_text(tsp).to_ascii_uppercase();
-    let n = t
-        .strip_prefix('R')
-        .and_then(|d| d.parse::<u8>().ok())
-        .filter(|n| *n < 32)
-        .ok_or_else(|| {
-            crate::frontend::FrontEndError::error(
-                tsp,
-                crate::frontend::FrontEndErrorKind::Unexpected,
-            )
-        })?;
+    let (rest, tsp) = alt((TokenKind::Identifier, TokenKind::Label))(rest)?;
+    let n = register(get_str(&tsp)).ok_or_else(|| {
+        crate::frontend::FrontEndError::error(tsp, crate::frontend::FrontEndErrorKind::Unexpected)
+    })?;
 
     let value = from_item_tspan(AstNodeKind::Num(n as i64, ParsedFrom::Decimal), tsp);
     let node = from_item_child_tspan(AstNodeKind::Assignment(def), value, input);
@@ -387,4 +334,13 @@ pub fn symbol_node(text: &str, sp: TSpan) -> NodeId {
         )),
         sp,
     )
+}
+
+#[test]
+fn register_names_and_symbol_fallback() {
+    assert_eq!(register("R31"), Some(31));
+    assert_eq!(register("r00"), Some(0));
+    for name in ["r", "r32", "r256", "result", "r1_tmp"] {
+        assert_eq!(register(name), None);
+    }
 }

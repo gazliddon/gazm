@@ -158,6 +158,11 @@ impl Ast {
         self.as_mut().orphan(ItemWithPos { item, pos })
     }
 
+    fn set_item(&mut self, id: AstNodeId, item: AstNodeKind) {
+        let pos = self.tree.value(id).pos;
+        self.tree.set_value(id, ItemWithPos { item, pos });
+    }
+
     pub fn alter_node<F>(&mut self, node_id: AstNodeId, f: F)
     where
         F: Fn(&mut ItemWithPos),
@@ -380,7 +385,20 @@ impl<'a> AstCtx<'a> {
                 self.generate_struct_symbols(&work.structs)
             })?;
             crate::messages::phase("scope_assignments", || {
-                self.scope_assignments(&work.assignments)
+                if defs.scopes.is_empty() && !work.assignments.is_empty() {
+                    let symbols = self.ctx.get_symbols_mut();
+                    // With no scope changes the entire work list belongs to root.
+                    symbols
+                        .reserve_symbols(symbols.get_root_scope_id(), work.assignments.len())
+                        .map_err(|err| {
+                            crate::error::InternalCompilerError::symbol(
+                                "reserving root symbols",
+                                err,
+                            )
+                        })?;
+                }
+                self.scope_assignments(&work.assignments)?;
+                Ok::<(), GazmErrorKind>(())
             })?;
             crate::messages::phase("process_imports", || self.process_imports(&work.imports))?;
             crate::messages::phase("scope_labels", || self.scope_labels(&work.labels))?;
@@ -989,8 +1007,7 @@ impl<'a> AstCtx<'a> {
                     };
                     match result {
                         Ok(symbol_id) => {
-                            self.ast_tree
-                                .alter_node(node_id, |ipos| ipos.item = Label(symbol_id.into()));
+                            self.ast_tree.set_item(node_id, Label(symbol_id.into()));
                         }
                         Err(diag) => {
                             if self.ctx.asm_out.errors.push(diag) {
@@ -1028,9 +1045,7 @@ impl<'a> AstCtx<'a> {
                         let root = self.ctx.get_symbols().get_root_scope_id();
                         match self.resolve_scoped_text(name, root, node_id) {
                             Ok(symbol_id) => {
-                                self.ast_tree.alter_node(node_id, |ipos| {
-                                    ipos.item = Label(symbol_id.into())
-                                });
+                                self.ast_tree.set_item(node_id, Label(symbol_id.into()));
                             }
                             Err(diag) => {
                                 if self.ctx.asm_out.errors.push(diag) {
@@ -1070,13 +1085,12 @@ impl<'a> AstCtx<'a> {
                             .create_shared_symbol(name.clone());
                         match result {
                             Ok(sym_id) => {
-                                self.ast_tree.alter_node(node_id, |ipos| {
-                                    ipos.item = if from_pc {
-                                        AssignmentFromPc(sym_id.into())
-                                    } else {
-                                        Assignment(sym_id.into())
-                                    };
-                                });
+                                let item = if from_pc {
+                                    AssignmentFromPc(sym_id.into())
+                                } else {
+                                    Assignment(sym_id.into())
+                                };
+                                self.ast_tree.set_item(node_id, item);
                             }
                             Err(error) => {
                                 let diag = self.sym_to_user_error(error, node_id);

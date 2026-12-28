@@ -1,7 +1,7 @@
 #![deny(unused_imports)]
 use crate::assembler::{Assembler, Sizer};
 use crate::cpu68000::{
-    frontend::{Ea68000, Instr68000, NodeKind68000, Operand68000},
+    frontend::{Ea68000, NodeKind68000, Operand68000},
     isa::table,
 };
 use crate::error::GResult;
@@ -43,7 +43,7 @@ pub fn size_node_internal(
     node_kind: NodeKind68000,
 ) -> GResult<()> {
     let current_scope_id = sizer.scopes.scope();
-    if let OpCode(row, ins) = node_kind {
+    if let OpCode(row, mut ins) = node_kind {
         let insn = table().row(row);
 
         // Branches: the displacement is never an EA extension word.
@@ -58,7 +58,7 @@ pub fn size_node_internal(
                     return Ok(());
                 }
                 let node = sizer.get_node(id);
-                if let Ok((target, _)) = asm.eval_first_arg(node, current_scope_id) {
+                if let Some(target) = asm.try_eval_first_arg(node, current_scope_id) {
                     // MadMac computes v in 32-bit unsigned arithmetic, so
                     // the range check is unsigned: -128..127 (minus zero).
                     let v = target - (sizer.get_pc() as i64 + 2);
@@ -69,17 +69,7 @@ pub fn size_node_internal(
                 }
                 // out of range or forward: widen to the 16-bit form
                 if let Some(wrow) = table().branch_w_row(insn.mnemonic) {
-                    sizer.set_node_fixup(
-                        id,
-                        OpCode(
-                            wrow,
-                            Instr68000 {
-                                op1: ins.op1.clone(),
-                                op2: ins.op2.clone(),
-                                short: false,
-                            },
-                        ),
-                    );
+                    sizer.set_node_fixup(id, OpCode(wrow, ins));
                 }
                 sizer.advance_pc(4);
                 return Ok(());
@@ -98,24 +88,14 @@ pub fn size_node_internal(
                 ) = (&ins.op1, &ins.op2)
                 {
                     let node = sizer.get_node(id);
-                    if let Ok((v, _)) = asm.eval_first_arg(node, current_scope_id) {
+                    if let Some(v) = asm.try_eval_first_arg(node, current_scope_id) {
                         if ((v + 0x80) as u64) < 0x100 {
                             if let Some(qrow) = table().lookup("moveq", None).and_then(|rows| {
                                 rows.iter()
                                     .copied()
                                     .find(|&i| table().row(i).form == Form::Moveq)
                             }) {
-                                sizer.set_node_fixup(
-                                    id,
-                                    OpCode(
-                                        qrow,
-                                        Instr68000 {
-                                            op1: ins.op1.clone(),
-                                            op2: ins.op2.clone(),
-                                            short: false,
-                                        },
-                                    ),
-                                );
+                                sizer.set_node_fixup(id, OpCode(qrow, ins));
                                 sizer.advance_pc(2);
                                 return Ok(());
                             }
@@ -126,7 +106,6 @@ pub fn size_node_internal(
             _ => {}
         }
 
-        let mut new_ins = ins.clone();
         let mut size = 2;
         let mut fixup = false;
         // forms whose immediate lives in the opcode word, not an
@@ -140,7 +119,7 @@ pub fn size_node_internal(
         // only for a defined absolute that fits signed 16 bits; forward
         // references stay long) and count extension words.
         let mut child = 0usize;
-        for op in [&mut new_ins.op1, &mut new_ins.op2] {
+        for op in [&mut ins.op1, &mut ins.op2] {
             let mut has_expr = false;
             if let Some(Operand68000::Ea(Ea68000::Abs)) = op {
                 let node = sizer.get_node(id);
@@ -174,7 +153,7 @@ pub fn size_node_internal(
         }
 
         if fixup {
-            sizer.set_node_fixup(id, OpCode(row, new_ins));
+            sizer.set_node_fixup(id, OpCode(row, ins));
         }
         sizer.advance_pc(size);
         return Ok(());

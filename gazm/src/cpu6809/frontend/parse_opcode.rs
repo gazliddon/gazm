@@ -15,7 +15,7 @@ use super::{
 };
 
 use emu6809::isa::{AddrModeEnum, Instruction, InstructionId, InstructionInfo};
-use unraveler::{alt, match_span as ms, Collection};
+use unraveler::{alt, Collection};
 
 pub fn get_opcode_info(id: InstructionId) -> Option<&'static InstructionInfo> {
     ISA_DBASE.get_info_by_id(id)
@@ -44,16 +44,12 @@ fn parse_extended(input: TSpan) -> PResult<NodeId> {
 fn parse_opcode_arg(input: TSpan) -> PResult<NodeId> {
     use TokenKind::{GreaterThan, Hash, LessThan, OpenSquareBracket};
 
-    // A comma cannot occur in a 6809 expression, so its presence identifies
-    // indexed syntax, including width-qualified offsets such as `<<5,u`.
-    let indexed = matches!(
-        input.first().map(|token| token.kind),
-        Some(OpenSquareBracket)
-    ) || input.iter().any(|token| token.kind == TokenKind::Comma);
-
     match input.first().map(|token| token.kind) {
         Some(Hash) => parse_immediate(input),
-        _ if indexed => parse_indexed(input),
+        Some(OpenSquareBracket | TokenKind::Comma) => parse_indexed(input),
+        // A comma after the offset also selects indexed addressing,
+        // including width-qualified offsets such as `<<5,u`.
+        _ if input.iter().skip(1).any(|t| t.kind == TokenKind::Comma) => parse_indexed(input),
         Some(LessThan) => parse_force_dp(input),
         Some(GreaterThan) => parse_force_extended(input),
         _ => parse_extended(input),
@@ -65,14 +61,12 @@ fn parse_opcode_with_arg_parts<'a>(
     sp: TSpan<'a>,
     info: &'a InstructionInfo,
 ) -> PResult<'a, NodeId> {
-    let parse_arg = |rest| {
-        if info.supports_addr_mode(AddrModeEnum::RegisterSet) {
-            parse_reg_set_operand(rest)
-        } else if info.supports_addr_mode(AddrModeEnum::RegisterPair) {
-            parse_opcode_reg_pair(rest)
-        } else {
-            parse_opcode_arg(rest)
-        }
+    // Register-list and transfer instructions each have just one mode.
+    // Other mnemonics can dispatch directly on the operand tokens.
+    let parse_arg = match info.ops.as_slice() {
+        [row] if row.addr_mode == AddrModeEnum::RegisterSet => parse_reg_set_operand,
+        [row] if row.addr_mode == AddrModeEnum::RegisterPair => parse_opcode_reg_pair,
+        _ => parse_opcode_arg,
     };
 
     let resolve = |arg: &AstNodeKind| -> Result<(AddrModeParseType, InstructionId), FrontEndError> {
@@ -123,9 +117,9 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
 
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &InstructionInfo)> {
     use TokenKind::{CpuOpcode, Identifier};
-    let (rest, (sp, matched)) = ms(alt((Identifier, CpuOpcode(CpuKind::Cpu6809))))(input)?;
+    let (rest, sp) = alt((Identifier, CpuOpcode(CpuKind::Cpu6809)))(input)?;
     let info = ISA_DBASE
-        .get_opcode(crate::frontend::get_str(&matched))
+        .get_opcode(crate::frontend::get_str(&sp))
         .ok_or_else(|| err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }
@@ -151,5 +145,18 @@ fn get_instruction(amode: AddrModeParseType, info: &InstructionInfo) -> Option<&
         AddrModeParseType::RegisterPair(..) => get(RegisterPair),
 
         AddrModeParseType::RegisterSet => get(RegisterSet),
+    }
+}
+
+#[test]
+fn register_grammars_are_exclusive() {
+    for row in ISA_DBASE.instructions() {
+        if matches!(
+            row.addr_mode,
+            AddrModeEnum::RegisterPair | AddrModeEnum::RegisterSet
+        ) {
+            let info = ISA_DBASE.get_info_by_id(row.id()).unwrap();
+            assert_eq!(info.ops.as_slice(), std::slice::from_ref(row));
+        }
     }
 }

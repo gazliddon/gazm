@@ -488,3 +488,115 @@ change in T2K build time in the table was comparable to the change in
 check time, which bypasses the writer. All 13 Stargate ROMs, 13,290
 instruction boundaries, 4,296 scoped symbol names and values, and 117,210
 available T2K bytes matched the baseline or reference.
+
+### JRISC and 68000 parser pass after 83c01c4
+
+JRISC now borrows register names and macro bodies, writes substitutions
+directly into the output, indexes opcodes and checks each branch condition
+once. The 68000 classifier reuses the instruction table. The parser checks
+the mnemonic directly for MOVEM and avoids capturing unused operand spans.
+A separate shortcut for bare symbol operands showed no gain and was dropped.
+
+Release CLI medians in ms over 100 fresh processes per variant, with
+automatic Rayon worker selection and no persistent AST cache. Builds
+include output writes. The GPU-only run uses the nine JRISC targets from
+the T2K fixture in their original relative order.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| T2K GPU-only check | 5.692 | 4.892 |
+| T2K check | 10.178 | 9.869 |
+| T2K build | 10.399 | 10.053 |
+| Stargate check | 9.744 | 9.840 |
+| Stargate build | 10.866 | 10.858 |
+
+Separate frontend-profile runs (50 samples per variant) measured the GPU
+group and the main 68000 target independently. Summed JRISC parse time
+fell from 7.278 to 4.571 ms across concurrent jobs. The slowest GPU
+frontend including preprocessing fell from 2.293 to 1.309 ms. Main.s
+streaming lexing and parsing fell from 1.519 to 1.467 ms. The main
+frontend including includes still took 3.280 ms, limiting how much
+faster GPU parsing can improve the whole project.
+
+All nine expanded GPU sources matched the old expander byte for byte.
+All 13 Stargate ROMs and the 117,210 available T2K reference bytes matched.
+The source archive lacks DIGITS.S and OBJ2D.DAT (5,808 bytes).
+
+### T2K semantic analysis, sizing and emission
+
+Compared the preceding parser build against the same release configuration
+with automatic Rayon scheduling and the persistent cache disabled. The
+isolated main 68000 target gave these medians in ms over 75 timed checks
+per executable after five warmups.
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Semantic analysis | 0.968 | 0.890 |
+| Scope assignments (within semantic analysis) | 0.338 | 0.265 |
+| Sizing | 0.881 | 0.716 |
+| Emission | 0.899 | 0.760 |
+| Compilation including plan teardown | 1.800 | 1.504 |
+
+The 68000 sizer uses diagnostic-free probes for branch and MOVEQ choices
+and moves owned operands into fixups. Plan entries store an optional
+one-based fixup index in one word. File-backed labels can be replaced
+without first cloning their old text. The companion grl-symbols change
+uses a single map entry lookup for new names and allows Gazm to reserve
+the root name table when all assignments share that scope.
+
+Word, long and quad writes use the common byte-slice writer. A complete
+in-bounds write can use one copy. Read-only memory, watches, reference
+ROMs and partial writes keep the individual byte checks and failure order.
+
+Two separate trials of 100 fresh processes per command and executable
+gave these CLI medians in ms. Builds include file writes.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K trial 1 | 9.927 | 9.551 | 10.124 | 9.773 |
+| T2K trial 2 | 9.916 | 9.540 | 10.164 | 9.802 |
+| Stargate trial 1 | 9.900 | 9.905 | 11.033 | 11.148 |
+| Stargate trial 2 | 9.813 | 9.921 | 10.853 | 10.940 |
+
+Stargate uses reference checking and does not use the block copy.
+A separate profiling run showed about 0.03 ms more emission time and
+0.13 ms more frontend time. The source of the small CLI slowdown is
+unconfirmed. All 13 Stargate ROMs and 117,210 available T2K bytes
+matched. The same 5,808 missing T2K bytes remain excluded.
+
+### Stargate 6809 and 6800 parser pass
+
+The assembler uses the 6809 mnemonic and instruction ID database without
+constructing the emulator's dense decode table. A test compares both
+lookup paths for every 16-bit opcode. Register-pair and register-set
+instructions are single-mode rows, so their grammar can be selected
+without two addressing-mode hash lookups per operand. Immediate operands
+skip the scan for an indexing comma.
+
+The 6800 parser borrows lowercase mnemonics, reads registers from token
+slices and looks up relative branches once. The startup path consumes the
+parsed ISA and the opcode index refers back to the original mode data.
+The tests check all 256 entries and mixed-case indexed assembly.
+
+Medians from 60 profiled release checks per executable, in ms. Summed
+parse times include waits for shared table initialization across concurrent
+file jobs. Frontend wall time measures the elapsed time per target.
+
+| Target | Summed parse before | Summed parse after | Frontend before | Frontend after |
+| --- | ---: | ---: | ---: | ---: |
+| Stargate main (6809) | 19.202 | 15.504 | 2.350 | 2.152 |
+| Stargate sound (6800) | 0.905 | 0.753 | 1.095 | 0.944 |
+
+Separate release CLI medians for 100 fresh processes per command and
+executable with default Rayon workers, no disk AST cache and writes
+included in build. The baseline includes the preceding semantic and
+emission work. A trial starting both ISA initializers on spare workers
+saved only another 0.027 ms on the Stargate build, so scheduling is unchanged.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| Stargate | 9.684 | 9.447 | 10.817 | 10.518 |
+| T2K | 9.357 | 9.476 | 9.613 | 9.656 |
+
+All 13 Stargate ROMs and 117,210 available T2K bytes matched. T2K does
+not use either backend and remains below 10 ms on both median commands.

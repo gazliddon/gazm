@@ -1,14 +1,13 @@
 #![deny(unused_imports)]
 use crate::frontend::{
     ascii_lowercase, err_fatal, fatal, from_item_children_tspan, from_item_tspan, get_str,
-    parse_expr, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, NodeId, PResult,
-    TSpan, TokenKind,
+    parse_expr, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, NodeId, PResult, TSpan, TokenKind,
 };
 
 use crate::cpu68000::isa::table;
 use crate::cpukind::CpuKind::Cpu68000 as Cpu;
 
-use unraveler::{alt, match_item, match_span as ms, preceded, Collection, Parser};
+use unraveler::{alt, match_span as ms, preceded, Collection, Parser};
 
 use emu68000::isa::{Form, Size};
 
@@ -87,15 +86,10 @@ fn parse_index(input: TSpan) -> Option<((u8, bool, u8, bool), TSpan)> {
     };
     let (rest, scale) = if rest.first().is_some_and(|t| t.kind == TokenKind::Star) {
         let (rest, _) = TokenKind::Star.parse(rest).ok()?;
-        let (rest, (_, tok)) =
-            ms::<_, TSpan<'_>, _, FrontEndError>(match_item(|t: &crate::frontend::Token<'_>| {
-                matches!(t.kind, TokenKind::Number(..))
-            }))(rest)
-            .ok()?;
-        let n = match tok.kind {
-            TokenKind::Number((n, _)) => n,
-            _ => return None,
+        let TokenKind::Number((n, _)) = rest.first()?.kind else {
+            return None;
         };
+        let rest = rest.drop(1).ok()?;
         match n {
             1 => (rest, 0),
             2 => (rest, 1),
@@ -186,7 +180,7 @@ fn displacement(input: TSpan) -> Option<(Ea68000, TSpan)> {
 /// `(expr).w` / `(expr).l`
 fn parse_paren_abs(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
     let (rest, _) = TokenKind::OpenBracket.parse(input).ok()?;
-    let (rest, (_, expr)) = ms(parse_expr)(rest).ok()?;
+    let (rest, expr) = parse_expr(rest).ok()?;
     let (rest, _) = TokenKind::CloseBracket.parse(rest).ok()?;
     let (size, rest) = parse_size_suffix(rest)?;
     let ea = match size {
@@ -198,7 +192,7 @@ fn parse_paren_abs(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
 
 /// `#expr`
 fn parse_imm(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
-    let (rest, (_, expr)) = ms(preceded(TokenKind::Hash, parse_expr))(input).ok()?;
+    let (rest, expr) = preceded(TokenKind::Hash, parse_expr)(input).ok()?;
     Some((Ea68000::Imm, rest, expr))
 }
 
@@ -510,8 +504,8 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     // mnemonic (an identifier or classified opcode) plus an optional
     // trailing `.b`/`.w`/`.l` suffix token.
     use TokenKind::{CpuOpcode, Identifier, Label};
-    let (rest, (sp, matched)) = ms(alt((CpuOpcode(Cpu), Identifier, Label)))(input)?;
-    let text = ascii_lowercase(get_str(&matched));
+    let (rest, sp) = alt((Identifier, CpuOpcode(Cpu), Label))(input)?;
+    let text = ascii_lowercase(get_str(&sp));
     let (mn, embedded) = text
         .rfind('.')
         .and_then(|i| suffix_size(&text[i..]).map(|size| (&text[..i], Some(size))))
@@ -558,18 +552,16 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         return Ok((rest, node));
     }
 
-    let rows = table()
+    let db = table();
+    let rows = db
         .lookup(mn, suffix)
         .ok_or_else(|| fatal(sp, CpuAssemblyErrorKind::UnknownOpcode("68000")))?;
 
     // Inherent forms (nop, rts).
     if rest.is_empty() {
-        let row = rows
-            .iter()
-            .copied()
-            .find(|&i| table().row(i).form == Form::None);
+        let row = rows.iter().copied().find(|&i| db.row(i).form == Form::None);
         if let Some(row) = row {
-            if table().row(row).mnemonic == "dc.w" {
+            if db.row(row).mnemonic == "dc.w" {
                 return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch);
             }
             let item = OpCode(
@@ -585,26 +577,21 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch);
     }
 
-    let is_movem = rows.iter().any(|&i| {
-        matches!(
-            table().row(i).form,
-            Form::MovemRe | Form::MovemEr | Form::MovemPd
-        )
-    });
+    let is_movem = mn == "movem";
     let (rest, (mut ins, children)) = parse_opcode_operands(rest, sp, is_movem)?;
     // MadMac aliases share the base instruction's operand syntax. Only
     // retry row selection so expressions enter the arena once.
     let select = |rows: &[usize]| {
         rows.iter().copied().find(|&i| {
-            let row = table().row(i);
+            let row = db.row(i);
             form_matches(row.form, row, &ins.op1, &ins.op2)
         })
     };
     let row = select(rows)
-        .or_else(|| table().alias_rows(mn, suffix).and_then(select))
-        .or_else(|| table().an_alias_rows(mn, suffix).and_then(select))
+        .or_else(|| db.alias_rows(mn, suffix).and_then(select))
+        .or_else(|| db.an_alias_rows(mn, suffix).and_then(select))
         .ok_or_else(|| fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch))?;
-    ins.short = suffix == Some(Size::B) && table().row(row).form == Form::Bcc8;
+    ins.short = suffix == Some(Size::B) && db.row(row).form == Form::Bcc8;
     let item = OpCode(row, ins);
     let node = from_item_children_tspan(item, &children, sp);
     Ok((rest, node))
