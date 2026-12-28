@@ -41,6 +41,48 @@ struct BinRefChunk {
     ref_data: Vec<u8>,
 }
 
+/// The interval over which the first matching ROM (or gap) is unchanged.
+#[derive(Debug, Clone, Default)]
+struct ReferenceCursor {
+    range: std::ops::Range<usize>,
+    index: Option<usize>,
+}
+
+impl ReferenceCursor {
+    fn expected<'a>(&mut self, refs: &'a [BinRefChunk], addr: usize) -> Option<(u8, &'a Path)> {
+        if !self.range.contains(&addr) {
+            self.seek(refs, addr);
+        }
+        let chunk = &refs[self.index?];
+        Some((
+            chunk.ref_data[addr - chunk.physical_range.start],
+            &chunk.file,
+        ))
+    }
+
+    // Earlier declarations win on overlap. Clip both ends of the cached
+    // interval at earlier ROMs so backward seeks and patches work too.
+    fn seek(&mut self, refs: &[BinRefChunk], addr: usize) {
+        let mut start = 0;
+        let mut end = usize::MAX;
+        self.index = None;
+        for (i, chunk) in refs.iter().enumerate() {
+            let r = &chunk.physical_range;
+            if addr < r.start {
+                end = end.min(r.start);
+            } else if addr >= r.end {
+                start = start.max(r.end);
+            } else {
+                start = start.max(r.start);
+                end = end.min(r.end);
+                self.index = Some(i);
+                break;
+            }
+        }
+        self.range = start..end;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Binary {
     write_address: usize,
@@ -50,6 +92,7 @@ pub struct Binary {
     watches: Vec<Watch>,
     access_type: AccessType,
     bin_refs: Vec<BinRefChunk>,
+    reference: ReferenceCursor,
     unchecked_writes: Vec<MemoryLocation>,
     mismatches: Vec<ReferenceMismatch>,
     fail_on_reference_mismatch: bool,
@@ -216,6 +259,7 @@ impl Binary {
         physical_range: std::ops::Range<usize>,
         ref_data: Vec<u8>,
     ) {
+        self.reference = ReferenceCursor::default();
         self.bin_refs.push(BinRefChunk {
             file,
             physical_range,
@@ -227,16 +271,6 @@ impl Binary {
         for (bin_ref, data) in refs {
             self.add_bin_reference(bin_ref, data)
         }
-    }
-
-    /// Get the byte we expect to be at this address
-    fn get_expected(&self, addr: usize) -> Option<(u8, &Path)> {
-        for c in &self.bin_refs {
-            if c.physical_range.contains(&addr) {
-                return Some((c.ref_data[addr - c.physical_range.start], &c.file));
-            }
-        }
-        None
     }
 
     pub fn check_against_referece(&self) -> Vec<(usize, usize)> {
@@ -253,8 +287,9 @@ impl Binary {
             last = _addr as isize;
         };
 
+        let mut cursor = ReferenceCursor::default();
         for (addr, a) in self.data.iter().enumerate() {
-            if let Some((b, _)) = self.get_expected(addr) {
+            if let Some((b, _)) = cursor.expected(&self.bin_refs, addr) {
                 if *a != b {
                     add_err(addr, a, b)
                 }
@@ -277,6 +312,7 @@ impl Binary {
             watches: vec![],
             access_type,
             bin_refs: vec![],
+            reference: ReferenceCursor::default(),
             unchecked_writes: vec![],
             mismatches: Default::default(),
             fail_on_reference_mismatch: true,
@@ -531,7 +567,9 @@ impl Binary {
         physical_address: usize,
         val: u8,
     ) -> Result<WriteStatus, BinaryError> {
-        if let Some((expected, reference_file)) = self.get_expected(physical_address) {
+        if let Some((expected, reference_file)) =
+            self.reference.expected(&self.bin_refs, physical_address)
+        {
             if expected != val {
                 let mismatch = ReferenceMismatch {
                     reference_file: reference_file.to_path_buf(),
@@ -757,6 +795,60 @@ mod tests {
         let mut b = Binary::default();
         b.write_word_check_size(0x1234).unwrap();
         assert_eq!(&b.data[..2], &[0x12, 0x34]);
+    }
+
+    #[test]
+    fn cached_ranges_follow_declaration_order_in_both_directions() {
+        let mut b = Binary::new(32, AccessType::ReadWrite);
+        // Put the narrow ROM first. The later ROM spans both sides of it.
+        b.add_reference_chunk("first".into(), 8..12, vec![1; 4]);
+        b.add_reference_chunk("second".into(), 4..16, vec![2; 12]);
+        b.add_reference_chunk("third".into(), 16..20, vec![3; 4]);
+        let mut expected = [0; 24];
+        expected[4..16].fill(2);
+        expected[8..12].fill(1);
+        expected[16..20].fill(3);
+        b.write_bytes(&expected).unwrap();
+        for addr in (0..24).rev() {
+            b.set_write_address(addr, 0);
+            b.write_byte(expected[addr]).unwrap();
+        }
+        assert!(b.check_against_referece().is_empty());
+
+        b.set_write_address(0x1006, -0x1000);
+        let err = b.write_bytes(&[2, 2, 2, 2]).unwrap_err();
+        let BinaryError::DoesNotMatchReference(mismatch) = err else {
+            panic!("wrong error: {err:?}");
+        };
+        assert_eq!(mismatch.reference_file, Path::new("first"));
+        assert_eq!((mismatch.addr, mismatch.logical_addr), (8, 0x1008));
+        assert_eq!((mismatch.expected, mismatch.val), (1, 2));
+        assert_eq!(b.get_write_address(), 0x1009);
+        assert_eq!(b.data[9], 1);
+    }
+
+    #[test]
+    fn adding_reference_invalidates_a_cached_gap() {
+        let mut b = Binary::new(16, AccessType::ReadWrite);
+        b.add_reference_chunk("low".into(), 0..2, vec![1; 2]);
+        b.set_write_address(8, 0);
+        b.write_byte(0).unwrap();
+        b.add_reference_chunk("high".into(), 8..10, vec![2; 2]);
+        assert!(
+            matches!(b.write_byte(0), Err(BinaryError::DoesNotMatchReference(m)) if m.addr == 9)
+        );
+    }
+
+    #[test]
+    fn matching_word_clears_an_editor_mismatch() {
+        let mut b = Binary::new(8, AccessType::ReadWrite);
+        b.add_reference_chunk("ref".into(), 0..4, vec![1, 2, 3, 4]);
+        b.collect_reference_mismatches();
+        b.write_bytes(&[1, 0, 3, 4]).unwrap();
+        assert_eq!(b.reference_mismatches()[0].addr, 1);
+        b.set_write_address(0, 0);
+        b.write_bytes(&[1, 2]).unwrap();
+        assert!(b.reference_mismatches().is_empty());
     }
 
     #[test]
