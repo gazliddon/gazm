@@ -1,0 +1,134 @@
+; C64 primary addresses. $D000-$DFFF assumes I/O mapped in.
+; https://www.c64-wiki.com/wiki/Bank_Switching
+CPU_DDR                   equ $0000
+CPU_PORT                  equ $0001
+
+; https://www.c64-wiki.com/wiki/VIC-II
+VIC_SPR0_X                equ $d000
+VIC_SPR0_Y                equ $d001
+VIC_SPR1_X                equ $d002
+VIC_SPR1_Y                equ $d003
+VIC_SPR2_X                equ $d004
+VIC_SPR2_Y                equ $d005
+VIC_SPR3_X                equ $d006
+VIC_SPR3_Y                equ $d007
+VIC_SPR4_X                equ $d008
+VIC_SPR4_Y                equ $d009
+VIC_SPR5_X                equ $d00a
+VIC_SPR5_Y                equ $d00b
+VIC_SPR6_X                equ $d00c
+VIC_SPR6_Y                equ $d00d
+VIC_SPR7_X                equ $d00e
+VIC_SPR7_Y                equ $d00f
+
+VIC_SPR_X_MSB             equ $d010
+VIC_CTRL1                 equ $d011
+VIC_RASTER                equ $d012
+VIC_LIGHTPEN_X            equ $d013
+VIC_LIGHTPEN_Y            equ $d014
+VIC_SPR_ENABLE            equ $d015
+VIC_CTRL2                 equ $d016
+VIC_SPR_EXPAND_Y          equ $d017
+VIC_MEMORY                equ $d018
+VIC_IRQ_STATUS            equ $d019
+VIC_IRQ_MASK              equ $d01a
+VIC_SPR_PRIORITY          equ $d01b
+VIC_SPR_MULTICOLOR        equ $d01c
+VIC_SPR_EXPAND_X          equ $d01d
+VIC_SPR_COLLISION         equ $d01e
+VIC_BG_COLLISION          equ $d01f
+VIC_BORDER                equ $d020
+VIC_BG0                   equ $d021
+VIC_BG1                   equ $d022
+VIC_BG2                   equ $d023
+VIC_BG3                   equ $d024
+VIC_SPR_MC0               equ $d025
+VIC_SPR_MC1               equ $d026
+
+VIC_SPR0_COLOR            equ $d027
+VIC_SPR1_COLOR            equ $d028
+VIC_SPR2_COLOR            equ $d029
+VIC_SPR3_COLOR            equ $d02a
+VIC_SPR4_COLOR            equ $d02b
+VIC_SPR5_COLOR            equ $d02c
+VIC_SPR6_COLOR            equ $d02d
+VIC_SPR7_COLOR            equ $d02e
+
+VIC_RASTER_COMPARE        equ $d012
+
+VIC_IRQ_ACK               equ $d019
+
+; https://www.c64-wiki.com/wiki/SID
+SID_V1_FREQ_LO            equ $d400
+SID_V1_FREQ_HI            equ $d401
+SID_V1_PW_LO              equ $d402
+SID_V1_PW_HI              equ $d403
+SID_V1_CTRL               equ $d404
+SID_V1_AD                 equ $d405
+SID_V1_SR                 equ $d406
+
+SID_V2_FREQ_LO            equ $d407
+SID_V2_FREQ_HI            equ $d408
+SID_V2_PW_LO              equ $d409
+SID_V2_PW_HI              equ $d40a
+SID_V2_CTRL               equ $d40b
+SID_V2_AD                 equ $d40c
+SID_V2_SR                 equ $d40d
+
+SID_V3_FREQ_LO            equ $d40e
+SID_V3_FREQ_HI            equ $d40f
+SID_V3_PW_LO              equ $d410
+SID_V3_PW_HI              equ $d411
+SID_V3_CTRL               equ $d412
+SID_V3_AD                 equ $d413
+SID_V3_SR                 equ $d414
+
+SID_CUTOFF_LO             equ $d415
+SID_CUTOFF_HI             equ $d416
+SID_RESONANCE             equ $d417
+SID_MODE_VOLUME           equ $d418
+SID_POT_X                 equ $d419
+SID_POT_Y                 equ $d41a
+SID_OSC3                  equ $d41b
+SID_ENV3                  equ $d41c
+
+COLOR_RAM                 equ $d800
+
+; https://www.c64-wiki.com/wiki/CIA
+CIA1_PRA                  equ $dc00
+CIA1_PRB                  equ $dc01
+CIA1_DDRA                 equ $dc02
+CIA1_DDRB                 equ $dc03
+CIA1_TA_LO                equ $dc04
+CIA1_TA_HI                equ $dc05
+CIA1_TB_LO                equ $dc06
+CIA1_TB_HI                equ $dc07
+CIA1_TOD_TENTHS           equ $dc08
+CIA1_TOD_SEC              equ $dc09
+CIA1_TOD_MIN              equ $dc0a
+CIA1_TOD_HOUR             equ $dc0b
+CIA1_SDR                  equ $dc0c
+CIA1_ICR                  equ $dc0d
+CIA1_CRA                  equ $dc0e
+CIA1_CRB                  equ $dc0f
+
+CIA1_IRQ_MASK             equ $dc0d
+
+CIA2_PRA                  equ $dd00
+CIA2_PRB                  equ $dd01
+CIA2_DDRA                 equ $dd02
+CIA2_DDRB                 equ $dd03
+CIA2_TA_LO                equ $dd04
+CIA2_TA_HI                equ $dd05
+CIA2_TB_LO                equ $dd06
+CIA2_TB_HI                equ $dd07
+CIA2_TOD_TENTHS           equ $dd08
+CIA2_TOD_SEC              equ $dd09
+CIA2_TOD_MIN              equ $dd0a
+CIA2_TOD_HOUR             equ $dd0b
+CIA2_SDR                  equ $dd0c
+CIA2_ICR                  equ $dd0d
+CIA2_CRA                  equ $dd0e
+CIA2_CRB                  equ $dd0f
+
+CIA2_IRQ_MASK             equ $dd0d

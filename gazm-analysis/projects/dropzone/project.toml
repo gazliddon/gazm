@@ -1,0 +1,69 @@
+# DROP ZONE [TDB] after relocation, raw game.bin at $0820.
+# $0E03 installs the interrupt vectors and first two handler pointers.
+entries = [0x0820, 0x12d5, 0x12d6, 0x12d9, 0x1306, 0x0c61]
+io_visible = true
+
+[names]
+game_entry = 0x0820
+reset_game_state = 0x0858
+dispatch_state = 0x0874
+game_state = 0xb8b6
+init_vectors_and_sid = 0x0e03
+enable_raster_irq = 0x0e85
+blank_display = 0x0eb4
+nmi_return = 0x12d5
+irq_dispatch = 0x12d6
+alternate_dispatch = 0x12d9
+irq_handler_ptr = 0xa918
+alternate_handler_ptr = 0xa91b
+nmi_vector_lo = 0xfffa
+nmi_vector_hi = 0xfffb
+irq_vector_lo = 0xfffe
+irq_vector_hi = 0xffff
+
+[[jump_tables]]
+name = "jump_stubs"
+start = 0xa91e
+length = 195
+
+[[jump_tables]]
+name = "more_jump_stubs"
+start = 0xa9e4
+length = 21
+
+[[references]]
+url = "https://www.c64-wiki.com/wiki/Dropzone"
+title = "Dropzone • C64-Wiki"
+# Keys are suggested symbol stems. They convey no claim about code addresses.
+[references.terms]
+dropzone = "Dropzone • landing platform at the moon base"
+human = "Human • rescue target"
+ionic_crystal = "Ionic crystal • cargo carried by a human"
+cloak = "Cloak • temporary protection"
+strata_bomb = "Strata bomb • screen weapon triggered by Space"
+planet_scanner = "Planet scanner • radar display"
+planter = "Planter • deploys an android"
+android = "Android • pursues a human"
+nemesite = "Nemesite • homing threat after deployment"
+antimatter = "Antimatter • threat when no humans remain"
+spore = "Spore • releases trailers"
+trailer = "Trailer • one of four released by a spore"
+blunderstorm = "Blunderstorm • atmospheric hazard"
+nmeye = "Nmeye • appears during long waves"
+volcano = "Volcano • source of projectiles"
+
+[[comments]]
+address = 0x0820
+text = "Entry from the monitor at $C05E. The first branch depends on the byte at $A000."
+
+[[comments]]
+address = 0x082c
+text = "Writes the immediate operand at $0828. Preserve the instruction width here."
+
+[[comments]]
+address = 0x0874
+text = "Dispatch on the state byte at $B8B6. Check each case in order."
+
+[[comments]]
+address = 0x0e03
+text = "Select RAM under both ROMs, keep I/O visible and initialise the interrupt vectors."
