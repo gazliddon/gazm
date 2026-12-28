@@ -45,3 +45,40 @@ fn pooled_targets_keep_config_order_and_independent_timings() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn batch_cleanup_preserves_requested_ast_and_reports_write_failures() {
+    let dir = std::env::temp_dir().join(format!("gazm-cleanup-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("main.asm"),
+        "    org 0\n    fcb 1,2\n    writebin \"out.bin\",0,2\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gazm"))
+            .current_dir(&dir)
+            .env("RAYON_NUM_THREADS", "2")
+            .args(["asm", "main.asm"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let dump = run(&["--ast-file", "tree.txt"]);
+    assert!(dump.status.success(), "{dump:?}");
+    assert!(fs::read_to_string(dir.join("tree.txt"))
+        .unwrap()
+        .contains("fcb"));
+    assert_eq!(fs::read(dir.join("out.bin")).unwrap(), [1, 2]);
+
+    // An existing directory prevents the parallel output path from writing the ROM.
+    fs::remove_file(dir.join("out.bin")).unwrap();
+    fs::create_dir(dir.join("out.bin")).unwrap();
+    let failed = run(&[]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stdout).contains("out.bin"),
+        "{failed:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

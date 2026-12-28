@@ -217,6 +217,24 @@ fn append_timing_history(
     Ok(())
 }
 
+/// A one-shot build can release syntax while the output writer uses the
+/// binary, source files and symbols. Library callers retain their full AST.
+fn write_batch_outputs(mut asm: Assembler) -> Result<(), GazmErrorKind> {
+    if asm.opts.ast_file.is_some() || asm.opts.no_async || rayon::current_num_threads() == 1 {
+        return asm.write_outputs();
+    }
+
+    // The token cache and assembly AST share file trees. Release both on
+    // one worker, keeping diagnostics and timing on the target thread.
+    // The scope joins the cleanup job even when a write fails.
+    let tokens = std::mem::take(&mut asm.token_store.tokens);
+    let ast = asm.asm_out.ast.take();
+    rayon::in_place_scope(|scope| {
+        scope.spawn(move |_| drop((tokens, ast)));
+        asm.write_outputs()
+    })
+}
+
 fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
     match opts.build_type {
         BuildType::Format => {
@@ -251,11 +269,10 @@ fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
             // LSP and explain use the library default and retain the index.
             let mut batch = opts.clone();
             batch.configure_batch();
-            let mut asm = Assembler::assemble_once(batch)?;
+            let asm = Assembler::assemble_once(batch)?;
 
-            // Only write outputs if this is of buildtype Build
             if opts.build_type == BuildType::Build {
-                asm.write_outputs()?;
+                write_batch_outputs(asm)?;
             }
         }
     };

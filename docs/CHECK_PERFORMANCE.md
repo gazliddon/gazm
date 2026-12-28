@@ -704,3 +704,129 @@ Target info matched after sorting unordered collections. The single-file
 regression test also compares both encoded payloads with the owned format.
 All 13 ROMs and 117,210 available T2K bytes matched. The archive still
 lacks 5,808 bytes.
+
+### Reference ROM loading overlap experiment
+
+Tested a single Rayon job reading each target's references in declaration
+order alongside parsing or semantic analysis. The target thread registered
+the results before emission. Neither schedule produced a repeatable
+end-to-end improvement, so reference loading remains sequential.
+
+Stargate release CLI medians in ms, default Rayon, fresh processes, warm
+filesystem, persistent AST cache off. Each column pair comes from a
+separate shuffled comparison. Builds include ROM and metadata writes.
+
+| Schedule | Check (160 runs) | Build (160 runs) | Check (125 runs) | Build (125 runs) |
+| --- | ---: | ---: | ---: | ---: |
+| Existing | 9.775 | 10.692 | 9.779 | 10.732 |
+| During parsing | 9.784 | 10.702 | 9.765 | 10.748 |
+| During semantic analysis | 9.737 | 10.727 | 9.760 | 10.760 |
+| During parsing, multiple ROMs only | 9.763 | 10.757 | — | — |
+| No reference declarations (control) | — | — | 9.649 | 10.630 |
+
+Separate 80-run instrumented checks measured 0.300 ms for the main
+target's reference reads. Moving them alongside parsing increased
+load_lex_parse from 1.874 to 2.115 ms. Even removing reference declarations
+entirely saved only about 0.10 ms per build in the control. That control
+also skips byte comparisons and changes configuration parsing, so it
+doesn't measure isolated I/O cost. Checksums stayed enabled. All 13 output
+ROMs matched the fixture at the start and end of each comparison.
+
+### Local label and macro traversal
+
+Assignment and reference scoping already use separate sparse lists.
+Assignments must be registered before imports and forward references are
+resolved. Local renaming now visits only file boundaries, global PC labels
+and local definitions or references collected during the definitions pass.
+Sorting these IDs restores file insertion order across nested includes.
+Replacing the item directly also avoids cloning the original file node.
+
+After detaching nested macros, collect loop index names once per definition.
+Each invocation still creates its own bindings. This removes a body walk
+per call, though the change to macro timing on Stargate was small.
+
+Release medians in ms with automatic Rayon scheduling and no disk AST cache.
+The main target phases cover 80 instrumented checks. CLI measurements use
+160 shuffled fresh processes per Stargate case and 100 per T2K case.
+Builds include writes.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Stargate local renaming | 0.214 | 0.114 |
+| Stargate macro definitions | 0.208 | 0.204 |
+| Stargate semantic analysis | 1.571 | 1.421 |
+| Stargate check | 9.854 | 9.731 |
+| Stargate build | 10.764 | 10.697 |
+| T2K check | 9.862 | 9.883 |
+| T2K build | 10.255 | 10.200 |
+
+The semantic gain was clearer than the small CLI changes. Stargate matched
+all 13 ROMs and both decoded metadata bundles across 21,274 mappings,
+13,290 boundaries and 4,296 scoped names and values. T2K matched the
+117,210 available bytes, excluding 5,808 missing from the source archive.
+
+### Dense symbol insertion and resolved AST storage
+
+Append a new symbol directly when its ID is next in an existing dense
+scope and the sparse map is empty. Keep the general path for gaps,
+replacements and sparse records. Estimate the number of resolved AST
+values from the assignment, label and macro work lists. Reserving this
+space preserves sharing of immutable file nodes until each replacement.
+Trials changing root lookup, empty import checks and the lifetime of the
+mutable symbol borrow gave no consistent improvement. Name hashing and
+resolution rules are unchanged.
+
+Release CLI medians in ms with automatic Rayon scheduling, warm filesystem
+and no disk AST cache. Stargate combines two shuffled comparisons of 160
+fresh processes per case. T2K uses 100. Builds include metadata and ROM
+writes when configured. Main-target phases use 80 instrumented checks.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Stargate assignment scoping | 0.316 | 0.295 |
+| Stargate label scoping | 0.441 | 0.382 |
+| Stargate semantic analysis | 1.355 | 1.303 |
+| Stargate check | 8.943 | 8.812 |
+| Stargate build | 9.759 | 9.664 |
+| T2K check | 9.312 | 9.226 |
+| T2K build | 9.599 | 9.511 |
+
+Stargate builds below 10 ms rose from 229 to 258 of 320. The new 90th
+percentile was 10.43 ms. The baseline also ran faster than in earlier
+sessions, so use the within-run comparison to estimate the saving.
+Both Stargate targets matched the prior decoded metadata and all 13 ROMs.
+The available 117,210 T2K reference bytes matched, with 5,808 missing
+archive bytes excluded as before.
+
+### Overlap CLI syntax teardown with file writes
+
+Instrumenting field drops over 80 Stargate main-target runs measured
+0.302 ms for check cleanup and 0.326 ms for build cleanup. Dropping the
+assembly AST after the token cache released the shared file trees and
+took 0.218 ms on builds. Distributing individual file drops across Rayon
+did not improve checks.
+
+A one-shot CLI build now releases the cached tokens and assembly AST on
+one scoped worker while the target thread writes the outputs. Cleanup
+finishes before returning, including on output errors. AST dumps, serial
+parsing and one-worker pools use the original path. Checks and library
+callers are unchanged. Testing the AST dump uncovered a pre-existing
+Clap type mismatch in the asm subcommand. It now reads paths and numeric
+arguments using their declared types.
+
+Final release medians in ms with automatic Rayon scheduling, warm
+filesystem, persistent AST cache off and fresh processes. Stargate used
+160 shuffled runs per case and T2K used 100. Builds include output writes.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Stargate check | 9.039 | 9.039 |
+| Stargate build | 9.989 | 9.657 |
+| T2K check | 9.432 | 9.409 |
+| T2K build | 9.642 | 9.500 |
+
+In a separate comparison before the asm argument fix, Stargate build
+medians went from 9.410 to 9.194 ms. Host load matters. In the final
+comparison, 96 of 160 Stargate builds finished under 10 ms, up from 81.
+Both decoded metadata bundles, all 13 Stargate ROMs and the available
+117,210 T2K bytes matched. The archive lacks 5,808 bytes.

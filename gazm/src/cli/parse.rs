@@ -81,24 +81,18 @@ impl Opts {
 
             Some(("asm", m)) => {
                 let mut opts = Opts {
-                    deps_file: m.get_one::<String>("deps").map(PathBuf::from),
+                    deps_file: m.get_one::<PathBuf>("deps").cloned(),
                     ignore_relative_offset_errors: m.contains_id("ignore-relative-offset-errors"),
-                    project_file: m.get_one::<String>("project-file").unwrap().into(),
-                    ast_file: m.get_one::<String>("ast-file").map(PathBuf::from),
+                    project_file: m.get_one::<PathBuf>("project-file").unwrap().clone(),
+                    ast_file: m.get_one::<PathBuf>("ast-file").cloned(),
                     ..Default::default()
                 };
 
-                let to_usize = |s: &String| s.parse::<usize>().ok();
-
-                if m.contains_id("mem-size") {
-                    opts.mem_size = m.get_one::<String>("mem-size").and_then(to_usize).unwrap();
+                if let Some(&size) = m.get_one::<usize>("mem-size") {
+                    opts.mem_size = size;
                 }
-
-                if m.contains_id("max-errors") {
-                    opts.max_errors = m
-                        .get_one::<String>("max-errors")
-                        .and_then(to_usize)
-                        .unwrap();
+                if let Some(&limit) = m.get_one::<usize>("max-errors") {
+                    opts.max_errors = limit;
                 }
 
                 if let Some(vals) = m.get_occurrences("set") {
