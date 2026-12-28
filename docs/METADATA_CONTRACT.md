@@ -1,6 +1,6 @@
 # Gazm metadata contract (artifacts + reader library)
 
-Status: **implemented** — the writer side (gazm) emits v4 artifacts with the
+Status: **implemented** — the writer side (gazm) emits v5 artifacts with the
 `TargetInfo` header behind the `metadata` switch; the reader library
 (`gazm-metadata`) is built and tested against this document. The consumer
 (the `williams-emu` Stargate emulator's in-app debugger) path-depends on the
@@ -50,10 +50,10 @@ Both artifacts share one envelope written by `encode_artifact` in
 | Bytes | Meaning |
 | --- | --- |
 | 0..4 | Magic: `GZSY` for symbols, `GZMP` for source maps |
-| 4..6 | Format version (`u16`), **currently `3`** (the older doc said 1; files are 3) |
-| 6..8 | Reserved flags (`u16`, currently `0`) |
-| 8..16 | Payload length (`u64`) |
-| 16.. | bincode 1.x payload |
+| 4..6 | Format version (`u16`), 3 without a header, 4 or 5 with a header |
+| 6..8 | Flags (`u16`), bit 0 indicates a header |
+| 8..16 | Length of the entire body after byte 15 (`u64`) |
+| 16.. | Optional header length and header, then the bincode 1.x payload |
 
 Payloads:
 
@@ -102,12 +102,14 @@ positional, no `struct_sizes`) must still load — the reader keeps the
 frozen v4 layout as a compat struct and decodes those with empty
 `struct_sizes`.
 
-**Evolvability (v5):** the header is serialized with
-`rmp_serde::to_vec_named` — a *named map*, not positional bincode. New
-fields can be added freely: readers **default missing fields** (old file,
-new reader) and **ignore unknown fields** (new file, old reader), so
-neither direction breaks. Do not reorder or remove existing field names.
-(Payloads stay bincode — they are large and rarely change shape.)
+The writer reserves the length fields and fills them after encoding each
+block directly in the envelope. A v5 header begins with its little-endian
+byte length (`u64`), followed by the MessagePack named map written by
+`rmp_serde::encode::write_named`. The payload follows immediately and uses
+`bincode::serialize_into` with the existing bincode 1.x encoding.
+
+Readers default missing fields and ignore unknown fields so the named
+header can evolve. Keep existing field names and order.
 
 `struct_sizes` is a plain name→size list (`Proc -> 15`); the debugger can
 ignore it until it displays structs.

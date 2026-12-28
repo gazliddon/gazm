@@ -11,6 +11,9 @@ use emu68000::isa::{Form, Size};
 
 use NodeKind68000::OpCode;
 
+// A 68000 instruction can encode two long operands after the opcode.
+type ExtensionWords = smallvec::SmallVec<[u16; 4]>;
+
 /// The EA field (mode<<3|reg) for the low six bits of an opcode word.
 fn ea_bits(ea: &Ea68000) -> u16 {
     let (mode, reg) = ea_mode_reg(ea);
@@ -90,7 +93,7 @@ fn write_ea_ext(
     scope: u64,
     child: &mut usize,
     madmac: bool,
-    ext: &mut Vec<u16>,
+    ext: &mut ExtensionWords,
 ) -> GResult<()> {
     match *ea {
         Ea68000::Dn(_)
@@ -228,7 +231,7 @@ pub fn compile_node(
         let pc = asm.get_binary().get_write_address();
         let madmac = asm.opts.madmac_compat;
         let mut word = insn.pattern;
-        let mut ext: Vec<u16> = Vec::new();
+        let mut ext = ExtensionWords::new();
         let mut child = 0usize;
 
         // op1/op2 helpers

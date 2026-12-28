@@ -31,8 +31,7 @@ impl Case {
     }
 
     pub fn checked(&self) -> Assembler {
-        let mut asm = Assembler::new(self.opts.clone()).unwrap();
-        asm.assemble().unwrap();
+        let mut asm = Assembler::assemble_once(self.opts.clone()).unwrap();
         self.verify(&asm);
         asm.reassemble().unwrap();
         self.verify(&asm);

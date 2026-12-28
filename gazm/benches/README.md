@@ -21,11 +21,13 @@ cargo clean. Reusing --save-baseline original replaces the saved measurements.
 Open target/criterion/report/index.html for plots when available.
 
 The default workload builds the editor index for compatibility with earlier
-measurements. Set `GAZM_BENCH_BATCH=1` to match the index-free assembly used
-by CLI build and check. These benchmarks have separate names such as
+measurements. Set `GAZM_BENCH_BATCH=1` to match CLI check, skipping
+both the editor index and the source map. CLI builds requesting metadata
+still produce the source map. These benchmarks have separate names such as
 `stargate/rayon/batch/cached`. Neither mode writes files.
 
-Cold includes constructing and dropping a fresh assembler. The OS file cache
+Cold uses `Assembler::assemble_once` and includes constructing and dropping
+a fresh assembler. It no longer resets a just-created assembler. The OS file cache
 and process-wide tables may be warm. Cached reassembles unchanged sources on
 an existing assembler. The edit benchmark alternates a trailing newline
 on the lexicographically first included leaf in memory and runs assemble()

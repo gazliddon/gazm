@@ -154,24 +154,18 @@ impl Assembler {
     }
 
     pub fn reset_output(&mut self) {
-        self.asm_out = AsmOut::try_from(self.opts.clone()).expect("Can't reset ouput")
+        self.asm_out = AsmOut::from_opts(&self.opts);
     }
 
     pub fn reset_all(&mut self) {
         // Keep editor-provided source snapshots when rebuilding the context.
         // The normal CLI starts with an empty database, while the LSP may have
         // unsaved buffers that must be used instead of reading from disk.
-        let mut new_ctx = Self::try_from(self.opts.clone()).expect("can't reset all");
+        let mut new_ctx = Self::new_for_assembly(self.opts.clone()).expect("can't reset all");
         std::mem::swap(
             &mut new_ctx.source_file_loader.sources,
             &mut self.source_file_loader.sources,
         );
-        // Editor/check-mode assembly must keep compiling after the first
-        // reference-ROM mismatch so independent diagnostics (for example an
-        // immediate operand that does not fit) are still reported.
-        if !new_ctx.opts.error_mismatches {
-            new_ctx.asm_out.binary.collect_reference_mismatches();
-        }
         // Reuse tokenized files whose source snapshot is unchanged.  This is
         // particularly important for LSP rebuilds, where editing one file
         // should not force every included file through the lexer again.
@@ -415,42 +409,50 @@ impl TryFrom<Opts> for AsmOut {
     type Error = String;
 
     fn try_from(opts: Opts) -> Result<AsmOut, String> {
+        Ok(Self::from_opts(&opts))
+    }
+}
+
+impl AsmOut {
+    fn from_opts(opts: &Opts) -> Self {
         let mut binary = Binary::new(opts.mem_size, AccessType::ReadWrite);
         binary.set_endianness(opts.cpu.endianness());
 
-        for br in &opts.bin_references {
-            let reference_file = if br.file.is_absolute() {
-                br.file.clone()
-            } else if let Some(dir) = &opts.assemble_dir {
-                dir.join(&br.file)
-            } else {
-                br.file.clone()
-            };
-            let x = std::fs::read(&reference_file);
+        if !opts.bin_references.is_empty() {
+            crate::messages::phase("reference_load", || {
+                for br in &opts.bin_references {
+                    let reference_file = if br.file.is_absolute() {
+                        br.file.clone()
+                    } else if let Some(dir) = &opts.assemble_dir {
+                        dir.join(&br.file)
+                    } else {
+                        br.file.clone()
+                    };
+                    match std::fs::read(&reference_file) {
+                        Ok(bytes) => binary.add_reference_chunk(
+                            br.file.clone(),
+                            br.addr..br.addr + bytes.len(),
+                            bytes,
+                        ),
 
-            match x {
-                Ok(x) => {
-                    let bin_ref = BinRef::from_bin_reference(br.clone(), 0..x.len());
-                    binary.add_bin_reference(&bin_ref, &x)
+                        Err(_) => {
+                            status_err!(
+                                "Cannot load binary ref file {}",
+                                reference_file.to_string_lossy()
+                            )
+                        }
+                    }
                 }
-
-                Err(_) => {
-                    status_err!(
-                        "Cannot load binary ref file {}",
-                        reference_file.to_string_lossy()
-                    )
-                }
-            }
+            });
         }
-
         let mut ret = Self {
             errors: DiagnosticBag::new(opts.max_errors),
             binary,
             ..Default::default()
         };
 
-        ret.add_default_symbols(&opts);
-        Ok(ret)
+        ret.add_default_symbols(opts);
+        ret
     }
 }
 
@@ -489,7 +491,7 @@ impl TryFrom<Opts> for Assembler {
         // Output resets and configured reference ROMs use the same project root.
         opts.assemble_dir = Some(cwd.clone());
         let source_file_loader = SourceFileLoader::with_working_dir(launch_dir);
-        let asm_out = AsmOut::try_from(opts.clone())?;
+        let asm_out = AsmOut::from_opts(&opts);
         let token_store = TokenStore::new();
 
         let mut ret = Self {
@@ -528,7 +530,25 @@ impl Assembler {
         Ok(assembler)
     }
 
-    /// Assemble for the first time
+    fn new_for_assembly(opts: Opts) -> Result<Self, String> {
+        let mut asm = Self::new(opts)?;
+        // Keep collecting diagnostics after a mismatch unless strict reference
+        // checking was requested. This applies on both first and later builds.
+        if !asm.opts.error_mismatches {
+            asm.collect_reference_mismatches();
+        }
+        Ok(asm)
+    }
+
+    /// Assemble a fresh target without resetting it and rereading its ROMs.
+    /// Use `assemble` on an existing instance to apply edits or changed options.
+    pub fn assemble_once(opts: Opts) -> GResult<Self> {
+        let mut asm = Self::new_for_assembly(opts).map_err(GazmErrorKind::Misc)?;
+        asm.assemble_project()?;
+        Ok(asm)
+    }
+
+    /// Rebuild from the current options, preserving editor snapshots.
     pub fn assemble(&mut self) -> GResult<()> {
         self.reset_all();
         self.assemble_project()
@@ -626,7 +646,7 @@ impl Assembler {
 
         status("Compiling", |_| {
             let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;
-            crate::messages::record_plan_entries(plan.len());
+            crate::messages::record_plan_entries(plan.entries().len());
             // Non-fatal diagnostics raised during sizing (e.g. a failed
             // `assert`) must still fail the build, like semantic-phase
             // diagnostics do.
@@ -803,6 +823,37 @@ impl Assembler {
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+
+    #[test]
+    fn fresh_assembly_respects_reference_policy_and_rebuilds_reread_roms() {
+        let dir = std::env::temp_dir().join(format!("gazm-refs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.gazm"), "    org $1000\n    fcb 1, 2\n").unwrap();
+        let rom = dir.join("ref.bin");
+        std::fs::write(&rom, [9, 2]).unwrap();
+        let mut opts = Opts {
+            assemble_dir: Some(dir.clone()),
+            project_file: "main.gazm".into(),
+            bin_references: vec![BinReference {
+                file: "ref.bin".into(),
+                addr: 0x1000,
+            }],
+            ..Default::default()
+        };
+        let mut asm = Assembler::assemble_once(opts.clone()).unwrap();
+        assert_eq!(asm.get_binary().reference_mismatches().len(), 1);
+        assert_eq!(asm.get_binary().get_bytes(0x1000, 2).unwrap(), &[1, 2]);
+
+        opts.error_mismatches = true;
+        assert!(matches!(
+            Assembler::assemble_once(opts),
+            Err(GazmErrorKind::Diagnostic(_))
+        ));
+        std::fs::write(&rom, [1, 2]).unwrap();
+        asm.assemble().unwrap();
+        assert!(asm.get_binary().reference_mismatches().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn launch_and_project_directories_survive_resets() {

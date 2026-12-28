@@ -203,13 +203,24 @@ impl Binary {
     }
 
     pub fn add_bin_reference(&mut self, bin_ref: &BinRef, m: &[u8]) {
-        let chunk = BinRefChunk {
-            file: bin_ref.file.clone(),
-            physical_range: bin_ref.dest..bin_ref.dest + bin_ref.size,
-            ref_data: m.into(),
-        };
+        self.add_reference_chunk(
+            bin_ref.file.clone(),
+            bin_ref.dest..bin_ref.dest + bin_ref.size,
+            m.to_vec(),
+        );
+    }
 
-        self.bin_refs.push(chunk);
+    pub(super) fn add_reference_chunk(
+        &mut self,
+        file: PathBuf,
+        physical_range: std::ops::Range<usize>,
+        ref_data: Vec<u8>,
+    ) {
+        self.bin_refs.push(BinRefChunk {
+            file,
+            physical_range,
+            ref_data,
+        });
     }
 
     pub fn add_bin_references(&mut self, refs: &[(&BinRef, &[u8])]) {

@@ -55,8 +55,8 @@ fn print_frontend(batches: &[gazm::frontend::profile::Batch]) {
     show("Read / byte cache", |f| f.read_ns);
     show("UTF-8 validation", |f| f.utf8_ns);
     show("Source setup + index", |f| f.source_ns);
-    show("Lexer + comment mask", |f| f.lex_ns);
-    show("Tokens + positions", |f| f.token_positions_ns);
+    show("Lexer + token positions", |f| f.lex_ns);
+    show("Streaming lex + parse", |f| f.streaming_ns);
     show("Arena setup + finish", |f| {
         f.arena_setup_ns + f.arena_finish_ns
     });
@@ -218,8 +218,6 @@ fn append_timing_history(
 }
 
 fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
-    let mut asm = Assembler::new(opts.clone()).map_err(GazmErrorKind::Misc)?;
-
     match opts.build_type {
         BuildType::Format => {
             let project_path = if let Some(dir) = &opts.assemble_dir {
@@ -251,8 +249,9 @@ fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
             let _target_guard = target_span.enter();
 
             // LSP and explain use the library default and retain the index.
-            asm.opts.skip_lookup = true;
-            asm.assemble()?;
+            let mut batch = opts.clone();
+            batch.configure_batch();
+            let mut asm = Assembler::assemble_once(batch)?;
 
             // Only write outputs if this is of buildtype Build
             if opts.build_type == BuildType::Build {
@@ -262,6 +261,50 @@ fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
     };
 
     Ok(())
+}
+
+type TargetResult = (Opts, Result<(), GazmErrorKind>, String, TimingReport);
+
+fn run_target(opts: Opts) -> TargetResult {
+    let (ret, output, timing) = messages::capture(|| do_build(&opts));
+    (opts, ret, output, timing)
+}
+
+// A scheduling hint only. The assembler resolves paths and reports errors.
+fn root_size(opts: &Opts) -> u64 {
+    let Ok(file) = opts.expand_path(&opts.project_file) else {
+        return 0;
+    };
+    let path = match &opts.assemble_dir {
+        Some(dir) => dir.join(file),
+        None => file,
+    };
+    path.metadata().map_or(0, |meta| meta.len())
+}
+
+fn run_targets(opts: Vec<Opts>) -> Vec<TargetResult> {
+    use rayon::prelude::*;
+
+    if opts.len() < 2 || !matches!(opts[0].build_type, BuildType::Build | BuildType::Check) {
+        return opts.into_iter().map(run_target).collect();
+    }
+
+    // Targets, included files and metadata jobs share the same worker budget.
+    let workers = rayon::current_num_threads();
+    if workers == 1 || opts.len() <= workers {
+        return opts.into_par_iter().map(run_target).collect();
+    }
+
+    // When some targets must wait, give large roots a head start. Restore
+    // configuration order before printing diagnostics and writing timings.
+    let mut jobs: Vec<_> = opts.into_iter().enumerate().collect();
+    jobs.sort_by_cached_key(|(_, opts)| std::cmp::Reverse(root_size(opts)));
+    let mut results: Vec<_> = jobs
+        .into_par_iter()
+        .map(|(index, opts)| (index, run_target(opts)))
+        .collect();
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -321,40 +364,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let started = std::time::Instant::now();
-    let results = if opts.len() > 1
-        && opts
-            .first()
-            .is_some_and(|o| matches!(o.build_type, BuildType::Build | BuildType::Check))
-    {
-        std::thread::scope(|scope| {
-            // Start all targets first, then join in configuration order so
-            // diagnostics and timing rows stay ordered.
-            let mut handles = Vec::with_capacity(opts.len());
-            for opts in opts {
-                handles.push(scope.spawn(move || {
-                    let (ret, output, timing) = messages::capture(|| do_build(&opts));
-                    (opts, ret, output, timing)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("target build thread panicked"))
-                .collect::<Vec<_>>()
-        })
-    } else {
-        opts.into_iter()
-            .map(|opts| {
-                let (ret, output, timing) = messages::capture(|| do_build(&opts));
-                (opts, ret, output, timing)
-            })
-            .collect()
-    };
+    let results = run_targets(opts);
 
     let mut failed = false;
     let mut timing_rows = Vec::new();
     for (opts, ret, output, timing) in results {
         eprint!("{output}");
-        timing_rows.push((opts.clone(), timing));
         match ret {
             Err(GazmErrorKind::Diagnostics(diagnostics)) => {
                 failed = true;
@@ -382,6 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             Ok(..) => {}
         }
+        timing_rows.push((opts, timing));
     }
 
     print_timing_report(&timing_rows);

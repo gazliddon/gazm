@@ -1,7 +1,11 @@
 #![forbid(unused_imports)]
 use std::path::Path;
 
-use super::{binary::BinaryError, plan::PlanEntry, Assembler};
+use super::{
+    binary::BinaryError,
+    plan::{AssemblyPlan, PlanEntry},
+    Assembler,
+};
 
 use crate::frontend::{AstNodeKind, AstNodeKindDiscriminants};
 use crate::{
@@ -17,25 +21,29 @@ pub struct Compiler<'a> {
     tree: &'a Ast,
 }
 
-/// Replay the walk plan produced by the sizer: emit the bytes for each
-/// statement in order. The plan already carries the resolved scope, the
-/// final node kind (fixups applied at plan-build time) and the computed PC,
-/// so this pass holds no layout state of its own — it just checks the binary
-/// write address matches the planned PC, applies any loop-index bindings, and
-/// emits.
-pub fn compile(asm: &mut Assembler, tree: &Ast, plan: &[PlanEntry]) -> GResult<()> {
-    let mut compiler = Compiler { tree };
-    for entry in plan {
-        compiler.compile_entry(asm, entry)?;
+/// Replay the sized statements, checking the logical PC before each write.
+/// Each visit uses the original AST kind unless sizing recorded a fixup.
+pub fn compile(asm: &mut Assembler, tree: &Ast, plan: &AssemblyPlan) -> GResult<()> {
+    let compiler = Compiler { tree };
+    for (entry, fixup) in plan.iter() {
+        compiler.compile_entry(asm, entry, fixup)?;
     }
     Ok(())
 }
 
 impl<'a> Compiler<'a> {
-    fn compile_entry(&mut self, asm: &mut Assembler, entry: &PlanEntry) -> GResult<()> {
+    fn compile_entry(
+        &self,
+        asm: &mut Assembler,
+        entry: &PlanEntry,
+        fixup: Option<&AstNodeKind>,
+    ) -> GResult<()> {
         use AstNodeKind::*;
 
         let node_id = entry.node_id;
+        let node = self.get_node(node_id);
+        let value = node.value();
+        let kind = fixup.unwrap_or(&value.item);
         let current_scope_id = entry.scope_id;
 
         // Internal invariant: the layout the sizer computed must agree with
@@ -56,32 +64,31 @@ impl<'a> Compiler<'a> {
             asm.get_symbols_mut()
                 .set_value_for_id(*symbol_id, *value)
                 .map_err(|e| -> crate::error::GazmErrorKind {
-                    let node = self.get_node(node_id);
                     asm.make_user_error(format!("repeat: {e}"), node, true)
                         .into()
                 })?;
         }
 
         let mut pc = entry.pc;
-        let mut do_source_mapping = true;
+        let mut do_source_mapping = !asm.opts.skip_source_map;
 
         // Real instructions are OpCode; data directives, labels, comments
         // and whole-file includes are Command. The metadata reader builds
         // its instruction-boundary index from OpCode mappings only, so
         // mis-tagging directives here would pollute it.
-        let item_type = match &entry.kind {
+        let item_type = match kind {
             TargetSpecific(_) => ItemType::OpCode,
             _ => ItemType::Command,
         };
 
-        match &entry.kind {
+        match kind {
             MacroCallProcessed { .. } => {
                 // Re-evaluate the macro arguments now that the whole layout
                 // is known; parameters whose arguments reference forward
                 // labels could not be evaluated at size time. The body
                 // statements are separate plan entries that follow.
                 do_source_mapping = false;
-                let node = self.get_node(node_id);
+
                 let ret = asm.eval_macro_args(current_scope_id, node);
 
                 if !ret {
@@ -96,7 +103,9 @@ impl<'a> Compiler<'a> {
             GrabMem => self.grab_mem(asm, node_id, current_scope_id)?,
 
             WriteBin(file_name) => {
-                self.add_binary_to_write(asm, node_id, file_name, current_scope_id)?;
+                crate::messages::phase("rom_extract", || {
+                    self.add_binary_to_write(asm, node_id, file_name, current_scope_id)
+                })?;
             }
 
             IncBinRef(file_name) => {
@@ -130,27 +139,19 @@ impl<'a> Compiler<'a> {
             TokenizedFile(..) | Block => (),
 
             EmitWords(..) => {
-                let node = self.get_node(node_id);
-
                 for n in node.children() {
                     let x = asm.eval_node(n, current_scope_id)?;
                     let e = asm.get_binary_mut().write_word_check_size(x);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             EmitBytes(..) => {
-                let node = self.get_node(node_id);
                 for n in node.children() {
                     let x = asm.eval_node(n, current_scope_id)?;
                     let e = asm.get_binary_mut().write_byte_check_size(x);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             LiteralBytes(bytes) => {
@@ -158,8 +159,6 @@ impl<'a> Compiler<'a> {
                     let result = asm.get_binary_mut().write_byte(byte);
                     self.binary_error_map(asm, node_id, result)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             EmitString(text) => {
@@ -167,59 +166,42 @@ impl<'a> Compiler<'a> {
                     let e = asm.get_binary_mut().write_byte(*c);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             EmitLongs(..) => {
-                let node = self.get_node(node_id);
                 for n in node.children() {
                     let x = asm.eval_node(n, current_scope_id)?;
                     let e = asm.get_binary_mut().write_long_check_size(x);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             EmitQuads(..) => {
-                let node = self.get_node(node_id);
                 for n in node.children() {
                     let x = asm.eval_node(n, current_scope_id)?;
                     let e = asm.get_binary_mut().write_quad_check_size(x);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             ZeroWords => {
-                let node = self.get_node(node_id);
                 let (words, _) = asm.eval_first_arg(node, current_scope_id)?;
                 for _ in 0..words {
                     let e = asm.get_binary_mut().write_word(0);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             Fill => {
-                let node = self.get_node(node_id);
                 let (size, byte) = asm.eval_two_args(node, current_scope_id)?;
 
                 for _ in 0..size {
                     let e = asm.get_binary_mut().write_ubyte_check_size(byte);
                     self.binary_error_map(asm, node_id, e)?;
                 }
-
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             DcbFill(size) => {
-                let node = self.get_node(node_id);
                 let (count, value) = asm.eval_two_args(node, current_scope_id)?;
                 for _ in 0..count {
                     let e = match size {
@@ -229,19 +211,14 @@ impl<'a> Compiler<'a> {
                     };
                     self.binary_error_map(asm, node_id, e)?;
                 }
-                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
-                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
             Exec => {
-                let node = self.get_node(node_id);
                 let (exec_addr, _) = asm.eval_first_arg(node, current_scope_id)?;
                 asm.asm_out.exec_addr = Some(exec_addr as usize);
             }
 
             TargetSpecific(node_kind) => {
-                let node = self.get_node(node_id);
-
                 asm.compile_node(node, node_kind.clone(), current_scope_id)?;
             }
 
@@ -249,12 +226,12 @@ impl<'a> Compiler<'a> {
             | MacroCall(..) | Import => (),
 
             _ => {
-                panic!("Can't compile {:?}", entry.kind);
+                panic!("Can't compile {:?}", kind);
             }
         }
 
         if do_source_mapping {
-            self.add_source_mapping(asm, node_id, pc, item_type);
+            asm.add_source_mapping(&value.pos, pc, item_type);
         }
         Ok(())
     }
@@ -286,8 +263,8 @@ impl<'a> Compiler<'a> {
         e.map_err(|e| self.binary_error(asm, id, e))
     }
 
-    /// Adds a mapping of this source file fragment to a physicl and logical range of memory
-    /// ( physical range, logical_range )
+    /// Add an explicit physical and logical range. Normal statements are mapped
+    /// once at the end of `compile_entry`, after the write address has advanced.
     pub fn add_mapping(
         &self,
         asm: &mut Assembler,
@@ -450,11 +427,6 @@ impl<'a> Compiler<'a> {
             self.binary_error_map(asm, id, ret)?;
         }
         Ok(())
-    }
-
-    fn add_source_mapping(&self, asm: &mut Assembler, id: AstNodeId, addr: usize, kind: ItemType) {
-        let node = self.get_node(id);
-        asm.add_source_mapping(&node.value().pos, addr, kind);
     }
 }
 

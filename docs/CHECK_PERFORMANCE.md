@@ -94,3 +94,397 @@ allocator retention, exercise large-to-small project changes, and test
 resource limits, idle shutdown, restart and diagnostic parity. The eviction
 logic and measurements belong to the prototype only. No worker code is in
 the release tree.
+
+## Literal folding experiment
+
+A separate release experiment on the M5 Max used the Stargate main target
+after the source map and label resolution changes. A temporary trace matched
+top-level evaluator calls by AST node ID across sizing and emission. Repeated
+visits to the same node count separately. Of 6,115 sizing calls and 11,370
+emission calls, 3,441 paired across passes (3,217 distinct nodes).
+
+| Paired operand | Calls |
+| --- | ---: |
+| Label | 3,296 |
+| Arithmetic containing a label or the program counter | 143 |
+| Single integer literal | 2 |
+| Literal-only arithmetic | 0 |
+
+The prototype folded integer literal arithmetic and unary minus during parsing.
+The uninstrumented comparison alternated release binaries with 18 Rayon
+threads. The first two rows sum the timed assembly stages for each sample
+before taking the median (84 samples per variant). The CLI medians cover
+64 fresh processes per variant, including both targets.
+
+| Median milliseconds | Original | Folding |
+| --- | ---: | ---: |
+| Cold assembly stages | 5.075 | 5.101 |
+| Cached assembly stages | 2.901 | 2.917 |
+| CLI check | 11.09 | 11.13 |
+| CLI build | 13.12 | 13.19 |
+
+Neither folding nor a separate fast path for numbers and resolved label IDs
+gave a repeatable improvement. Both prototypes were removed. A cache keyed
+only by node ID would also risk stale loop indices, macro arguments, forward
+references and PC-relative values. Revisit folding if a workload repeatedly
+evaluates substantial literal-only expressions.
+
+## CLI setup and worker startup
+
+On the M5 Max, a temporary instrumented release build measured both
+Stargate targets with an 18-thread Rayon pool. The Python harness launched
+a new process from the fixture directory with captured output. Across 80
+checks, the median interval before Rust entered main was 3.15 ms. This
+includes launcher overhead. Changing how the harness spawned the process
+reduced it to 2.00 ms. The interval from the last marker in main until the
+parent regained control was 0.79 ms. Clap took 0.10 ms, config and option
+loading took 0.24 ms, and target dispatch took 0.03 ms.
+
+The original first build immediately reset its new assembler. On the main
+target, constructing it took 0.34 ms including 0.29 ms reading references.
+Resetting took another 0.23 ms including 0.20 ms rereading those files.
+The sound target runs concurrently. These intervals overlap across targets.
+
+For the 23-file include batch, 35 fresh checks per mode with
+`frontend-profile` measured a median 170 µs before the first job started
+with lazy Rayon initialisation. Starting the pool on the coordinator while
+targets loaded reduced this to 22 µs. Starting an extra thread during
+config loading yielded 23 µs and added overhead to small single-file
+projects. Single-target commands keep lazy initialisation.
+
+The following medians use uninstrumented release builds, with 96 fresh
+invocations per command and variant in shuffled order. Each build wrote
+both metadata bundles and all 13 ROMs, verified outside the timed region.
+
+| Variant | Check (ms) | Build (ms) |
+| --- | ---: | ---: |
+| Original | 11.213 | 13.131 |
+| Single initialisation and fewer copies | 11.092 | 12.968 |
+| Plus coordinator pool startup | 10.921 | 12.848 |
+
+## Scheduling uneven include batches
+
+The main source determines which files are ready together. Forcing every
+oversubscribed batch into a largest-first queue slowed Stargate on the
+18-worker M5 Max. Its three largest includes already appear among the first
+18 files. The adaptive policy keeps the regular Rayon iterator for this case.
+
+To exercise the other case, a synthetic 6809 root included 36 files.
+Each repeated a pair of immediate instructions (`lda #5` and `adda #3`).
+The first 33 files repeated the pair 45 times and the last three repeated
+it 3,200 times. Median release CLI check times in milliseconds, with
+alternating versions and 64 measured Stargate or 40 synthetic runs each:
+
+| Fixture | Workers | Original | Adaptive |
+| --- | ---: | ---: | ---: |
+| Stargate | 18 | 11.31 | 11.27 |
+| Uneven | 18 | 8.80 | 8.32 |
+| Uneven | 6 | 8.46 | 7.90 |
+| Uneven | 4 | 8.61 | 8.04 |
+
+In separate profiled runs with 18 workers, all three large synthetic files
+had started by 0.23 ms into the batch, down from 0.78 ms. Byte length is
+only a proxy for parsing cost. The queue affects dispatch, and cannot
+guarantee exact start or completion order.
+
+## Startup, cleanup and assembly tree attachment
+
+After adaptive scheduling, 80 fresh release checks of both Stargate targets
+on the M5 Max (18 Rayon workers) measured median intervals of 0.10 ms for
+Clap, 0.25 ms for configuration, 0.02 ms for dispatch, 0.28 ms for reference
+reads on the main target and 0.31 ms for dropping its assembler. The last
+marker in main preceded the parent regaining control by 0.75 ms. The Python
+launcher took 3.14 ms to reach main when setting the working directory per
+child. Starting in the fixture directory with close_fds=False reduced that
+interval to 1.95 ms. Compare only runs with the same launch method.
+
+The assembly view shares parsed payloads. During dependency discovery we
+count nodes once per reachable file to reserve space for links and slots.
+Repeated includes can grow those arrays. Checking the 32-bit ID range once
+per file lets the attachment loop shift one-based links directly.
+
+Across 80 fresh checks per variant with timing enabled, median AST conversion
+fell from 209 to 54 µs. A separate intermediate build with reservation alone
+took 159 µs. With timing disabled and the second launcher, 500 shuffled
+checks per variant gave median wall times of 9.65 and 9.61 ms. Shorter runs
+varied in direction, so the end-to-end gain is inconclusive.
+
+## Tempest 2000
+
+See [local validation](PROJECT_STATUS.md#tempest-2000-local-validation) for
+the 12-target fixture. On the M5 Max with 18 Rayon workers, 100 shuffled
+fresh processes per command and variant after warmup gave these
+median times in milliseconds. The baseline used Gazm 314a5fb and crates
+e8827a9. The current build included working changes in both repositories.
+Both used the release profile, the same input files and normal filesystem
+caching. Fixture preparation and ROM comparisons were outside the timer.
+
+| Project | Baseline check | Current check | Baseline build | Current build |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 29.435 | 22.573 | 29.919 | 22.856 |
+| Stargate | 11.988 | 9.774 | 13.679 | 11.599 |
+
+T2K writes separate section and GPU binaries without metadata. Stargate
+writes 13 ROMs and two metadata bundles. Compare revisions within a row.
+
+### 68000 operand parsing and opcode lookup
+
+On the same 12-target fixture, the immediate baseline is the working release
+build before changing the 68000 backend. Both binaries used 18 Rayon workers.
+The validator ran 100 shuffled checks and builds per version after five
+warmups. Separate timing runs measured the main target's frontend (40 runs)
+and the root file alone with `frontend-profile` (30 runs).
+
+| Median (ms) | Before | After |
+| --- | ---: | ---: |
+| Root parser, instrumented | 9.93 | 4.90 |
+| Main target load, lex and parse | 15.36 | 9.51 |
+| All targets check | 22.55 | 16.76 |
+| All targets build | 22.88 | 16.99 |
+
+The root is a single 19,031-line file, so other workers cannot share its
+parse. Recognising registers before building expressions, borrowing token
+text and candidate rows, and selecting aliases from already parsed operands
+reduced root node insertions from 61,851 to 45,992 and name interning calls
+from 24,396 to 10,146. These counts include speculative work. Both builds
+passed the same byte comparisons described above.
+
+### Token positions in source order
+
+Logos returns spans in byte order. The lexer now walks the existing line
+ranges once, using the token start to handle multiline tokens, and writes
+retained tokens directly into the parser's vector. Random position queries
+still use the source library's indexed lookup. In frontend profiles,
+`lex_ns` now includes token positions. The legacy `token_positions_ns`
+field stays zero. Sum the two fields when comparing across versions.
+
+For the 91,351 tokens in the T2K root, 30 profiled runs per variant gave
+median combined lexer and position times of 2.84 ms originally, 1.93 ms
+with a forward line cursor, and 1.44 ms with direct token construction.
+Root parsing stayed near 4.9 ms.
+
+With the 68000 improvements already present on both sides, 100 shuffled
+fresh release processes per version and command on the M5 Max with 18
+Rayon workers gave these median wall times in milliseconds.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 16.63 | 15.08 | 16.84 | 15.39 |
+| Stargate | 9.86 | 9.95 | 11.79 | 11.82 |
+
+Stargate's smaller files run concurrently. The small differences in its
+wall times were within run-to-run variation.
+
+### Shared target workers
+
+Multi-target assembly now shares Rayon's worker limit with file parsing.
+The earlier coordinator startup measurements above describe the preceding
+thread-per-target implementation. With 18 Rayon workers on the M5 Max, 100
+shuffled fresh release processes per command and version gave these median
+wall times in milliseconds.
+
+| Project | Check before | Check pooled | Build before | Build pooled |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 14.982 | 15.242 | 15.347 | 15.450 |
+| Stargate | 9.675 | 9.665 | 11.494 | 11.486 |
+
+The benefit is bounded concurrency. The earlier T2K build launched 12
+additional target threads regardless of the Rayon setting. With four
+workers, a scheduling experiment measured 16.78 ms for a pooled T2K check
+in configuration order and 15.09 ms when prioritising large roots. With
+one worker, assembly now runs serially across targets as well as files.
+
+### Parallel statements within a file
+
+Compared with the pooled release build using the same main-first T2K
+configuration, 100 shuffled fresh invocations per command and version on
+the M5 Max gave these median wall times in ms. Rayon selected 18 workers
+with no worker-count override. Neither build used the disk AST cache.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 15.610 | 12.483 | 15.755 | 12.597 |
+| Stargate | 10.062 | 10.038 | 11.685 | 11.759 |
+
+T2K's 91,351-token main file benefits from splitting. Stargate's largest
+file has 9,066 tokens, so it still uses only file-level parallelism. Its
+wall-time differences were within the observed variation.
+
+For T2K, 4,096 and 8,192 token batch budgets produced similar frontend
+times. The 16,384 budget left fewer useful jobs. Gazm uses 8,192 tokens
+per job with at least two jobs. A separate profiled run of the main
+target measured 1.58 ms for root batch parsing including partitioning
+and local arena completion, plus 0.42 ms to assemble the ordered tree.
+Batch arenas briefly coexist with the final tree. Errors or a multiline
+statement crossing a cut can cost an extra parse. Use `--no-async` for
+serial comparisons.
+
+### Semantic traversal and 68000 extension words
+
+The definition walk now collects work for the later symbol and macro passes.
+The 68000 emitter stores up to four extension words inline per instruction.
+Compared with the parallel statement parser alone, 100 shuffled fresh release
+invocations per command and version on the M5 Max gave these median wall
+times in ms. Rayon chose the worker count. The disk AST cache was off.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 12.083 | 11.624 | 12.232 | 11.796 |
+| Stargate | 9.917 | 9.765 | 11.741 | 11.726 |
+
+Stargate build times were effectively unchanged. Both builds matched all
+13 Stargate ROMs and the 117,210 available T2K reference bytes. The T2K
+archive still lacks 5,808 bytes of graphics inputs.
+
+### Parallel lexing of large sources
+
+Compared with the semantic traversal and extension word changes above,
+100 shuffled fresh release processes per command and version on the M5 Max
+gave the following median wall times in ms. Rayon selected the worker count.
+The disk AST cache was off. Both versions matched all 13 Stargate ROMs and
+117,210 T2K reference bytes, excluding the two missing graphics inputs.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 11.365 | 10.739 | 11.508 | 10.932 |
+| Stargate | 9.493 | 9.475 | 11.268 | 11.291 |
+
+In 30 separate profiled checks of the T2K main target alone, median lexing
+time fell from 1.410 to 0.909 ms including masking, positions and joining
+the token vectors. The partial vectors and final buffer briefly coexist.
+16 and 32 KiB job budgets gave similar wall times. Gazm uses 32 KiB and
+keeps files smaller than 128 KiB serial within their file worker to avoid
+extra scheduling and copying on projects like Stargate. A serial retry
+for a possible split token adds work, included in the reported lexer time.
+
+### Source indexing and lazy hashes
+
+On the M5 Max, 30 profiled fresh checks of T2K's main target alone reduced
+median source construction time from 0.602 to 0.211 ms. This excludes
+reading and UTF-8 validation. In a separate in-memory measurement on the
+same file, copying took 6 µs, eager hashing 320 µs and line indexing 182 µs.
+The new line index uses memchr and took about 100 µs in isolation.
+
+The sibling grl-sources crate computes the source digest on first access.
+Editor operations that compare hashes still pay for the first read of each
+snapshot. The optional disk AST cache uses its own unchanged XXH3 key.
+
+For the full projects, 100 shuffled fresh release invocations per command
+and version gave these median wall times in ms with the default Rayon pool
+and disk AST cache disabled. Compare the paired runs within this table.
+The baseline includes parallel lexing. Stargate differences were small
+relative to run-to-run variation.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 11.094 | 10.810 | 11.332 | 11.018 |
+| Stargate | 9.710 | 9.727 | 11.513 | 11.544 |
+
+### Streaming tokens into the statement parser
+
+Compared with the lazy-hash release above, 100 shuffled fresh processes per
+command and version on the M5 Max gave the following median wall times in
+ms. Rayon selected the worker count and the disk AST cache was off.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 10.531 | 9.999 | 10.773 | 10.217 |
+| Stargate | 9.908 | 9.907 | 11.768 | 11.818 |
+
+T2K check is close to 10 ms and varies across runs. Stargate files are
+below the streaming threshold. Both builds matched all 13 Stargate ROMs
+and the 117,210 available T2K reference bytes.
+
+In 30 separate profiled checks of the T2K main target, median file time
+fell from 3.293 to 2.547 ms. The previous lexer and parser medians were
+0.887 and 1.519 ms. The combined stage took 1.503 ms. The new
+`streaming_ns` field counts wall time for streaming attempts, including
+discarded work. Separate lexer and parser times cover the conventional
+path and any retry. The final tree merge remains in `arena_finish_ns`.
+Both versions reported 91,351 tokens, 45,992 node additions and 10,146
+intern calls. A separate equality check matched the complete 45,993-node
+tree including its root against serial parsing.
+
+### ROM and metadata output timings
+
+Use `gazm -v build` or inspect `phases_ms` in the JSON lines produced by
+`gazm build --timings <file>`. The following are medians in ms from 100
+fresh release processes per configuration on the M5 Max, with the default
+Rayon pool, existing output directories and the AST disk cache off.
+
+| Main target | Stargate | T2K |
+| --- | ---: | ---: |
+| Compile including emission | 1.955 | 1.799 |
+| Emission within compile | 1.104 | 0.885 |
+| ROM extraction within emission | 0.007 | 0.005 |
+| Writing files total | 1.657 | 0.161 |
+| ROM output including preparation | 0.735 | 0.161 |
+| Checksums | 0.049 | — |
+| Parallel metadata encoding | 0.548 | — |
+| Bundle concatenation | 0.109 | — |
+| Metadata file write | 0.191 | — |
+
+Stargate's 12 main ROMs took 0.039 ms for directory setup, 0.005 ms
+to prepare write jobs and 0.679 ms for the parallel write batch including
+scheduling. The write timings cover filesystem calls without an explicit
+sync to durable storage. The sound target wrote its ROM and metadata in
+0.318 ms total and ran concurrently with the main target.
+
+The target header took 0.004 ms to construct. Within `metadata_encode`,
+one job took 0.050 ms to snapshot the map, 0.169 ms to serialize it and
+0.227 ms to encode its header and copy the payload into the envelope.
+The other took 0.479 ms to serialize symbols and 0.045 ms to wrap them.
+The measured symbol work took longer in all 100 samples. These jobs
+overlap. Use the enclosing duration for wall time. The workers return
+durations to the target thread because the report is thread-local.
+
+To estimate source map generation without timing each instruction, compare
+emission with metadata enabled and omitted from the same build configuration.
+The Stargate main target measured 1.104 versus 0.887 ms, a difference of
+0.217 ms. This is separate from the snapshot and serialization costs.
+Reference loading took 0.220 ms before compilation. Byte comparisons happen
+inside emission on both check and build. Checks with and without configured
+ROM references measured 0.886 and 0.903 ms for emission, so the comparison
+cost was too small to resolve here.
+
+Separate fresh-process trials without timing output gave median check/build
+times of 9.444/11.218 ms for Stargate and 10.083/10.229 ms for T2K. The
+preceding release measured 9.424/11.244 and 10.060/10.254 ms respectively.
+Each pair used 100 shuffled runs per command and version.
+
+### Overlapping ROM writes with direct metadata encoding
+
+On the M5 Max with the default Rayon pool, 80 shuffled fresh release
+builds per variant gave these Stargate medians in ms. The writing column
+comes from separate runs with timings enabled and covers the main target.
+
+| Variant | CLI build | Writing |
+| --- | ---: | ---: |
+| Previous release build | 11.455 | 1.589 |
+| Direct encoding alone | 11.125 | 1.285 |
+| Overlap with borrowed parallel ROM writes | 11.496 | 1.388 |
+| Direct encoding and overlap with parallel ROM writes | 10.870 | 1.045 |
+| Direct encoding and overlap with one ROM writer per target | 10.790 | 0.731 |
+
+The final writer serializes directly into each envelope, fills in lengths,
+then appends the symbol envelope to the source buffer. Median bundle assembly
+fell from 0.107 to 0.021 ms. ROMs are borrowed directly, so the old
+`rom_prepare` phase for cloning buffers is gone. `write_roms` combines
+directory setup and write time. It overlaps `metadata_encode` and
+`metadata_bundle`. Use `writing_ms` for the elapsed output stage.
+
+A separate comparison of 100 shuffled invocations per command and release
+gave the following wall times. The disk AST cache was disabled.
+
+| Project | Check before | Check after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| Stargate | 9.800 | 9.927 | 11.643 | 10.922 |
+| T2K | 10.161 | 10.305 | 10.414 | 10.518 |
+
+T2K uses ROM-only targets. Two trials with sequential writes on every
+target increased its build median by 0.066 and 0.097 ms. The final version
+retains parallel writes for distinct ROM-only destinations. The small
+change in T2K build time in the table was comparable to the change in
+check time, which bypasses the writer. All 13 Stargate ROMs, 13,290
+instruction boundaries, 4,296 scoped symbol names and values, and 117,210
+available T2K bytes matched the baseline or reference.

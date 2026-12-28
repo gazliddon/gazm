@@ -9,6 +9,11 @@ includes share syntax while keeping their own scopes and edits. The parser
 emits postfix expressions, and sizing produces a plan that the binary writer
 can replay. Indexed scope searches and interned labels reduce repeated work.
 
+Checks and builds without metadata skip the address-to-source map. Data
+directives now produce one mapping per emission, fixing reversed logical
+and physical addresses in debugger lookups after `put`. Rebuild existing
+metadata bundles to pick up the correction.
+
 Multi-target checks and builds now start all targets before waiting for
 results. Diagnostics and timing rows stay in configuration order. Give
 concurrent targets distinct output paths.
@@ -52,10 +57,17 @@ SC1 blitter library. List the built-in machines with `gazm new --list`.
 ## Upgrading
 
 Existing CLI projects can leave the disk cache disabled. For Rust consumers,
-review explicit `Opts` initialisers for the new `launch_dir`, `skip_lookup`
-and `ast_cache` fields. The library still builds the editor index by default.
+review explicit `Opts` initialisers for the new `launch_dir`, `skip_lookup`,
+`skip_source_map` and `ast_cache` fields. The library still builds the editor index by default.
 Code that worked directly with the previous tree representation should use
 the indexed AST API. Source builds need the matching sibling crates.
+
+Rust callers using the sizing pass directly now receive an `AssemblyPlan`.
+Pass it by reference to `compile` with the same AST. Use `plan.entries()` to
+inspect the statements or `plan.iter()` for each entry and its optional
+replacement kind. When the replacement is absent, read the original kind
+from the AST using `entry.node_id`. This replaces `PlanEntry::kind`. Loop
+bindings now use `ThinVec`.
 
 The persistent check worker remains an experiment. This release proposal
 does not install a background process or add a server command.

@@ -79,6 +79,7 @@ pub struct Opts {
     pub ast_file: Option<PathBuf>,
 
     pub ignore_relative_offset_errors: bool,
+    pub allow_undocumented: bool,
     /// 68000 backend: reproduce MadMac's code-gen restrictions (8-bit
     /// branches error instead of auto-extending, `.w` absolutes must fit
     /// signed 16 bits, zero-displacement branches are illegal). Clear to
@@ -91,6 +92,9 @@ pub struct Opts {
     /// Skip the editor's reference and definition index for batch builds.
     #[serde(skip)]
     pub skip_lookup: bool,
+    /// Skip address-to-source records when the caller only needs validation or bytes.
+    #[serde(skip)]
+    pub skip_source_map: bool,
     /// Opt in to the project-local parsed file cache.
     #[serde(skip)]
     pub ast_cache: bool,
@@ -121,6 +125,14 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// Apply after selecting the CLI target. Library checks (including the
+    /// debugger and agent tools) can still inspect both indexes by default.
+    pub fn configure_batch(&mut self) {
+        self.skip_lookup = true;
+        self.skip_source_map = self.build_type == BuildType::Check
+            || matches!(self.metadata, None | Some(Metadata::Derived(false)));
+    }
+
     pub fn update_vars(&mut self) {
         self.vars
             .set_var("PROJECT_FILE", &self.project_file.to_string_lossy());
@@ -146,6 +158,7 @@ impl Default for Opts {
             launch_dir: None,
             assemble_dir: Default::default(),
             ignore_relative_offset_errors: false,
+            allow_undocumented: false,
             madmac_compat: false,
             metadata: None,
             deps_file: Default::default(),
@@ -158,6 +171,7 @@ impl Default for Opts {
             target_name: Default::default(),
             no_async: false,
             skip_lookup: false,
+            skip_source_map: false,
             ast_cache: false,
             verbose_errors: false,
             error_mismatches: false,

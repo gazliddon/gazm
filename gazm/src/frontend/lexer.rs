@@ -357,23 +357,18 @@ pub fn to_tokens_no_comment(source_file: &grl_sources::SourceFile) -> Vec<Token<
 pub fn to_tokens_no_comment_with_errors(
     source_file: &grl_sources::SourceFile,
 ) -> (Vec<Token<'_>>, Vec<LexError>) {
-    use TokenKind::*;
-    let not_comment = |k: &TokenKind| k != &DocComment && k != &Comment && k != &Error;
-    #[cfg(feature = "frontend-profile")]
-    let started = std::time::Instant::now();
-    let (ret, errors) = to_tokens_kinds(source_file);
-    #[cfg(feature = "frontend-profile")]
-    super::profile::record(|p| p.lex_ns = super::profile::elapsed(started));
-    #[cfg(feature = "frontend-profile")]
-    let started = std::time::Instant::now();
-    let tokens = ret
-        .into_iter()
-        .filter(|(tk, _)| not_comment(tk))
-        .map(|(tk, r)| Token::new(tk, ParseText::new(source_file, r)))
-        .collect();
-    #[cfg(feature = "frontend-profile")]
-    super::profile::record(|p| p.token_positions_ns = super::profile::elapsed(started));
-    (tokens, errors)
+    lex_range(
+        source_file,
+        0..source_file.get_text().line_offsets.len(),
+        parser_token,
+    )
+}
+
+fn parser_token(kind: &TokenKind) -> bool {
+    !matches!(
+        kind,
+        TokenKind::Comment | TokenKind::DocComment | TokenKind::Error
+    )
 }
 
 /// MadMac treats a line whose first character is `*` as a comment
@@ -400,24 +395,6 @@ fn mask_madmac_comment_lines(text: &str) -> std::borrow::Cow<'_, str> {
     masked.into()
 }
 
-fn to_tokens_kinds(
-    source_file: &grl_sources::SourceFile,
-) -> (Vec<(TokenKind, std::ops::Range<usize>)>, Vec<LexError>) {
-    let mut errors = Vec::new();
-    let masked = mask_madmac_comment_lines(&source_file.get_text().source);
-    let tokens = TokenKind::lexer(&masked)
-        .spanned()
-        .map(|(tok_res, pos)| match tok_res {
-            Ok(kind) => (kind, pos),
-            Err(error) => {
-                errors.push(error);
-                (TokenKind::Error, pos)
-            }
-        })
-        .collect();
-    (tokens, errors)
-}
-
 /// Converts a source file into a vector of tokens.
 ///
 /// # Arguments
@@ -439,21 +416,235 @@ pub fn to_tokens_filter<P>(source_file: &grl_sources::SourceFile, predicate: P) 
 where
     P: Fn(&TokenKind) -> bool,
 {
-    let (ret, _) = to_tokens_kinds(source_file);
+    lex_range(
+        source_file,
+        0..source_file.get_text().line_offsets.len(),
+        predicate,
+    )
+    .0
+}
 
-    ret.into_iter()
-        .filter(|(tk, _)| predicate(tk))
-        .map(|(tk, r)| {
-            let pt = ParseText::new(source_file, r);
-            let t: Token = Token::new(tk, pt);
-            t
+// Keep small files on their existing worker. The parts and the final token
+// buffer briefly coexist, so only split files large enough to amortise the copy.
+pub(super) const MIN_PARALLEL_BYTES: usize = 128 * 1024;
+const BYTES_PER_JOB: usize = 32 * 1024;
+
+pub(super) fn lex_for_parser(
+    source: &grl_sources::SourceFile,
+    parallel: bool,
+) -> (Vec<Token<'_>>, Vec<LexError>) {
+    let text = source.get_text();
+    if !parallel || text.source.len() < MIN_PARALLEL_BYTES {
+        return to_tokens_no_comment_with_errors(source);
+    }
+
+    let count = (text.source.len() / BYTES_PER_JOB)
+        .min(text.line_offsets.len())
+        .min(rayon::current_num_threads());
+    if count >= 2 {
+        if let Some(tokens) = lex_parts(source, count) {
+            return (tokens, Vec::new());
+        }
+    }
+    to_tokens_no_comment_with_errors(source)
+}
+
+fn lex_parts(source: &grl_sources::SourceFile, count: usize) -> Option<Vec<Token<'_>>> {
+    use rayon::prelude::*;
+    let lines = source.get_text().line_offsets.len();
+    let parts: Option<Vec<_>> = (0..count)
+        .into_par_iter()
+        .map(|i| {
+            let range = i * lines / count..(i + 1) * lines / count;
+            let (tokens, errors) = lex_range(source, range, parser_token);
+            // A newline can split a quoted string or a fenced doc block. Logos
+            // reports an unfinished token as an error, except that a lone single
+            // quote is itself a token. Retry the whole file for either case so
+            // diagnostics and multiline tokens always come from the serial lexer.
+            if !errors.is_empty() || tokens.iter().any(|t| t.kind == TokenKind::Apostrophe) {
+                return None;
+            }
+            Some(tokens)
         })
-        .collect()
+        .collect();
+    let parts = parts?;
+    let mut tokens = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        tokens.extend(part);
+    }
+    Some(tokens)
+}
+
+/// A line-aligned window. Only the lexer borrows the masked text. Tokens
+/// retain positions in the original file and can outlive this window.
+pub(super) struct LexWindow<'a> {
+    source: &'a grl_sources::SourceFile,
+    masked: std::borrow::Cow<'a, str>,
+    lines: Range<usize>,
+    base: usize,
+}
+
+impl<'a> LexWindow<'a> {
+    pub(super) fn new(source: &'a grl_sources::SourceFile, range: Range<usize>) -> Self {
+        let text = source.get_text();
+        let offset = |i: usize| {
+            text.line_offsets
+                .get(i)
+                .map_or(text.source.len(), |r| r.start)
+        };
+        let base = offset(range.start);
+        let masked = mask_madmac_comment_lines(&text.source[base..offset(range.end)]);
+        Self {
+            source,
+            masked,
+            lines: range,
+            base,
+        }
+    }
+
+    // Assembly averages about five tokens per line. Limit the reservation
+    // for files with many short lines or long stretches of comments.
+    pub(super) fn token_hint(&self) -> usize {
+        (self.masked.len() / 3).min(self.lines.len().saturating_mul(5))
+    }
+
+    pub(super) fn parser_tokens<'b>(
+        &'b self,
+        errors: &'b mut Vec<LexError>,
+    ) -> impl Iterator<Item = Token<'a>> + 'b {
+        self.tokens(parser_token, errors)
+    }
+
+    fn tokens<'b>(
+        &'b self,
+        keep: impl Fn(&TokenKind) -> bool + 'b,
+        errors: &'b mut Vec<LexError>,
+    ) -> impl Iterator<Item = Token<'a>> + 'b {
+        let source_file = self.source;
+        let lines = &source_file.get_text().line_offsets;
+        let mut line = self.lines.start;
+        let base = self.base;
+        TokenKind::lexer(&self.masked)
+            .spanned()
+            .filter_map(move |(result, range)| {
+                let kind = result.unwrap_or_else(|error| {
+                    errors.push(LexError::at(
+                        error.span.start + base..error.span.end + base,
+                        error.kind,
+                    ));
+                    TokenKind::Error
+                });
+                if !keep(&kind) {
+                    return None;
+                }
+                let range = range.start + base..range.end + base;
+                // Logos yields ordered byte ranges and skips line endings. Advance
+                // by token start, since comments and doc blocks can span lines.
+                while lines[line].end <= range.start {
+                    line += 1;
+                }
+                debug_assert!(lines[line].contains(&range.start));
+                let col = range.start - lines[line].start;
+                let pos = grl_sources::Position::new(line, col, range, source_file.file_id);
+                Some(Token::new(
+                    kind,
+                    ParseText {
+                        source_file,
+                        pos,
+                        state: Default::default(),
+                    },
+                ))
+            })
+    }
+}
+
+fn lex_range(
+    source_file: &grl_sources::SourceFile,
+    range: Range<usize>,
+    keep: impl Fn(&TokenKind) -> bool,
+) -> (Vec<Token<'_>>, Vec<LexError>) {
+    let mut errors = Vec::new();
+    let window = LexWindow::new(source_file, range);
+    let mut tokens = Vec::with_capacity(window.token_hint());
+    tokens.extend(window.tokens(keep, &mut errors));
+    (tokens, errors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_preserve_tokens_and_global_positions() {
+        let source = crate::frontend::create_source_file(concat!(
+            "*é masked\r\n\r\nfoo \"é\"\n",
+            ";;; doc\n  * 2 ; comment\n\n",
+            "  include 'jaguar.inc'\n  fcb 'A', $ff\nlast"
+        ));
+        let (expected, errors) = to_tokens_no_comment_with_errors(&source);
+        assert!(errors.is_empty());
+        for count in 2..=source.get_text().line_offsets.len() {
+            let tokens = lex_parts(&source, count).unwrap();
+            assert_eq!(tokens.len(), expected.len());
+            for (a, b) in tokens.iter().zip(&expected) {
+                assert_eq!(a.kind, b.kind);
+                assert_eq!(a.extra.pos, b.extra.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn split_multiline_tokens_and_errors_retry_the_whole_file() {
+        for text in [
+            "\"one\ntwo\"",
+            "'one\ntwo'",
+            "```one\ntwo```",
+            "first\n 123bad",
+            "first\n \"unterminated",
+        ] {
+            let padded = format!("{}{text}", " ".repeat(MIN_PARALLEL_BYTES));
+            let source = crate::frontend::create_source_file(&padded);
+            assert!(lex_parts(&source, 2).is_none(), "{text:?}");
+            assert_eq!(
+                lex_for_parser(&source, true),
+                lex_for_parser(&source, false)
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_positions_match_random_access() {
+        let text = concat!(
+            "\r\n*é masked\r\n\n;;; doc\n; comment\r\n",
+            "  foo \"é\" bar\r\n",
+            "```multi\nline``` tail\n",
+            "  123abc \tlast",
+        );
+        let source =
+            grl_sources::SourceFile::new("positions", text, grl_sources::AsmSource::FileId(42));
+        let all = to_tokens_filter(&source, |_| true);
+        let (parsed, errors) = to_tokens_no_comment_with_errors(&source);
+        let ids = to_tokens_filter(&source, |kind| *kind == TokenKind::Identifier);
+        assert_eq!(
+            ids.iter().map(|t| t.extra.get_text()).collect::<Vec<_>>(),
+            ["foo", "bar", "tail", "last"]
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(&text[errors[0].span.clone()], "123abc");
+        assert_eq!(parsed.last().unwrap().extra.get_text(), "last");
+        for token in all.iter().chain(&parsed).chain(&ids) {
+            assert_eq!(token.extra.pos, source.get_position(token.extra.as_range()));
+        }
+    }
+
+    #[test]
+    fn empty_and_skipped_input_need_no_position() {
+        for text in ["", "\n\r\n", "*é", "; comment\n\n*last"] {
+            let source = crate::frontend::create_source_file(text);
+            let (tokens, errors) = to_tokens_no_comment_with_errors(&source);
+            assert!(tokens.is_empty() && errors.is_empty());
+        }
+    }
 
     #[test]
     fn madmac_comments_keep_byte_offsets_and_only_match_column_one() {

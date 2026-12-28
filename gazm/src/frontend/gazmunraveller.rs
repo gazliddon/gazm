@@ -1,25 +1,13 @@
 #![deny(unused_imports)]
 use super::{to_pos, Token, TokenKind};
-use crate::{cpukind::CpuKind, opts::Opts};
+use crate::opts::Opts;
 use grl_sources::{Position, SourceFile};
 use unraveler::Collection;
 
-#[derive(Copy, Clone, Debug)]
-pub struct ParseContext<'a> {
-    pub(crate) inputs: &'a ParseInputs<'a>,
-    pub is_parsing_macro_def: bool,
-    pub cpu_kind: Option<CpuKind>,
-}
+/// Spans borrow one context for the entire file. The selected CPU comes
+/// from the parse options, so splitting a span only copies a reference.
+pub type ParseContext<'a> = &'a ParseInputs<'a>;
 
-impl<'a> std::ops::Deref for ParseContext<'a> {
-    type Target = ParseInputs<'a>;
-    fn deref(&self) -> &Self::Target {
-        self.inputs
-    }
-}
-
-/// Shared by every cursor in one parse. CPU and macro state stay on the
-/// cursor so backtracking automatically restores both.
 #[derive(Debug)]
 pub struct ParseInputs<'a> {
     pub(crate) arena: &'a super::ParseArena,
@@ -28,7 +16,20 @@ pub struct ParseInputs<'a> {
     pub opts: &'a Opts,
 }
 
-impl<'a> ParseContext<'a> {
+impl<'a> ParseInputs<'a> {
+    pub fn new(source_file: &'a SourceFile, opts: &'a Opts, arena: &'a super::ParseArena) -> Self {
+        Self {
+            source_file,
+            opts,
+            arena,
+            names: None,
+        }
+    }
+
+    pub fn span(&'a self, tokens: &'a [Token<'a>]) -> TSpan<'a> {
+        TSpan::from_slice(tokens, self)
+    }
+
     pub(crate) fn intern(&self, text: &str) -> std::sync::Arc<str> {
         match self.names {
             Some(names) => names.intern(text),
@@ -52,14 +53,6 @@ impl<'a> ParseContext<'a> {
         let x = to_pos(input);
         let y = self.source_file.get_span(&x);
         y
-    }
-
-    pub fn set_macro(&mut self, v: bool) {
-        self.is_parsing_macro_def = v
-    }
-
-    pub fn set_cpu_kind(&mut self, v: CpuKind) {
-        self.cpu_kind = Some(v)
     }
 }
 
@@ -86,32 +79,47 @@ pub fn get_start_end_token(input: TSpan) -> Option<(Token, Token)> {
     }
 }
 
-impl<'a> ParseInputs<'a> {
-    pub fn new(source_file: &'a SourceFile, opts: &'a Opts, arena: &'a super::ParseArena) -> Self {
-        Self {
-            source_file,
-            opts,
-            arena,
-            names: None,
-        }
-    }
-
-    pub fn span(&'a self, tokens: &'a [Token<'a>]) -> TSpan<'a> {
-        TSpan::from_slice(
-            tokens,
-            ParseContext {
-                inputs: self,
-                is_parsing_macro_def: false,
-                cpu_kind: Some(self.opts.cpu),
-            },
-        )
-    }
-}
-
 impl unraveler::Item for Token<'_> {
     type Kind = TokenKind;
 
     fn get_kind(&self) -> Self::Kind {
         self.kind
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cpukind::CpuKind,
+        frontend::{create_source_file, get_identifier, get_str, to_tokens_no_comment, ParseArena},
+    };
+
+    #[test]
+    fn span_fits_in_five_machine_words() {
+        // Document slice, offset, length and one reference to shared inputs.
+        assert!(std::mem::size_of::<TSpan>() <= 5 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn split_preserves_file_and_target() {
+        let opts = Opts {
+            cpu: CpuKind::Cpu6800,
+            ..Opts::default()
+        };
+        let source = create_source_file("ldaa 42");
+        let tokens = to_tokens_no_comment(&source);
+        let arena = ParseArena::default();
+        let inputs = ParseInputs::new(&source, &opts, &arena);
+        let (rest, opcode) = inputs.span(&tokens).split(1).unwrap();
+
+        for span in [opcode, rest] {
+            assert!(std::ptr::eq(*span.extra(), &inputs));
+        }
+        assert_eq!(
+            get_identifier(opcode).unwrap().1,
+            TokenKind::CpuOpcode(CpuKind::Cpu6800)
+        );
+        assert_eq!(get_str(&rest), "42");
     }
 }

@@ -1,6 +1,6 @@
 #![forbid(unused_imports)]
 
-use super::{plan::PlanEntry, scopetracker::ScopeTracker, Assembler};
+use super::{plan::AssemblyPlan, scopetracker::ScopeTracker, Assembler};
 
 /// Cap on `while` iterations so a condition that never becomes zero is a
 /// clean error instead of an assembly-time hang. Bounded by the 64K
@@ -35,7 +35,7 @@ use crate::{
 /// gets the size of everything
 /// assigns values to labels that
 /// are defined by value of PC
-/// emits a [`PlanEntry`] per statement for the compiler to replay
+/// emits a [`super::PlanEntry`] per statement for the compiler to replay
 pub struct Sizer<'a> {
     pub tree: &'a Ast,
     pub scopes: ScopeTracker,
@@ -43,7 +43,7 @@ pub struct Sizer<'a> {
     pub sections: std::collections::HashMap<String, (usize, usize, Option<usize>)>,
     pub current_section: Option<String>,
     /// The linear walk plan handed to the compiler.
-    pub plan: Vec<PlanEntry>,
+    pub plan: AssemblyPlan,
     /// Loop-index symbol values in effect for statements we are about to emit
     /// (one entry per enclosing `repeat`).
     bindings: Vec<(SymbolScopeId, i64)>,
@@ -65,7 +65,7 @@ pub struct Sizer<'a> {
 /// Walk the tree, compute layout, and return the linear walk plan for the
 /// compiler to replay. Symbol values (labels, PC symbol, macro parameters,
 /// loop indices) are set as side effects and persist for the compiler.
-pub fn size(asm: &mut Assembler, ast_tree: &Ast) -> GResult<Vec<PlanEntry>> {
+pub fn size(asm: &mut Assembler, ast_tree: &Ast) -> GResult<AssemblyPlan> {
     let sizer = Sizer::try_new(ast_tree, asm)?;
     Ok(sizer.plan)
 }
@@ -84,7 +84,7 @@ impl<'a> Sizer<'a> {
             pc,
             sections: Default::default(),
             current_section: None,
-            plan: Vec::new(),
+            plan: AssemblyPlan::default(),
             bindings: Vec::new(),
             pending_cpu_fixup: None,
             loop_signal: None,
@@ -126,24 +126,18 @@ impl<'a> Sizer<'a> {
         Ok(ret)
     }
 
-    /// Record one statement in the plan. `kind` is the *final* node kind
-    /// (fixups such as `Org` -> `SetPc` are applied here, at plan-build time);
-    /// the entry's PC is the current PC, i.e. the start of the statement.
-    fn emit(&mut self, id: AstNodeId, kind: AstNodeKind) {
-        self.emit_with_pc(id, kind, self.pc);
+    fn emit(&mut self, id: AstNodeId) {
+        self.emit_with_pc(id, None, self.pc);
     }
 
-    /// Like [`Self::emit`] but with an explicit PC, for the `TargetSpecific`
-    /// arm where the CPU-specific sizer has already advanced the PC while
-    /// sizing the instruction.
-    fn emit_with_pc(&mut self, id: AstNodeId, kind: AstNodeKind, pc: usize) {
-        self.plan.push(PlanEntry {
-            scope_id: self.scopes.scope(),
-            node_id: id,
-            kind,
-            pc,
-            bindings: self.bindings.clone(),
-        });
+    fn emit_fixup(&mut self, id: AstNodeId, kind: AstNodeKind) {
+        self.emit_with_pc(id, Some(kind), self.pc);
+    }
+
+    /// CPU-specific sizing may have already advanced the PC.
+    fn emit_with_pc(&mut self, id: AstNodeId, fixup: Option<AstNodeKind>, pc: usize) {
+        self.plan
+            .push(self.scopes.scope(), id, pc, fixup, &self.bindings);
     }
 
     /// Hand the replacement encoding of a `TargetSpecific` node from a
@@ -252,15 +246,14 @@ impl<'a> Sizer<'a> {
                 // (unevaluable at size time) get their values now that the
                 // whole layout is known. The body statements are separate
                 // plan entries that follow.
-                self.emit(id, i.clone());
+                self.emit(id);
                 asm.eval_macro_args_node(*scope_id, id, self.tree);
 
                 self.scopes.push(*scope_id);
 
                 let m_node = self.get_node(*macro_id);
-                let children: Vec<_> = m_node.children().map(|n| n.id()).collect();
-                for c in children {
-                    self.size_node(asm, c)?;
+                for child in m_node.children() {
+                    self.size_node(asm, child.id())?;
                 }
 
                 self.scopes.pop();
@@ -479,7 +472,7 @@ impl<'a> Sizer<'a> {
 
             ScopeId(scope_id) => {
                 self.scopes.set_scope(*scope_id);
-                self.emit(id, i.clone());
+                self.emit(id);
             }
 
             // `assert <condition> [, message]`: evaluate at sizing time; a
@@ -525,19 +518,19 @@ impl<'a> Sizer<'a> {
             GrabMem => {
                 let args = asm.eval_n_args(node, 2, current_scope_id)?;
                 let size = args[1];
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(size as usize);
             }
 
             Org => {
                 let pc = asm.eval_first_arg(node, current_scope_id)?.0 as usize;
-                self.emit(id, AstNodeKind::SetPc(pc));
+                self.emit_fixup(id, AstNodeKind::SetPc(pc));
                 self.set_pc(pc);
             }
 
             Align(align) => {
                 let skip = (align - (self.pc % align)) % align;
-                self.emit(id, AstNodeKind::Skip(skip));
+                self.emit_fixup(id, AstNodeKind::Skip(skip));
                 self.advance_pc(skip);
             }
 
@@ -563,12 +556,12 @@ impl<'a> Sizer<'a> {
 
                     self.sections.insert(name.clone(), (start, start, size));
                     self.current_section = Some(name.clone());
-                    self.emit(id, AstNodeKind::SetPc(start));
+                    self.emit_fixup(id, AstNodeKind::SetPc(start));
                     self.set_pc(start);
                 } else if let Some(state) = self.sections.get_mut(name) {
                     let pc = state.1;
                     self.current_section = Some(name.clone());
-                    self.emit(id, AstNodeKind::SetPc(pc));
+                    self.emit_fixup(id, AstNodeKind::SetPc(pc));
                     self.set_pc(pc);
                 } else {
                     // A bare section switch to an undeclared section
@@ -580,14 +573,14 @@ impl<'a> Sizer<'a> {
             }
 
             SetPc(val) => {
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.set_pc(*val);
             }
 
             Put => {
                 let (value, _) = asm.eval_first_arg(node, current_scope_id)?;
                 let offset = (value - self.get_pc() as i64) as isize;
-                self.emit(id, AstNodeKind::SetPutOffset(offset));
+                self.emit_fixup(id, AstNodeKind::SetPutOffset(offset));
             }
 
             ReserveBytes => self.reserve(asm, node, current_scope_id, id, 1, "RMB")?,
@@ -608,7 +601,7 @@ impl<'a> Sizer<'a> {
                 // The CPU-specific sizer may have decided on a different
                 // encoding (e.g. extended -> direct); use that as the final
                 // kind if it did.
-                let kind = self.take_node_fixup(id).unwrap_or_else(|| i.clone());
+                let kind = self.take_node_fixup(id);
                 self.emit_with_pc(id, kind, pc);
             }
 
@@ -628,68 +621,61 @@ impl<'a> Sizer<'a> {
                 debug_mess!("Assigning {} = ${:04x}", sym.name(), pcv);
 
                 asm.set_symbol_value_internal(*symbol_id, pcv as usize)?;
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.last_label = Some((*symbol_id, node.value().pos.line()));
             }
 
-            TokenizedFile(..) => {
-                self.emit(id, i.clone());
-                for c in asm.get_node_children(node) {
-                    self.size_node(asm, c)?;
-                }
-            }
-
-            Block => {
-                self.emit(id, i.clone());
-                for c in asm.get_node_children(node) {
-                    self.size_node(asm, c)?;
+            TokenizedFile(..) | Block => {
+                self.emit(id);
+                for child in node.children() {
+                    self.size_node(asm, child.id())?;
                 }
             }
 
             EmitWords(num_of_words) => {
                 self.auto_even(asm, id);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(*num_of_words * 2);
             }
 
             EmitBytes(num_of_bytes) => {
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(*num_of_bytes);
             }
 
             LiteralBytes(bytes) => {
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(bytes.len());
             }
 
             EmitString(text) => {
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(text.len());
             }
 
             EmitLongs(num_of_longs) => {
                 self.auto_even(asm, id);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(*num_of_longs * 4);
             }
 
             EmitQuads(num_of_quads) => {
                 self.auto_even(asm, id);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(*num_of_quads * 8);
             }
 
             ZeroWords => {
                 let (v, _) = asm.eval_first_arg(node, current_scope_id)?;
                 assert!(v >= 0);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc((v * 2) as usize)
             }
 
             Fill => {
                 let (size, _val) = asm.eval_two_args(node, current_scope_id)?;
                 assert!(size >= 0);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc(size as usize);
             }
 
@@ -699,7 +685,7 @@ impl<'a> Sizer<'a> {
                 }
                 let (count, _val) = asm.eval_two_args(node, current_scope_id)?;
                 assert!(count >= 0);
-                self.emit(id, i.clone());
+                self.emit(id);
                 self.advance_pc((count * (*size as i64)) as usize);
             }
 
@@ -710,7 +696,7 @@ impl<'a> Sizer<'a> {
                     r: r.clone(),
                 };
 
-                self.emit(id, new_item);
+                self.emit_fixup(id, new_item);
                 self.advance_pc(r.len())
             }
 
@@ -719,7 +705,7 @@ impl<'a> Sizer<'a> {
             // and the source map is unchanged.
             WriteBin(..) | IncBinRef(..) | Assignment(..) | Comment(..) | StructDef(..)
             | MacroDef(..) | MacroCall(..) | Import | Exec => {
-                self.emit(id, i.clone());
+                self.emit(id);
             }
 
             _ => {
@@ -746,7 +732,7 @@ impl<'a> Sizer<'a> {
             return;
         }
         if (self.pc & 1) == 1 {
-            self.emit(id, AstNodeKind::Skip(1));
+            self.emit_fixup(id, AstNodeKind::Skip(1));
             self.advance_pc(1);
             if let Some((symbol_id, line)) = self.last_label {
                 if self.get_node(id).value().pos.line() == line {
@@ -784,13 +770,13 @@ impl<'a> Sizer<'a> {
                 .into());
         };
 
-        self.emit(id, AstNodeKind::Skip(bytes as usize));
+        self.emit_fixup(id, AstNodeKind::Skip(bytes as usize));
         self.advance_pc(bytes as usize);
         Ok(())
     }
 }
 
-/// True if `size_node` records a [`PlanEntry`] for this node kind — i.e. the
+/// True if `size_node` records a [`super::PlanEntry`] for this node kind — i.e. the
 /// kind can appear in the walk plan. Kinds that are replaced by fixups at
 /// plan-build time (`Org` -> `SetPc`, `ReserveBytes` -> `Skip`, ...) and walk
 /// scaffolding (`MacroCallProcessed`, `Repeat`) are *not* plan kinds.
@@ -1002,6 +988,45 @@ CONT:       nop
         assert_eq!(
             assemble_bytes("cwai_lbrn", src, 0x1000, 8),
             [0x3c, 0xef, 0x10, 0x21, 0, 1, 0x12, 0x39]
+        );
+    }
+
+    #[test]
+    fn macro_arguments_follow_imports_and_assignments_across_scopes() {
+        let src = r#"
+            macro emit_value(arg) {
+                fcb arg
+            }
+
+            scope constants
+            base_value: equ 10
+
+            org $1000
+            scope first
+            import ::constants::base_value
+            amount: equ base_value + 1
+            emit_value(amount)
+
+            scope second
+            import ::constants::base_value
+            amount: equ base_value + 2
+            emit_value(amount)
+        "#;
+        assert_eq!(assemble_bytes("macro_scopes", src, 0x1000, 2), vec![11, 12]);
+    }
+
+    #[test]
+    fn repeat_preserves_each_iterations_indexed_encoding() {
+        let src = r#"
+            org $1000
+            repeat 3, i {
+                lda i*16,x
+            }
+        "#;
+        // Zero offset uses ,X. The other visits need an extra offset byte.
+        assert_eq!(
+            assemble_bytes("repeat_indexed_width", src, 0x1000, 8),
+            vec![0xa6, 0x84, 0xa6, 0x88, 16, 0xa6, 0x88, 32]
         );
     }
 
@@ -1557,6 +1582,26 @@ CONT:       nop
         assert_eq!(
             assemble_bytes("symbol_scope_coexist", src, 0x1000, 2),
             vec![5, 0]
+        );
+    }
+
+    #[test]
+    fn loop_resolves_bare_and_qualified_names_but_preserves_sizeof() {
+        let src = r#"
+            struct proc {
+                link : word
+                time : byte
+            }
+            scope main
+            proc: equ 5
+            org $1000
+            repeat 2, i {
+                fcb proc + i, proc::time, sizeof(proc)
+            }
+        "#;
+        assert_eq!(
+            assemble_bytes("loop_label_kinds", src, 0x1000, 6),
+            vec![5, 2, 3, 6, 2, 3]
         );
     }
 

@@ -50,12 +50,14 @@ pub type TraceGuard = ();
 /// interleaving their human-readable progress output.
 pub fn capture<R>(f: impl FnOnce() -> R) -> (R, String, TimingReport) {
     CAPTURED_EVENTS.with(|captured| {
-        *captured.borrow_mut() = Some(String::new());
+        // A Rayon worker waiting for nested file jobs can run another
+        // target. Restore the outer capture when that target finishes.
+        let outer_output = captured.replace(Some(String::new()));
         CAPTURED_TIMING.with(|timing| {
-            *timing.borrow_mut() = Some(TimingReport::default());
+            let outer_timing = timing.replace(Some(TimingReport::default()));
             let result = f();
-            let output = captured.borrow_mut().take().unwrap_or_default();
-            let report = timing.borrow_mut().take().unwrap_or_default();
+            let output = captured.replace(outer_output).unwrap_or_default();
+            let report = timing.replace(outer_timing).unwrap_or_default();
             (result, output, report)
         })
     })
@@ -72,17 +74,28 @@ pub(crate) fn record_batch(batch: crate::frontend::profile::Batch) {
 
 /// Accumulate repeated batches (e.g. reads at different include depths).
 pub(crate) fn phase<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
-    let Some(start) = CAPTURED_TIMING.with(|t| t.borrow().is_some().then(Instant::now)) else {
+    if !CAPTURED_TIMING.with(|t| t.borrow().is_some()) {
         return f();
-    };
+    }
+    let (result, elapsed) = measured(f);
+    record_phase(name, elapsed);
+    result
+}
+
+/// Rayon jobs may run on a different thread. Return their durations to
+/// the target thread, which owns the timing report.
+pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let start = Instant::now();
     let result = f();
-    let elapsed = start.elapsed();
+    (result, start.elapsed())
+}
+
+pub(crate) fn record_phase(name: &'static str, elapsed: std::time::Duration) {
     CAPTURED_TIMING.with(|t| {
         if let Some(report) = t.borrow_mut().as_mut() {
             *report.phases.entry(name).or_default() += elapsed;
         }
     });
-    result
 }
 
 /// Time only the public evaluation boundary, so nested expressions count once.
@@ -410,6 +423,28 @@ pub fn span() -> Span {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn nested_target_restores_outer_output_and_timings() {
+        let write = |text: &str| {
+            CAPTURED_EVENTS.with(|events| events.borrow_mut().as_mut().unwrap().push_str(text));
+        };
+        let (_, output, report) = capture(|| {
+            write("before");
+            record_plan_entries(3);
+            let (_, inner, timing) = capture(|| {
+                write("nested");
+                record_plan_entries(7);
+            });
+            assert_eq!(inner, "nested");
+            assert_eq!(timing.plan_entries, 7);
+            write("after");
+            record_token_cache_hit();
+        });
+        assert_eq!(output, "beforeafter");
+        assert_eq!(report.plan_entries, 3);
+        assert_eq!(report.token_cache_hits, 1);
+    }
 
     #[test]
     fn subphases_do_not_inflate_stage_totals_or_leak_between_captures() {

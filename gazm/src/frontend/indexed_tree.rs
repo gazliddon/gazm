@@ -31,8 +31,10 @@ struct Links {
 }
 
 impl Links {
-    fn shifted(self, base: usize) -> Self {
-        self.map_ids(|id| Some(NodeId::at(base + id.index())))
+    fn shifted(self, base: u32) -> Self {
+        // Every nonzero link is a one-based index within this file. The
+        // caller checked the largest possible shifted ID once for the file.
+        self.map_ids(|id| NonZeroU32::new(base + id.0.get()).map(NodeId))
     }
 
     fn map_ids(self, map: impl Fn(NodeId) -> Option<NodeId> + Copy) -> Self {
@@ -114,11 +116,11 @@ impl<T> IndexedTree<T> {
         (0..self.links.len()).map(NodeId::at)
     }
 
-    pub(crate) fn from_file(file: &Arc<Self>) -> Self {
+    pub(crate) fn from_file(file: &Arc<Self>, nodes: usize) -> Self {
         let mut tree = Self {
             values: Vec::new(),
-            links: Vec::new(),
-            slots: Vec::new(),
+            links: Vec::with_capacity(nodes),
+            slots: Vec::with_capacity(nodes),
             instances: Vec::new(),
         };
         tree.attach_file(file);
@@ -130,6 +132,10 @@ impl<T> IndexedTree<T> {
     pub(crate) fn attach_file(&mut self, file: &Arc<Self>) -> NodeId {
         assert!(file.slots.is_empty(), "expected an unmodified file tree");
         let base = self.links.len();
+        assert!(
+            file.links.len() <= u32::MAX as usize - base,
+            "tree exceeds u32 capacity"
+        );
         if base != 0 && self.slots.is_empty() {
             self.slots
                 .extend((0..base).map(|i| Slot::Local(i.try_into().unwrap())));
@@ -142,7 +148,7 @@ impl<T> IndexedTree<T> {
         self.slots
             .resize(base + file.links.len(), Slot::File(instance));
         self.links
-            .extend(file.links.iter().map(|links| links.shifted(base)));
+            .extend(file.links.iter().map(|links| links.shifted(base as u32)));
         NodeId::at(base)
     }
 
@@ -208,6 +214,38 @@ impl<T> IndexedTree<T> {
         }
         self.values.shrink_to_fit();
         self.links.shrink_to_fit();
+    }
+
+    /// Join a finished batch without copying its temporary file root.
+    pub(super) fn append_batch(&mut self, batch: Self) {
+        debug_assert!(self.slots.is_empty() && batch.slots.is_empty());
+        let root = NodeId::at(0);
+        // Batch ID zero is a temporary root. Rebase other IDs by the
+        // number of non-root nodes already in the destination. Top-level
+        // statements stay parented to the single file root.
+        let base = self.links.len() - 1;
+        assert!(batch.links.len() <= u32::MAX as usize - base);
+        let shifted = batch.links[0].shifted(base as u32);
+        let Some(first) = shifted.first else { return };
+        let prev = self.links[0].last;
+        let mut values = batch.values.into_iter();
+        values.next(); // Discard the temporary root and bulk-move the rest.
+        self.values.extend(values);
+        self.links
+            .extend(batch.links.into_iter().skip(1).map(|links| {
+                let mut new = links.shifted(base as u32);
+                if links.parent == Some(root) {
+                    new.parent = Some(root);
+                }
+                new
+            }));
+        self.links[first.index()].prev = prev;
+        if let Some(left) = prev {
+            self.links[left.index()].next = Some(first);
+        } else {
+            self.links[0].first = Some(first);
+        }
+        self.links[0].last = shifted.last;
     }
 
     pub(crate) fn orphan(&mut self, value: T) -> NodeId {
@@ -384,10 +422,15 @@ impl DfsCursor {
         Some(id)
     }
 
-    fn successor<T>(&self, tree: &IndexedTree<T>, mut id: NodeId) -> Option<NodeId> {
+    fn successor<T>(&self, tree: &IndexedTree<T>, id: NodeId) -> Option<NodeId> {
         if let Some(child) = tree.links[id.index()].first {
             return Some(child);
         }
+        self.after_subtree(tree, id)
+    }
+
+    /// First node following the entire subtree, bounded by the cursor root.
+    pub(crate) fn after_subtree<T>(&self, tree: &IndexedTree<T>, mut id: NodeId) -> Option<NodeId> {
         while id != self.root {
             let links = &tree.links[id.index()];
             if let Some(next) = links.next {
@@ -409,11 +452,26 @@ mod tests {
     }
 
     #[test]
+    fn shifted_links_keep_empty_edges_and_the_largest_valid_id() {
+        let links = Links {
+            first: Some(NodeId::at(1)),
+            last: Some(NodeId::at(2)),
+            ..Links::default()
+        };
+        let shifted = links.shifted(u32::MAX - 3);
+        assert_eq!(shifted.first, Some(NodeId::at(u32::MAX as usize - 2)));
+        assert_eq!(shifted.last, Some(NodeId::at(u32::MAX as usize - 1)));
+        assert_eq!(shifted.parent, None);
+        assert_eq!(shifted.prev, None);
+        assert_eq!(shifted.next, None);
+    }
+
+    #[test]
     fn occurrences_share_syntax_until_their_own_first_write() {
         let mut syntax = IndexedTree::new('f');
         let local = syntax.append(syntax.root().id(), 'a');
         let file = Arc::new(syntax);
-        let mut view = IndexedTree::from_file(&file);
+        let mut view = IndexedTree::from_file(&file, file.ids().len());
         let second = view.attach_file(&file);
         let other = local.in_instance(second);
         assert!(std::ptr::eq(view.value(local), view.value(other)));
@@ -434,11 +492,16 @@ mod tests {
         let mut tree = IndexedTree::new('r');
         let root = tree.root().id();
         let branch = tree.append(root, 'a');
-        tree.append(root, 'z');
+        let next = tree.append(root, 'z');
         let child = tree.append(branch, 'b');
         tree.append(child, 'c');
-        tree.append(branch, 'd');
+        let last = tree.append(branch, 'd');
+        let full = tree.root().cursor();
+        assert_eq!(full.after_subtree(&tree, branch), Some(next));
+        assert_eq!(full.after_subtree(&tree, last), Some(next));
+        assert_eq!(full.after_subtree(&tree, next), None);
         let mut cursor = tree.get(branch).unwrap().cursor();
+        assert_eq!(cursor.after_subtree(&tree, last), None);
         let mut seen = String::new();
         while let Some(id) = cursor.next(&tree) {
             let value = tree.value_mut(id);

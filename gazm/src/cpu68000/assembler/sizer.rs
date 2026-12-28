@@ -101,7 +101,8 @@ pub fn size_node_internal(
                     if let Ok((v, _)) = asm.eval_first_arg(node, current_scope_id) {
                         if ((v + 0x80) as u64) < 0x100 {
                             if let Some(qrow) = table().lookup("moveq", None).and_then(|rows| {
-                                rows.into_iter()
+                                rows.iter()
+                                    .copied()
                                     .find(|&i| table().row(i).form == Form::Moveq)
                             }) {
                                 sizer.set_node_fixup(

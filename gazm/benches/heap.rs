@@ -36,8 +36,7 @@ fn main() {
             };
             let mut fresh;
             let asm = if mode == "cold" {
-                fresh = Assembler::new(case.opts.clone()).unwrap();
-                fresh.assemble().unwrap();
+                fresh = Assembler::assemble_once(case.opts.clone()).unwrap();
                 &mut fresh
             } else {
                 warm.reassemble().unwrap();

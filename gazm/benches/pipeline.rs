@@ -7,9 +7,9 @@ fn pipeline(c: &mut Criterion) {
         std::env::var_os("GAZM_PHASES").map(|path| std::fs::File::create_new(path).unwrap());
     let batch = std::env::var_os("GAZM_BENCH_BATCH").is_some();
     for mut case in common::cases() {
-        case.opts.skip_lookup = batch;
         let mut name = case.benchmark_name();
         if batch {
+            case.opts.configure_batch();
             name.push_str("/batch");
         }
         let threads = case.threads();
@@ -19,22 +19,18 @@ fn pipeline(c: &mut Criterion) {
             // Separate diagnostic samples, outside Criterion's timed loops.
             for _ in 0..21 {
                 for mode in ["cold", "cached"] {
-                    let mut fresh;
-                    let asm = if mode == "cold" {
-                        fresh = Assembler::new(case.opts.clone()).unwrap();
-                        &mut fresh
+                    let report = if mode == "cold" {
+                        let (fresh, _, report) = gazm::messages::capture(|| {
+                            Assembler::assemble_once(case.opts.clone()).unwrap()
+                        });
+                        case.verify(&fresh);
+                        report
                     } else {
-                        &mut cached
+                        let (res, _, report) = gazm::messages::capture(|| cached.reassemble());
+                        res.unwrap();
+                        case.verify(&cached);
+                        report
                     };
-                    let (res, _, report) = gazm::messages::capture(|| {
-                        if mode == "cold" {
-                            asm.assemble()
-                        } else {
-                            asm.reassemble()
-                        }
-                    });
-                    res.unwrap();
-                    case.verify(asm);
                     let ms = report
                         .stages
                         .iter()
@@ -68,8 +64,7 @@ fn pipeline(c: &mut Criterion) {
         }
         c.bench_function(&format!("{name}/cold"), |b| {
             b.iter(|| {
-                let mut asm = Assembler::new(case.opts.clone()).unwrap();
-                asm.assemble().unwrap();
+                let asm = Assembler::assemble_once(case.opts.clone()).unwrap();
                 std::hint::black_box(&asm.asm_out);
             });
         });

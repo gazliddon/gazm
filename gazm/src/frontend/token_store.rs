@@ -14,6 +14,9 @@ use thin_vec::ThinVec;
 pub struct TokenStore {
     pub(crate) names: super::LabelNames,
     pub tokens: HashMap<PathBuf, TokenizeResult>,
+    /// Nodes in distinct files reachable from the current root.
+    /// A capacity hint only. Repeated includes can grow the assembly tree.
+    pub(crate) project_nodes: usize,
     /// Recomputed during dependency discovery for the current assembly.
     pub(crate) include_paths: HashMap<PathBuf, PathBuf>,
 }

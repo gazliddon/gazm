@@ -145,13 +145,10 @@ pub fn classify_identifier(cpu: Option<CpuKind>, text: &str) -> TokenKind {
 pub fn get_identifier(input: TSpan) -> PResult<TokenKind> {
     // todo needs to handle local labels as well
 
-    use CpuKind::*;
-
     use TokenKind::{Command, Identifier, Label};
 
-    let c = input.extra().cpu_kind;
-
-    let (rest, (_, kind)) = with_identifier(input, |text| classify_identifier(c, text))?;
+    let cpu = input.extra().opts.cpu;
+    let (rest, (_, kind)) = with_identifier(input, |text| classify_identifier(Some(cpu), text))?;
 
     match kind {
         TokenKind::Command(command) => Ok((rest, Command(command))),

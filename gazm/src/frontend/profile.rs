@@ -14,7 +14,11 @@ pub struct FileProfile {
     pub read_ns: u64,
     pub utf8_ns: u64,
     pub source_ns: u64,
+    /// Comment masking, lexing, filtering and position creation in one pass.
     pub lex_ns: u64,
+    /// Wall time for combined lexing and parsing, including discarded attempts.
+    pub streaming_ns: u64,
+    /// Retained for clients summing old and new profiles. Now included in lex_ns.
     pub token_positions_ns: u64,
     pub arena_setup_ns: u64,
     pub parse_ns: u64,
@@ -34,14 +38,19 @@ thread_local! {
 
 pub(super) fn track<T>(start: Instant, path: &Path, run: impl FnOnce() -> T) -> (T, FileProfile) {
     let start_ns = start.elapsed().as_nanos() as u64;
+    let (result, mut file) = isolated(run);
+    file.end_ns = start.elapsed().as_nanos() as u64;
+    file.start_ns = start_ns;
+    file.file = path.to_string_lossy().into_owned();
+    (result, file)
+}
+
+/// Nested Rayon work may run on a worker already profiling another file.
+pub(super) fn isolated<T>(run: impl FnOnce() -> T) -> (T, FileProfile) {
     FILE.with(|cell| {
-        cell.replace(FileProfile::default());
+        let outer = cell.take();
         let result = run();
-        let mut file = cell.take();
-        file.end_ns = start.elapsed().as_nanos() as u64;
-        file.start_ns = start_ns;
-        file.file = path.to_string_lossy().into_owned();
-        (result, file)
+        (result, cell.replace(outer))
     })
 }
 

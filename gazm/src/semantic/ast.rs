@@ -238,6 +238,65 @@ impl<T> AsMut<AstTree<T>> for Ast<T> {
     }
 }
 
+/// Sparse work lists in source order. Macro bodies are still attached when
+/// scopes are created, but must be excluded from top-level symbol processing.
+#[derive(Default)]
+struct Definitions {
+    scopes: Vec<AstNodeId>,
+    macros: Vec<AstNodeId>,
+    has_locals: bool,
+    work: SymbolWork,
+}
+
+#[derive(Default)]
+struct SymbolWork {
+    macro_sites: Vec<(usize, AstNodeId)>,
+    structs: Vec<AstNodeId>,
+    assignments: Vec<AstNodeId>,
+    imports: Vec<AstNodeId>,
+    labels: Vec<AstNodeId>,
+}
+
+impl SymbolWork {
+    // Before lowering, locals and scopes still have their textual forms.
+    #[inline]
+    fn record(&mut self, node: AstNodeRef, ordinal: usize) {
+        match &node.value().item {
+            AstNodeKind::Scope(_) | AstNodeKind::ScopeId(_) => {
+                self.macro_sites.push((ordinal, node.id()));
+                self.assignments.push(node.id());
+                self.imports.push(node.id());
+                self.labels.push(node.id());
+            }
+            AstNodeKind::LocalAssignment(_)
+            | AstNodeKind::LocalAssignmentFromPc(_)
+            | AstNodeKind::Assignment(_)
+            | AstNodeKind::AssignmentFromPc(_) => {
+                self.assignments.push(node.id());
+            }
+            // Loop variables become visible at the loop, so replay
+            // their declarations in order with the references.
+            AstNodeKind::Repeat { index: Some(_) } | AstNodeKind::For { .. } => {
+                self.labels.push(node.id());
+            }
+            AstNodeKind::LocalLabel(_) | AstNodeKind::Label(_) => {
+                // Imports are resolved separately. sizeof takes a
+                // struct name that must stay textual for evaluation.
+                match node.parent().map(|parent| &parent.value().item) {
+                    Some(AstNodeKind::Import) => {}
+                    Some(AstNodeKind::Call(name)) if name == "sizeof" => {}
+                    _ => self.labels.push(node.id()),
+                }
+            }
+            AstNodeKind::MacroCall(_) => self.macro_sites.push((ordinal, node.id())),
+            AstNodeKind::Import => self.imports.push(node.id()),
+            AstNodeKind::StructDef(_) => self.structs.push(node.id()),
+
+            _ => {}
+        }
+    }
+}
+
 /// AstCtx
 /// Does semantic analysis and ast lowering
 pub struct AstCtx<'a> {
@@ -278,7 +337,10 @@ impl<'a> AstCtx<'a> {
             let tokens: &TokenizeResult = ctx
                 .get_tokens_from_full_path(file)
                 .expect("project file was tokenized");
-            let mut tree = Ast::new(AstTree::from_file(&tokens.tree));
+            let mut tree = Ast::new(AstTree::from_file(
+                &tokens.tree,
+                ctx.token_store.project_nodes,
+            ));
             tree.resolve_includes(ctx, tokens.includes.iter().copied().collect())?;
             Ok::<_, GazmErrorKind>(tree)
         })?;
@@ -305,17 +367,26 @@ impl<'a> AstCtx<'a> {
 
     fn process(&mut self) -> GResult<()> {
         status("Semantic analysis", |_| {
-            crate::messages::phase("gather_docs", || self.gather_docs())?;
-            crate::messages::phase("create_scopes", || self.create_scopes())?;
-            crate::messages::phase("rename_locals", || self.rename_locals());
+            let defs = crate::messages::phase("collect_definitions", || self.collect_definitions());
+            crate::messages::phase("create_scopes", || self.create_scopes(&defs.scopes))?;
+            if defs.has_locals {
+                crate::messages::phase("rename_locals", || self.rename_locals());
+            }
+            let work = defs.work;
             crate::messages::phase("process_macros_definitions", || {
-                self.process_macros_definitions()
+                self.process_macros_definitions(&defs.macros, &work.macro_sites)
             })?;
-            crate::messages::phase("generate_struct_symbols", || self.generate_struct_symbols())?;
-            crate::messages::phase("scope_assignments", || self.scope_assignments())?;
-            crate::messages::phase("process_imports", || self.process_imports())?;
-            crate::messages::phase("scope_labels", || self.scope_labels())?;
-            crate::messages::phase("evaluate_assignments", || self.evaluate_assignments())?;
+            crate::messages::phase("generate_struct_symbols", || {
+                self.generate_struct_symbols(&work.structs)
+            })?;
+            crate::messages::phase("scope_assignments", || {
+                self.scope_assignments(&work.assignments)
+            })?;
+            crate::messages::phase("process_imports", || self.process_imports(&work.imports))?;
+            crate::messages::phase("scope_labels", || self.scope_labels(&work.labels))?;
+            crate::messages::phase("evaluate_assignments", || {
+                self.evaluate_assignments(&work.assignments)
+            })?;
 
             if self.ctx.asm_out.errors.has_errors() {
                 return Err(GazmErrorKind::Diagnostics(self.ctx.asm_out.errors.clone()));
@@ -334,7 +405,7 @@ impl<'a> AstCtx<'a> {
     }
 
     /// Bring all of the imports needed into the correct namespaces
-    fn process_imports(&mut self) -> Result<(), Diagnostic> {
+    fn process_imports(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         use AstNodeKind::*;
 
         info("Processing imports", |_| {
@@ -342,8 +413,7 @@ impl<'a> AstCtx<'a> {
 
             let mut scopes = self.get_root_scope_tracker();
 
-            let mut cursor = self.get_tree().root().cursor();
-            while let Some(node_id) = cursor.next(self.get_tree()) {
+            for &node_id in ids {
                 let node = self.get_tree().get(node_id).unwrap();
 
                 match &node.value().item {
@@ -352,7 +422,7 @@ impl<'a> AstCtx<'a> {
                     Import => {
                         let ids: Vec<_> = node.children().map(|n| n.id()).collect();
 
-                        self.scope_labels_node(node_id, scopes.clone())?;
+                        self.scope_labels_in(&ids, scopes.clone())?;
 
                         for child_id in ids {
                             let item = self
@@ -386,25 +456,51 @@ impl<'a> AstCtx<'a> {
         })
     }
 
-    /// Remove all doc nodes
-    /// and put into a doc databse
-    fn gather_docs(&mut self) -> Result<(), Diagnostic> {
-        let mut doc_map: HashMap<AstNodeId, String> = HashMap::new();
-
+    fn collect_definitions(&mut self) -> Definitions {
+        let mut defs = Definitions::default();
         let mut docs = ThinVec::new();
+        let tree = &self.ast_tree.tree;
+        let cursor = tree.root().cursor();
+        let mut attached = true;
+        let mut resume = None;
+        let mut ordinal = 0;
         for node in self.ast_tree.descendants() {
-            if let AstNodeKind::Doc(text, ..) = &node.value().item {
-                doc_map.insert(node.parent().unwrap().id(), text.to_string());
-                docs.push(node.id());
+            if resume == Some(node.id()) {
+                attached = true;
+            }
+            match &node.value().item {
+                AstNodeKind::Doc(text) => {
+                    if let Some(parent) = node.parent() {
+                        self.docs.insert(parent.id(), text.clone());
+                        docs.push(node.id());
+                        continue;
+                    }
+                }
+                AstNodeKind::Scope(_) => defs.scopes.push(node.id()),
+                AstNodeKind::MacroDef(..) => {
+                    defs.macros.push(node.id());
+                    // Still collect scopes, docs and locals inside macro bodies.
+                    // Only the outermost detached subtree sets the resume point.
+                    if attached {
+                        resume = cursor.after_subtree(tree, node.id());
+                        attached = false;
+                    }
+                }
+                AstNodeKind::LocalAssignment(_)
+                | AstNodeKind::LocalAssignmentFromPc(_)
+                | AstNodeKind::LocalLabel(_) => defs.has_locals = true,
+                _ => {}
+            }
+            if attached {
+                // Preserve the preorder number used in macro scope names after detachment.
+                defs.work.record(node, ordinal);
+                ordinal += 1;
             }
         }
         for id in docs {
             self.get_tree_mut().detach(id);
         }
-
-        self.docs = doc_map;
-
-        Ok(())
+        defs
     }
 
     fn base(tree: Ast, ctx: &'a mut Assembler) -> Self {
@@ -416,25 +512,24 @@ impl<'a> AstCtx<'a> {
         }
     }
 
-    pub fn process_macros_definitions(&mut self) -> Result<(), Diagnostic> {
+    fn process_macros_definitions(
+        &mut self,
+        detached: &[AstNodeId],
+        sites: &[(usize, AstNodeId)],
+    ) -> Result<(), Diagnostic> {
         info("Processing macro definitions", |_| {
             // TODO: should be written in a way that can detect
             // redefinitions of a macro
             use AstNodeKind::{MacroCall, MacroCallProcessed, ScopeId};
 
             // Detach all of the MacroDef nodes
-            let detached: ThinVec<_> = self
-                .ast_tree
-                .descendants()
-                .filter(|node| matches!(node.value().item, AstNodeKind::MacroDef(..)))
-                .map(|node| node.id())
-                .collect();
-            for &id in &detached {
+            for &id in detached {
                 self.get_tree_mut().detach(id);
             }
 
             let mdefs: HashMap<String, (AstNodeId, Vec<String>)> = detached
-                .into_iter()
+                .iter()
+                .copied()
                 .filter_map(|id| {
                     let item = &self.get_tree().get(id).unwrap().value().item;
                     item.unwrap_macro_def()
@@ -445,14 +540,10 @@ impl<'a> AstCtx<'a> {
             let mut mcalls = vec![];
             let mut scopes = self.get_root_scope_tracker();
 
-            let root = self.ast_tree.tree.root();
-
-            for (i, macro_call_node) in iter_refs_recursive(root).enumerate() {
-                let val = &macro_call_node.value();
-
+            for &(i, id) in sites {
+                let val = self.ast_tree.tree.value(id);
                 match &val.item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
-
                     MacroCall(name) => {
                         let syms = self.ctx.get_symbols_mut();
                         // Create a unique name for this macro application scope
@@ -461,16 +552,10 @@ impl<'a> AstCtx<'a> {
                         // Create the scope
                         let macro_caller_scope_id = syms
                             .create_or_get_scope_for_parent(&caller_scope_name, scopes.scope())
-                            .map_err(|error| self.sym_to_user_error(error, macro_call_node.id()))?;
+                            .map_err(|error| self.sym_to_user_error(error, id))?;
 
                         if let Some((macro_id, params)) = mdefs.get(name) {
-                            mcalls.push((
-                                *macro_id,
-                                macro_caller_scope_id,
-                                params,
-                                macro_call_node.id(),
-                                val.pos,
-                            ));
+                            mcalls.push((*macro_id, macro_caller_scope_id, params, id, val.pos));
                         } else {
                             let suggestions = similar_names(name, mdefs.keys().map(String::as_str));
                             let message = if suggestions.is_empty() {
@@ -485,7 +570,7 @@ impl<'a> AstCtx<'a> {
                                         .join(", ")
                                 )
                             };
-                            let diag = self.node_error(message, macro_call_node.id(), false);
+                            let diag = self.node_error(message, id, false);
                             if self.ctx.asm_out.errors.push(diag) {
                                 return Ok(());
                             }
@@ -629,17 +714,13 @@ impl<'a> AstCtx<'a> {
         ScopeTracker::new(self.ctx.asm_out.symbols.get_root_scope_id())
     }
 
-    fn generate_struct_symbols(&mut self) -> Result<(), Diagnostic> {
+    fn generate_struct_symbols(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         let scopes = self.get_root_scope_tracker();
 
         info("Generating symbols for struct definitions", |_| {
             use AstNodeKind::*;
 
-            // self.ctx.asm_out.symbols.set_root();
-
-            // let mut symbols = self.symbols.clone();
-            let mut cursor = self.get_tree().root().cursor();
-            while let Some(id) = cursor.next(self.get_tree()) {
+            for &id in ids {
                 let item = &self.get_tree().get(id).unwrap().value().item;
 
                 if let StructDef(name) = item {
@@ -710,13 +791,12 @@ impl<'a> AstCtx<'a> {
 
     /// Traverse all nodes and create scopes from Scope(name)
     /// and change node from Scope(name) -> ScopeId(scope_id)
-    fn create_scopes(&mut self) -> Result<(), Diagnostic> {
+    fn create_scopes(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         use AstNodeKind::*;
 
         let scopes = self.get_root_scope_tracker();
 
-        let mut cursor = self.get_tree().root().cursor();
-        while let Some(node_id) = cursor.next(self.get_tree()) {
+        for &node_id in ids {
             let item = &self.ast_tree.as_ref().get(node_id).unwrap().value().item;
 
             if let Scope(scope) = item {
@@ -743,32 +823,6 @@ impl<'a> AstCtx<'a> {
 
     fn get_reader(&self, scopes: &ScopeTracker) -> SymbolTreeReader<'_> {
         self.ctx.asm_out.symbols.get_reader(scopes.scope())
-    }
-
-    /// Resolve a textual label reference to a symbol id under the scoping
-    /// policy (open top-level scopes):
-    ///
-    /// - names containing `::` resolve as scope paths: anchored at root
-    ///   when they start with `::`, otherwise chain-first (a nearer scope
-    ///   shadows a top-level one), falling back to top-level scopes.
-    /// - bare names resolve as symbols: chain-first, falling back to the
-    ///   top-level (root-child) scopes. If several top-level scopes define
-    ///   the name that is an ambiguity error; if a top-level *scope*
-    ///   shares the name, the error hints at it.
-    ///
-    /// This is the single entry point for textual label lookups, so the
-    /// policy lives in one place.
-    fn resolve_label_text(
-        &self,
-        name: &str,
-        scopes: &ScopeTracker,
-        node_id: AstNodeId,
-    ) -> Result<SymbolScopeId, Diagnostic> {
-        if name.contains("::") {
-            self.resolve_scoped_text(name, scopes.scope(), node_id)
-        } else {
-            self.resolve_symbol_text(name, scopes, node_id)
-        }
     }
 
     /// Resolve a `a::b` scoped name: scope path, chain-first.
@@ -893,24 +947,15 @@ impl<'a> AstCtx<'a> {
         find_child_scope(self.ctx.get_symbols(), root, name).map(|_| name.to_owned())
     }
 
-    fn scope_labels_node(
+    fn scope_labels_in(
         &mut self,
-        id: AstNodeId,
+        ids: &[AstNodeId],
         mut scopes: ScopeTracker,
     ) -> Result<(), Diagnostic> {
         use AstNodeKind::*;
 
-        let mut cursor = self.get_tree().get(id).unwrap().cursor();
-        while let Some(node_id) = cursor.next(self.get_tree()) {
-            let tree_node = self.get_tree().get(node_id).unwrap();
-            let parent_is_import = tree_node
-                .parent()
-                .is_some_and(|p| matches!(p.value().item, AstNodeKind::Import));
-            if parent_is_import && id != tree_node.parent().unwrap().id() {
-                continue;
-            }
-            let value = tree_node.value();
-
+        for &node_id in ids {
+            let value = self.get_tree().value(node_id);
             match &value.item {
                 ScopeId(scope_id) => scopes.set_scope(*scope_id),
 
@@ -931,28 +976,18 @@ impl<'a> AstCtx<'a> {
                     }
                 }
 
-                // The argument of `sizeof(Name)` is a struct name, not a
-                // symbol reference — leave it as text so the evaluator can
-                // resolve it to a scope.
-                Label(_) if is_sizeof_arg(self.get_tree(), node_id) => {}
-
-                // Convert any label in tree to a label reference
-                Label(LabelDefinition::Text(name)) => {
-                    match self.resolve_label_text(name, &scopes, node_id) {
-                        Ok(symbol_id) => {
-                            self.ast_tree
-                                .alter_node(node_id, |ipos| ipos.item = Label(symbol_id.into()));
+                Label(label) => {
+                    // The parser already distinguishes paths from bare names.
+                    let result = match label {
+                        LabelDefinition::Text(name) => {
+                            self.resolve_symbol_text(name, &scopes, node_id)
                         }
-                        Err(diag) => {
-                            if self.ctx.asm_out.errors.push(diag) {
-                                return Ok(());
-                            }
+                        LabelDefinition::TextScoped(path) => {
+                            self.resolve_scoped_text(path, scopes.scope(), node_id)
                         }
-                    }
-                }
-
-                Label(LabelDefinition::TextScoped(name)) => {
-                    match self.resolve_label_text(name, &scopes, node_id) {
+                        LabelDefinition::Scoped(_) => continue,
+                    };
+                    match result {
                         Ok(symbol_id) => {
                             self.ast_tree
                                 .alter_node(node_id, |ipos| ipos.item = Label(symbol_id.into()));
@@ -971,14 +1006,12 @@ impl<'a> AstCtx<'a> {
         Ok(())
     }
 
-    fn scope_labels(&mut self) -> Result<(), Diagnostic> {
+    fn scope_labels(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         info("Scoping labels", |_| {
-            let root_node_id = self.get_tree().root().id();
-
             let scopes = self.get_root_scope_tracker();
 
             interesting_mess!("Scoping AST labels");
-            self.scope_labels_node(root_node_id, scopes)?;
+            self.scope_labels_in(ids, scopes)?;
 
             use AstNodeKind::*;
 
@@ -1013,13 +1046,12 @@ impl<'a> AstCtx<'a> {
     }
 
     /// Traverse through all assignments and reserve a label for them at the correct scope
-    fn scope_assignments(&mut self) -> Result<(), Diagnostic> {
+    fn scope_assignments(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         info("Scoping assignments", |_| {
             use AstNodeKind::*;
             let mut scopes = self.get_root_scope_tracker();
 
-            let mut cursor = self.get_tree().root().cursor();
-            while let Some(node_id) = cursor.next(self.get_tree()) {
+            for &node_id in ids {
                 let value = self.ast_tree.as_ref().get(node_id).unwrap().value();
                 match &value.item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
@@ -1062,15 +1094,14 @@ impl<'a> AstCtx<'a> {
         })
     }
 
-    fn evaluate_assignments(&mut self) -> Result<(), Diagnostic> {
+    fn evaluate_assignments(&mut self, ids: &[AstNodeId]) -> Result<(), Diagnostic> {
         info("Evaluating assignments", |_| {
             use super::gazmeval::eval;
             use AstNodeKind::*;
 
             let mut scopes = self.get_root_scope_tracker();
 
-            let mut cursor = self.get_tree().root().cursor();
-            while let Some(node_id) = cursor.next(self.get_tree()) {
+            for &node_id in ids {
                 match &self.get_tree().get(node_id).unwrap().value().item {
                     ScopeId(scope_id) => scopes.set_scope(*scope_id),
 
@@ -1202,15 +1233,6 @@ pub(crate) fn find_visible_scope(
         // The root is the final ancestor and has already been searched.
         nav.up().ok()?;
     }
-}
-
-/// True when this label node is the argument of a `sizeof(Name)` call:
-/// it names a struct, not a symbol, so label resolution must skip it
-/// (the evaluator resolves it to a scope instead).
-fn is_sizeof_arg(tree: &AstTree, node_id: AstNodeId) -> bool {
-    tree.get(node_id).and_then(|n| n.parent()).is_some_and(
-        |parent| matches!(&parent.value().item, AstNodeKind::Call(name) if name == "sizeof"),
-    )
 }
 
 #[cfg(test)]

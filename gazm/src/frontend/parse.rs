@@ -30,13 +30,20 @@ impl GazmParser {
             _ => e,
         };
 
+        match Self::multiline_parser(input) {
+            Some(special) => alt((special, Self::parse_single_line))(input).map_err(err_map),
+            None => Self::parse_single_line(input).map_err(err_map),
+        }
+    }
+
+    pub(super) fn multiline_parser(input: TSpan) -> Option<fn(TSpan) -> PResult<NodeId>> {
         // Most lines are ordinary statements. Only try a block or directive
         // parser when its keyword is present. A keyword can still be a label.
         let word = input
             .first()
             .map(|t| t.extra.get_text())
             .unwrap_or_default();
-        let special: fn(TSpan) -> PResult<NodeId> = match word {
+        Some(match word {
             w if w.eq_ignore_ascii_case("macro") => Self::parse_macro_def,
             w if w.eq_ignore_ascii_case("struct") => Self::parse_struct,
             w if w.eq_ignore_ascii_case("import") => Self::parse_import,
@@ -46,9 +53,8 @@ impl GazmParser {
             w if w.eq_ignore_ascii_case("for") => Self::parse_for,
             w if w.eq_ignore_ascii_case("assert") => Self::parse_assert,
             w if w.eq_ignore_ascii_case("log") => Self::parse_log,
-            _ => return Self::parse_single_line(input).map_err(err_map),
-        };
-        alt((special, Self::parse_single_line))(input).map_err(err_map)
+            _ => return None,
+        })
     }
 
     /// Parse all of this span

@@ -9,16 +9,20 @@ use std::sync::OnceLock;
 
 use emu68000::isa::{Dbase, Form, Size};
 
-/// (mnemonic, size-or-none) -> row indices into the sorted entries.
+/// Row order within each group follows the instruction database.
+#[derive(Default)]
+struct Rows {
+    bare: Vec<usize>,
+    byte: Vec<usize>,
+    word: Vec<usize>,
+    long: Vec<usize>,
+    short_branch: Vec<usize>,
+    word_branch: Vec<usize>,
+}
+
 pub struct Table {
     pub db: &'static Dbase,
-    by_key: HashMap<(String, Option<Size>), Vec<usize>>,
-    /// bare branch mnemonics (form Bcc8) gain a ".w" spelling for the
-    /// 16-bit form.
-    pub branch_w: Vec<&'static str>,
-    /// Immediate-operand aliases: `sub #imm,<ea>` assembles as `subi`
-    /// (MadMac/rmac behaviour). Keyed by the base mnemonic.
-    pub imm_aliases: &'static [(&'static str, &'static str)],
+    by_name: HashMap<&'static str, Rows>,
 }
 
 pub static TABLE: OnceLock<Table> = OnceLock::new();
@@ -43,31 +47,31 @@ static IMM_ALIASES: &[(&str, &str)] = &[
 /// `cmp a1,a0` assembles as `cmpa.l A1,A0` (MadMac/rmac).
 static AN_ALIASES: &[(&str, &str)] = &[("add", "adda"), ("sub", "suba"), ("cmp", "cmpa")];
 
-fn size_key(size: Size) -> Option<Size> {
-    match size {
-        Size::None => None,
-        s => Some(s),
-    }
-}
-
 impl Table {
     fn build() -> Table {
         let db = Dbase::get();
-        let mut by_key: HashMap<(String, Option<Size>), Vec<usize>> = HashMap::new();
-        let mut branch_w: Vec<&'static str> = Vec::new();
+        let mut by_name = HashMap::<_, Rows>::new();
         for (i, insn) in db.entries.iter().enumerate() {
-            let key = (insn.mnemonic.to_string(), size_key(insn.size));
-            by_key.entry(key).or_default().push(i);
-            if insn.form == Form::Bcc8 {
-                branch_w.push(insn.mnemonic);
+            let rows = by_name.entry(insn.mnemonic).or_default();
+            match insn.size {
+                Size::B => rows.byte.push(i),
+                Size::W => rows.word.push(i),
+                Size::L => rows.long.push(i),
+                Size::None => {
+                    rows.bare.push(i);
+                    match insn.form {
+                        Form::Bcc8 => rows.short_branch.push(i),
+                        Form::Bcc16 | Form::Dbcc => rows.word_branch.push(i),
+                        _ => {}
+                    }
+                }
             }
         }
-        Table {
-            db,
-            by_key,
-            branch_w,
-            imm_aliases: IMM_ALIASES,
+        // Bare branches try short first, preserving specificity within each group.
+        for rows in by_name.values_mut() {
+            rows.bare.sort_by_key(|&i| db.entries[i].form != Form::Bcc8);
         }
+        Table { db, by_name }
     }
 
     pub fn row(&self, idx: usize) -> &'static emu68000::isa::Insn {
@@ -77,7 +81,7 @@ impl Table {
     /// Rows for the immediate-operand alias of `mn` (e.g. `sub` ->
     /// `subi`): used when `mn`'s own rows don't match an immediate
     /// operand.
-    pub fn alias_rows(&self, mn: &str, suffix: Option<Size>) -> Option<Vec<usize>> {
+    pub fn alias_rows(&self, mn: &str, suffix: Option<Size>) -> Option<&[usize]> {
         let alias = IMM_ALIASES
             .iter()
             .find(|(base, _)| *base == mn)
@@ -87,7 +91,7 @@ impl Table {
 
     /// Rows for the An-destination alias of `mn` (e.g. `cmp` -> `cmpa`):
     /// used when `mn`'s own rows don't match an An destination.
-    pub fn an_alias_rows(&self, mn: &str, suffix: Option<Size>) -> Option<Vec<usize>> {
+    pub fn an_alias_rows(&self, mn: &str, suffix: Option<Size>) -> Option<&[usize]> {
         let alias = AN_ALIASES
             .iter()
             .find(|(base, _)| *base == mn)
@@ -104,51 +108,22 @@ impl Table {
             .position(|i| i.mnemonic == mn && i.form == Form::Bcc16)
     }
 
-    /// Candidate rows for a mnemonic + optional size suffix. A bare
-    /// mnemonic resolves to the size-"-" rows (inherent/branch forms), or
-    /// the `.w` rows when the mnemonic has sized forms only (MadMac's
-    /// word default). A `.w` suffix on a size-"-" mnemonic selects the
-    /// 16-bit branch forms. Bare branch mnemonics prefer the 8-bit form
-    /// (MadMac auto-extends at size time).
-    pub fn lookup(&self, mn: &str, suffix: Option<Size>) -> Option<Vec<usize>> {
-        let key = |s: Option<Size>| (mn.to_string(), s);
-        match suffix {
-            None => {
-                let mut rows = self
-                    .by_key
-                    .get(&key(None))
-                    .cloned()
-                    .or_else(|| self.by_key.get(&key(Some(Size::W))).cloned())
-                    // L-only mnemonics (moveq) default to long
-                    .or_else(|| self.by_key.get(&key(Some(Size::L))).cloned())?;
-                // stable partition: the 8-bit branch form first
-                rows.sort_by_key(|&i| !matches!(self.row(i).form, Form::Bcc8));
-                Some(rows)
-            }
-            Some(s) => {
-                if let Some(rows) = self.by_key.get(&key(Some(s))) {
-                    return Some(rows.clone());
-                }
-                // `.w` on a branch mnemonic -> the 16-bit form
-                let branch_w: Vec<usize> = self
-                    .by_key
-                    .get(&key(None))
-                    .map(|rows| {
-                        rows.iter()
-                            .copied()
-                            .filter(|&i| matches!(self.row(i).form, Form::Bcc16 | Form::Dbcc))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !branch_w.is_empty() {
-                    return Some(branch_w);
-                }
-                // A size suffix on a size-less mnemonic (`btst.b`,
-                // MadMac) is just an annotation: fall back to the bare
-                // rows.
-                self.by_key.get(&key(None)).cloned()
-            }
-        }
+    /// Default to word, then long (moveq). For size-less instructions
+    /// a suffix is an annotation, except on branches.
+    pub fn lookup(&self, mn: &str, suffix: Option<Size>) -> Option<&[usize]> {
+        let rows = self.by_name.get(mn)?;
+        let selected = match suffix {
+            None if !rows.bare.is_empty() => &rows.bare,
+            None if !rows.word.is_empty() => &rows.word,
+            None => &rows.long,
+            Some(Size::B) if !rows.short_branch.is_empty() => &rows.short_branch,
+            Some(Size::B) if !rows.byte.is_empty() => &rows.byte,
+            Some(Size::W) if !rows.word.is_empty() => &rows.word,
+            Some(Size::L) if !rows.long.is_empty() => &rows.long,
+            Some(_) if !rows.word_branch.is_empty() => &rows.word_branch,
+            Some(_) => &rows.bare,
+        };
+        (!selected.is_empty()).then_some(selected)
     }
 }
 

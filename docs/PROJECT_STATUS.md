@@ -81,6 +81,29 @@ payloads. Prefer boxing the kind only if that becomes a measured hot path.
 
 The Stargate check covers all 13 ROMs. With the Defender and Robotron siblings present, `scripts/check-williams.sh` builds and verifies both projects.
 
+### Tempest 2000 (local validation)
+
+Use a trusted, unpacked January 26 1994 source archive, the Jaguar PC SDK
+1994 INC directory and a reference cartridge image. Run from the workspace
+root. All fixture changes and generated binaries live in a temporary directory.
+
+```sh
+cargo build --release -p gazm --bin gazm
+python3 scripts/check-t2k.py "$T2K_SOURCE" "$JAGUAR_INC" "$T2K_ROM"
+```
+
+Add `--baseline /path/to/older/gazm --runs 100` to validate both executables
+and compare fresh-process check and build times. Use `--gazm` to select
+another current executable. See [performance measurements](CHECK_PERFORMANCE.md#tempest-2000).
+
+The script adapts macro syntax and symbol spellings, applies the cartridge
+link addresses, and compiles YAK.S, VIDINIT.S, the YAKGPU.S loader and all
+nine GPU programs. It compares the stored sections and GPU records against
+the ROM and checks any trailing NOP omitted by the original longword packer.
+The archive lacks DIGITS.S and OBJ2D.DAT. The validator skips those spans
+(160 and 5,648 bytes) and verifies 117,210 bytes. This is a partial cartridge
+check. No game, SDK or ROM files are required on public CI.
+
 ## Known architectural risk
 
 The assembler is partway through a CPU abstraction refactor. The shared

@@ -34,17 +34,6 @@ impl GazmParser {
     }
 }
 
-pub fn is_parsing_macro_def(i: TSpan) -> bool {
-    i.extra().is_parsing_macro_def
-}
-
-pub fn set_parsing_macro(i: TSpan, v: bool) -> TSpan {
-    i.lift_extra(|e| ParseContext {
-        is_parsing_macro_def: v,
-        ..e
-    })
-}
-
 fn parse_macrodef_args(input: TSpan) -> PResult<Vec<String>> {
     parse_bracketed(sep_list0(get_label_string, Comma))(input)
 }

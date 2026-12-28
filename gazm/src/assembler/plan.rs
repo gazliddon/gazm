@@ -1,35 +1,59 @@
-#![forbid(unused_imports)]
-
 use crate::{frontend::AstNodeKind, gazmsymbols::SymbolScopeId, semantic::AstNodeId};
+use thin_vec::ThinVec;
 
-/// One statement of the assembled program, in final walk order.
-///
-/// The sizer walks the AST once and records, per statement, everything the
-/// compiler needs to emit bytes: the scope it was assembled in, the AST node
-/// it came from (for children, source positions and diagnostics), the *final*
-/// node kind (fixups such as `Org` -> `SetPc` are applied here, at plan-build
-/// time, instead of being carried as a side table), and the PC the sizer
-/// computed for it.
-///
-/// Control flow (macro expansion, `repeat` iteration) is already expanded:
-/// the plan is linear, and each body statement appears once per iteration.
-/// `bindings` carries the loop-index symbol values that must be in effect
-/// while the statement is processed — one entry per enclosing `repeat`, so
-/// nested loops stay correct without the compiler re-deriving anything.
+/// Statements in emission order. Most keep their AST encoding. Store only
+/// replacements (e.g. Org -> SetPc or extended -> direct) in a separate arena.
+/// Fixups belong to individual visits, since two iterations can size the
+/// same AST node differently.
+#[derive(Debug, Default, Clone)]
+pub struct AssemblyPlan {
+    entries: Vec<PlanEntry>,
+    fixups: Vec<AstNodeKind>,
+}
+
+/// One statement after expanding macros and loops.
 #[derive(Debug, Clone)]
 pub struct PlanEntry {
-    /// Scope this statement was assembled in.
     pub scope_id: u64,
-    /// The AST node this statement came from.
     pub node_id: AstNodeId,
-    /// The final node kind, with fixups already applied.
-    pub kind: AstNodeKind,
-    /// The PC (logical) the sizer computed for the start of this statement.
-    /// The compiler asserts the binary's write address matches before
-    /// processing, so any drift between sizing and emission is caught
-    /// immediately instead of silently corrupting the output.
+    /// Emission checks this logical address before writing any bytes.
     pub pc: usize,
-    /// Symbol values to set before processing, in application order.
-    /// Empty for statements outside any `repeat`.
-    pub bindings: Vec<(SymbolScopeId, i64)>,
+    /// Loop indices in application order, empty outside indexed loops.
+    pub bindings: ThinVec<(SymbolScopeId, i64)>,
+    fixup: Option<usize>,
+}
+
+impl AssemblyPlan {
+    pub fn entries(&self) -> &[PlanEntry] {
+        &self.entries
+    }
+
+    /// Pair each statement with its optional replacement in emission order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&PlanEntry, Option<&AstNodeKind>)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry, entry.fixup.map(|index| &self.fixups[index])))
+    }
+
+    pub(super) fn push(
+        &mut self,
+        scope_id: u64,
+        node_id: AstNodeId,
+        pc: usize,
+        fixup: Option<AstNodeKind>,
+        bindings: &[(SymbolScopeId, i64)],
+    ) {
+        let fixup = fixup.map(|kind| {
+            let index = self.fixups.len();
+            self.fixups.push(kind);
+            index
+        });
+        self.entries.push(PlanEntry {
+            scope_id,
+            node_id,
+            pc,
+            fixup,
+            bindings: bindings.into(),
+        });
+    }
 }

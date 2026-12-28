@@ -119,7 +119,7 @@ impl TokenizeRequest {
     }
 
     pub fn tokenize(&mut self) -> (AstTree, NewErrorCollector<FrontEndError>) {
-        use crate::frontend::{to_tokens_no_comment_with_errors, LexErrorKind};
+        use crate::frontend::{lex_for_parser, LexErrorKind};
 
         // The JRISC backend uses rmac-style text macros (`MACRO name` /
         // `ENDM` with `\1`..`\N` parameters and `\~label` local labels),
@@ -137,12 +137,23 @@ impl TokenizeRequest {
             }
         }
 
-        let (tokens, lex_errors) = to_tokens_no_comment_with_errors(source);
-        #[cfg(feature = "frontend-profile")]
-        super::profile::record(|p| p.tokens = tokens.len());
-
+        let item = AstNodeKind::TokenizedFile(source.file.clone(), self.parent.clone());
         let mut errors: NewErrorCollector<FrontEndError> =
             NewErrorCollector::new(self.opts.max_errors);
+
+        if !errors.is_over_max_errors() {
+            if let Some(tree) = super::batches::parse_streaming(self, source, &item) {
+                return (tree, errors);
+            }
+        }
+        #[cfg(feature = "frontend-profile")]
+        let started = std::time::Instant::now();
+        let (tokens, lex_errors) = lex_for_parser(source, !self.opts.no_async);
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| {
+            p.lex_ns = super::profile::elapsed(started);
+            p.tokens = tokens.len();
+        });
 
         for lex_error in lex_errors {
             let kind = match lex_error.kind {
@@ -157,7 +168,6 @@ impl TokenizeRequest {
             ));
         }
 
-        let item = AstNodeKind::TokenizedFile(source.file.clone(), self.parent.clone());
         if tokens.is_empty() {
             let position = source.get_position(0..0);
             return (
@@ -167,6 +177,12 @@ impl TokenizeRequest {
                 }),
                 errors,
             );
+        }
+
+        if !errors.has_errors() && !errors.is_over_max_errors() {
+            if let Some(tree) = super::batches::parse_batches(self, source, &tokens, &item) {
+                return (tree, errors);
+            }
         }
 
         #[cfg(feature = "frontend-profile")]
@@ -185,7 +201,7 @@ impl TokenizeRequest {
         let result = GazmParser::parse_all_with_resume(span);
 
         #[cfg(feature = "frontend-profile")]
-        super::profile::record(|p| p.parse_ns = super::profile::elapsed(started));
+        super::profile::record(|p| p.parse_ns += super::profile::elapsed(started));
         match result {
             Err(e) => errors.add_errors(e),
 
@@ -215,6 +231,30 @@ mod tests {
     use super::*;
     use crate::frontend::FrontEndErrorKind;
     use grl_sources::{AsmSource, SourceFile};
+
+    #[test]
+    fn large_late_includes_keep_discovery_order() {
+        let job = |bytes| FileJob {
+            path: PathBuf::new(),
+            parent: None,
+            site: Position::default(),
+            input: Input::Read { id: bytes, bytes },
+        };
+        let jobs = [1, 2, 30, 4].map(job);
+        assert!(prioritize_large_files(&jobs, 2));
+        assert!(!prioritize_large_files(&jobs, 4));
+        assert!(!prioritize_large_files(&jobs, 1));
+        assert!(!prioritize_large_files(&[1, 1, 10, 10].map(job), 2));
+        assert!(!prioritize_large_files(&[30, 4, 2, 1].map(job), 2));
+        assert!(!prioritize_large_files(&[5, 5, 5, 5].map(job), 2));
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let sizes = pool.install(|| run_parallel(jobs.into(), |job| job.size_hint()));
+        assert_eq!(sizes, [1, 2, 30, 4]);
+    }
 
     #[test]
     fn file_jobs_preserve_ids_editor_snapshots_and_read_errors() {
@@ -415,7 +455,7 @@ impl Assembler {
 
 enum Input {
     Snapshot(SourceFile),
-    Read(u64),
+    Read { id: u64, bytes: u64 },
 }
 
 struct FileJob {
@@ -426,16 +466,24 @@ struct FileJob {
 }
 
 impl FileJob {
+    fn size_hint(&self) -> u64 {
+        match &self.input {
+            Input::Snapshot(source) => source.get_entire_source().len() as u64,
+            Input::Read { bytes, .. } => *bytes,
+        }
+    }
+
     fn run(
         self,
         loader: &SourceFileLoader,
         opts: &Opts,
+        parallel: bool,
         names: &super::LabelNames,
         cache: Option<&super::disk_cache::Cache>,
     ) -> Result<(Option<PreparedSource>, TokenizeResult, bool), FrontEndError> {
         let (source_file, pending) = match self.input {
             Input::Snapshot(source) => (source, None),
-            Input::Read(id) => {
+            Input::Read { id, .. } => {
                 #[cfg(not(feature = "frontend-profile"))]
                 let prepared = loader.prepare_source(&self.path, id);
                 #[cfg(feature = "frontend-profile")]
@@ -457,7 +505,7 @@ impl FileJob {
                 (prepared.source().clone(), Some(prepared))
             }
         };
-        let request = TokenizeRequest {
+        let mut request = TokenizeRequest {
             source_file,
             names: names.clone(),
             requested_file: self.path,
@@ -466,12 +514,55 @@ impl FileJob {
             include_stack: Default::default(),
             opt_pos: Some(self.site),
         };
+        request.opts.no_async |= !parallel;
         let (tokens, hit) = match cache {
             Some(cache) => cache.parse(request),
             None => (request.to_result(), false),
         };
         Ok((pending, tokens, hit))
     }
+}
+
+/// Sorting small or balanced batches costs more than it saves. Use the
+/// first worker-sized group as a baseline for the remaining ready files.
+fn prioritize_large_files(jobs: &[FileJob], workers: usize) -> bool {
+    if workers < 2 || jobs.len() <= workers {
+        return false;
+    }
+    // Prioritise a late file only when it is both unusually large relative
+    // to the initial jobs and big enough to dominate one worker's share.
+    let (first, pending) = jobs.split_at(workers);
+    let largest = pending.iter().map(FileJob::size_hint).max().unwrap_or(0);
+    let bytes = |group: &[FileJob]| {
+        group
+            .iter()
+            .map(|job| u128::from(job.size_hint()))
+            .sum::<u128>()
+    };
+    let first_bytes = bytes(first);
+    let scaled = u128::from(largest) * workers as u128;
+    scaled > 2 * first_bytes && scaled > first_bytes + bytes(pending)
+}
+
+fn run_parallel<T: Send>(jobs: Vec<FileJob>, run: impl Fn(FileJob) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    if !prioritize_large_files(&jobs, rayon::current_num_threads()) {
+        return jobs.into_par_iter().map(run).collect();
+    }
+
+    // A file's ID was assigned before scheduling. Keep its result in the
+    // original slot so errors and the next level of includes stay ordered.
+    let mut slots = Vec::with_capacity(jobs.len());
+    slots.resize_with(jobs.len(), || None);
+    let mut queue: Vec<_> = jobs.into_iter().zip(&mut slots).collect();
+    queue.sort_by_key(|(job, _)| std::cmp::Reverse(job.size_hint()));
+    rayon::scope_fifo(|scope| {
+        for (job, slot) in queue {
+            let run = &run;
+            scope.spawn_fifo(move |_| *slot = Some(run(job)));
+        }
+    });
+    slots.into_iter().flatten().collect()
 }
 
 pub fn tokenize_serial(ctx: &mut Assembler) -> Result<(), NewErrorCollector<FrontEndError>> {
@@ -503,28 +594,36 @@ fn tokenize_project(
 
     // Discover dependencies once per file. The AST builder handles individual
     // include sites and reports cycles with their source locations.
+    let mut project_nodes = 0;
     let mut discovered = HashSet::from([project_file.clone()]);
     let mut paths = std::collections::HashMap::new();
 
-    let mut files_to_tokenize = vec![(Position::default(), project_file, None)];
+    // Only newly discovered includes need a size hint. The root runs alone
+    // and revisits of parsed files only discover more dependencies.
+    let mut files_to_tokenize = vec![(Position::default(), project_file, None, 0)];
     // Only the coordinator assigns IDs. A failed read may leave a gap,
     // but worker completion order never changes another file's ID.
     let mut next_id = ctx.sources().get_next_id();
     while !files_to_tokenize.is_empty() {
         let mut jobs = Vec::new();
         let mut next = Vec::new();
-        for (site, path, parent) in files_to_tokenize {
+        for (site, path, parent, bytes) in files_to_tokenize {
             if let Some(cached) = ctx.cached_tokens(&path) {
+                project_nodes += cached.tree.ids().len();
                 crate::messages::record_token_cache_hit();
                 debug_mess!("TOKES: Got {:?}", path);
                 for (site, name) in cached.get_includes() {
                     if paths.contains_key(&name) {
                         continue;
                     }
-                    match ctx.get_full_path(&name) {
-                        Ok(path) => {
+                    match ctx
+                        .source_file_loader
+                        .source_search_paths
+                        .resolve_with_size(&name)
+                    {
+                        Ok((path, size)) => {
                             if discovered.insert(path.clone()) {
-                                next.push((site, path.clone(), parent.clone()));
+                                next.push((site, path.clone(), parent.clone(), size));
                             }
                             paths.insert(name, path);
                         }
@@ -541,7 +640,7 @@ fn tokenize_project(
                 Err(_) => {
                     let id = next_id;
                     next_id += 1;
-                    Input::Read(id)
+                    Input::Read { id, bytes }
                 }
             };
             jobs.push(FileJob {
@@ -562,17 +661,16 @@ fn tokenize_project(
             job.run(
                 &ctx.source_file_loader,
                 &ctx.opts,
+                parallel,
                 &ctx.token_store.names,
                 cache.as_ref(),
             )
         };
         #[cfg(feature = "frontend-profile")]
         let run = |job: FileJob| super::profile::track(start, &job.path.clone(), || run(job));
-        // Indexed parallel collection preserves discovery order for diagnostics.
         let results: Vec<_> = crate::messages::phase("load_lex_parse", || {
             if parallel && jobs.len() > 1 {
-                use rayon::prelude::*;
-                jobs.into_par_iter().map(run).collect()
+                run_parallel(jobs, run)
             } else {
                 jobs.into_iter().map(run).collect()
             }
@@ -609,12 +707,18 @@ fn tokenize_project(
             if tokens.has_errors() {
                 errors.add_errors(tokens.errors.clone());
             } else {
-                next.push((site, request.requested_file.clone(), request.parent.clone()));
+                next.push((
+                    site,
+                    request.requested_file.clone(),
+                    request.parent.clone(),
+                    0,
+                ));
             }
             ctx.get_token_store_mut().add_tokens(tokens);
         }
         files_to_tokenize = next;
     }
+    ctx.token_store.project_nodes = project_nodes;
     ctx.token_store.include_paths = paths;
     errors.to_result()
 }

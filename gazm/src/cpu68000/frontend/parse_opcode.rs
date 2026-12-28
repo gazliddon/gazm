@@ -1,6 +1,6 @@
 #![deny(unused_imports)]
 use crate::frontend::{
-    err_fatal, fatal, from_item_children_tspan, from_item_tspan, get_label_string, get_text,
+    ascii_lowercase, err_fatal, fatal, from_item_children_tspan, from_item_tspan, get_str,
     parse_expr, AstNodeKind, CpuAssemblyErrorKind, CpuSpecific, FrontEndError, NodeId, PResult,
     TSpan, TokenKind,
 };
@@ -8,7 +8,7 @@ use crate::frontend::{
 use crate::cpu68000::isa::table;
 use crate::cpukind::CpuKind::Cpu68000 as Cpu;
 
-use unraveler::{alt, kind, match_item, match_span as ms, preceded, Collection, Parser};
+use unraveler::{alt, match_item, match_span as ms, preceded, Collection, Parser};
 
 use emu68000::isa::{Form, Size};
 
@@ -22,71 +22,62 @@ use NodeKind68000::OpCode;
 // mnemonic + size suffix
 
 fn suffix_size(text: &str) -> Option<Size> {
-    match text.to_ascii_lowercase().as_str() {
-        ".b" => Some(Size::B),
-        ".w" => Some(Size::W),
-        ".l" => Some(Size::L),
-        // `.s` is MadMac's explicit short branch spelling.
-        ".s" => Some(Size::B),
+    match text.as_bytes() {
+        [b'.', b'b' | b'B' | b's' | b'S'] => Some(Size::B),
+        [b'.', b'w' | b'W'] => Some(Size::W),
+        [b'.', b'l' | b'L'] => Some(Size::L),
         _ => None,
     }
 }
 
-// ---------------------------------------------------------------------------
-// registers
-
-fn reg_num(input: TSpan, prefix: char) -> Option<(u8, TSpan)> {
-    let (rest, (sp, _)) = ms(get_label_string)(input).ok()?;
-    let t = get_text(sp).to_ascii_uppercase();
-    if t.starts_with(prefix) {
-        if let Ok(n) = t[1..].parse::<u8>() {
-            if n < 8 {
-                return Some((n, rest));
-            }
-        }
+fn identifier(input: TSpan) -> Option<(TSpan, TSpan)> {
+    let mut kind = input.first()?.kind;
+    if !matches!(kind, TokenKind::Identifier | TokenKind::Label) {
+        return None;
     }
-    None
+    kind.parse(input).ok()
 }
 
-fn parse_dn(input: TSpan) -> Option<(u8, TSpan)> {
-    reg_num(input, 'D')
-}
-fn parse_an(input: TSpan) -> Option<(u8, TSpan)> {
-    if let Some((n, rest)) = reg_num(input, 'A') {
-        return Some((n, rest));
+fn register(text: &str) -> Option<Ea68000> {
+    if text.eq_ignore_ascii_case("sp") {
+        return Some(Ea68000::An(7));
     }
-    // `sp` is MadMac's alias for A7.
-    let (rest, (sp, _)) = ms(get_label_string)(input).ok()?;
-    if get_text(sp).eq_ignore_ascii_case("sp") {
-        return Some((7, rest));
-    }
-    None
+    let make = match text.as_bytes().first()? {
+        b'a' | b'A' => Ea68000::An,
+        b'd' | b'D' => Ea68000::Dn,
+        _ => return None,
+    };
+    let n = text[1..].parse::<u8>().ok()?;
+    (n < 8).then(|| make(n))
 }
 
-/// `Dn` / `An`
 fn parse_reg(input: TSpan) -> Option<(Ea68000, TSpan)> {
-    if let Some((n, rest)) = parse_dn(input) {
-        return Some((Ea68000::Dn(n), rest));
+    let (rest, sp) = identifier(input)?;
+    Some((register(get_str(&sp))?, rest))
+}
+
+fn parse_an(input: TSpan) -> Option<(u8, TSpan)> {
+    match parse_reg(input)? {
+        (Ea68000::An(n), rest) => Some((n, rest)),
+        _ => None,
     }
-    if let Some((n, rest)) = parse_an(input) {
-        return Some((Ea68000::An(n), rest));
+}
+
+fn numbered_reg(input: TSpan) -> Option<(u8, bool, TSpan)> {
+    match parse_reg(input)? {
+        (Ea68000::Dn(n), rest) => Some((n, false, rest)),
+        (Ea68000::An(n), rest) => Some((n, true, rest)),
+        _ => None,
     }
-    None
 }
 
 /// index register: `Dn`/`An` with optional `.w`/`.l` and `*2/*4/*8`
 fn parse_index(input: TSpan) -> Option<((u8, bool, u8, bool), TSpan)> {
-    let (n, is_a, rest) = if let Some((n, rest)) = parse_dn(input) {
-        (n, false, rest)
-    } else if let Some((n, rest)) = parse_an(input) {
-        (n, true, rest)
-    } else {
-        return None;
-    };
+    let (n, is_a, rest) = numbered_reg(input)?;
     let (rest, long) = match rest.first().map(|t| t.kind) {
         Some(TokenKind::Identifier) => {
-            let (rest, (_, txt)) = ms(get_label_string)(rest).ok()?;
-            match suffix_size(txt.as_ref()) {
+            let (rest, label) = identifier(rest)?;
+            match suffix_size(get_str(&label)) {
                 Some(Size::L) => (rest, true),
                 Some(_) => (rest, false),
                 None => return None,
@@ -139,45 +130,23 @@ fn parse_paren_reg(input: TSpan) -> Option<(Ea68000, TSpan)> {
 
 /// The `.w`/`.l` suffix token after an expression (a dot-label identifier).
 fn parse_size_suffix(input: TSpan) -> Option<(Size, TSpan)> {
-    let (rest, (_, txt)) = ms(get_label_string)(input).ok()?;
-    suffix_size(txt.as_ref()).map(|s| (s, rest))
+    let (rest, label) = identifier(input)?;
+    suffix_size(get_str(&label)).map(|s| (s, rest))
 }
 
 // ---------------------------------------------------------------------------
 // expression-bearing forms
 
-/// `expr(An[,Xn])` / `expr(PC[,Xn])`. A bare-identifier base is built
-/// manually so the expression parser's function-call form can't swallow
-/// the parens.
-fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
-    let (rest, expr): (TSpan, NodeId) = if input
-        .first()
-        .is_some_and(|t| matches!(t.kind, TokenKind::Identifier | TokenKind::Label))
-    {
-        let (rest, sp) = kind::<TSpan<'_>, FrontEndError>(TokenKind::Identifier)(input).ok()?;
-        if !rest
-            .first()
-            .is_some_and(|t| t.kind == TokenKind::OpenBracket)
-        {
-            return None;
-        }
-        let base = sp.extra().intern(crate::frontend::get_str(&sp));
-        (
-            rest,
-            from_item_tspan(AstNodeKind::Label(LabelDefinition::Text(base)), sp),
-        )
-    } else {
-        let (rest, (_, node)) = ms(parse_expr)(input).ok()?;
-        (rest, node)
-    };
-    let (rest, _) = TokenKind::OpenBracket.parse(rest).ok()?;
+/// Parse the register part of a displacement address.
+fn displacement(input: TSpan) -> Option<(Ea68000, TSpan)> {
+    let (rest, _) = TokenKind::OpenBracket.parse(input).ok()?;
 
     // base register: An or PC
     let (is_pc, an, rest) = match parse_an(rest) {
         Some((an, rest)) => (false, an, rest),
         None => {
-            let (rest, (_, txt)) = ms(get_label_string)(rest).ok()?;
-            if txt.eq_ignore_ascii_case("pc") {
+            let (rest, label) = identifier(rest)?;
+            if get_str(&label).eq_ignore_ascii_case("pc") {
                 (true, 0, rest)
             } else {
                 return None;
@@ -211,18 +180,7 @@ fn parse_disp_paren(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
         },
         (false, None) => Ea68000::Disp16(an),
     };
-    Some((ea, rest, expr))
-}
-
-/// `expr.w` / `expr.l`
-fn parse_abs_suffix(input: TSpan) -> Option<(Ea68000, TSpan, NodeId)> {
-    let (rest, (_, expr)) = ms(parse_expr)(input).ok()?;
-    let (size, rest) = parse_size_suffix(rest)?;
-    let ea = match size {
-        Size::W => Ea68000::AbsW,
-        _ => Ea68000::AbsL,
-    };
-    Some((ea, rest, expr))
+    Some((ea, rest))
 }
 
 /// `(expr).w` / `(expr).l`
@@ -251,16 +209,10 @@ fn parse_reglist(input: TSpan) -> Option<(MovemList, TSpan)> {
     let mut list: MovemList = Vec::new();
     let mut cur = input;
     loop {
-        let (n, is_a, rest) = if let Some((n, rest)) = parse_dn(cur) {
-            (n, false, rest)
-        } else if let Some((n, rest)) = parse_an(cur) {
-            (n, true, rest)
-        } else {
-            return None;
-        };
+        let (n, is_a, rest) = numbered_reg(cur)?;
         let (last, rest) = if rest.first().is_some_and(|t| t.kind == TokenKind::Minus) {
             let (rest, _) = TokenKind::Minus.parse(rest).ok()?;
-            let (n2, rest) = parse_dn(rest).or_else(|| parse_an(rest))?;
+            let (n2, _, rest) = numbered_reg(rest)?;
             (n2, rest)
         } else {
             (n, rest)
@@ -280,44 +232,67 @@ fn parse_reglist(input: TSpan) -> Option<(MovemList, TSpan)> {
 // one operand
 
 fn parse_operand(input: TSpan) -> Option<(Operand68000, TSpan, Option<NodeId>)> {
-    if let Some((ea, rest, expr)) = parse_imm(input) {
+    use TokenKind::*;
+    let first = input.first()?.kind;
+    if first == Hash {
+        let (ea, rest, expr) = parse_imm(input)?;
         return Some((Operand68000::Ea(ea), rest, Some(expr)));
     }
-    if let Some((ea, rest)) = parse_paren_reg(input) {
-        return Some((Operand68000::Ea(ea), rest, None));
-    }
-    if let Some((ea, rest, expr)) = parse_paren_abs(input) {
-        return Some((Operand68000::Ea(ea), rest, Some(expr)));
-    }
-    if let Some((ea, rest, expr)) = parse_disp_paren(input) {
-        return Some((Operand68000::Ea(ea), rest, Some(expr)));
-    }
-    if let Some((ea, rest, expr)) = parse_abs_suffix(input) {
-        return Some((Operand68000::Ea(ea), rest, Some(expr)));
-    }
-    if let Some((ea, rest)) = parse_reg(input) {
-        return Some((Operand68000::Ea(ea), rest, None));
-    }
-    // special registers: sr / ccr (MadMac keywords)
-    if input
-        .first()
-        .is_some_and(|t| t.kind == TokenKind::Identifier)
-    {
-        let (rest, (_, txt)) = ms(get_label_string)(input).ok()?;
-        let l = txt.to_ascii_lowercase();
-        let ea = match l.as_str() {
-            "sr" => Some(Ea68000::Sr),
-            "ccr" => Some(Ea68000::Ccr),
-            _ => None,
-        };
-        if let Some(ea) = ea {
+    if matches!(first, OpenBracket | Minus) {
+        if let Some((ea, rest)) = parse_paren_reg(input) {
             return Some((Operand68000::Ea(ea), rest, None));
         }
+        if let Some((ea, rest, expr)) = parse_paren_abs(input) {
+            return Some((Operand68000::Ea(ea), rest, Some(expr)));
+        }
     }
-    if let Ok((rest, (_, expr))) = ms(parse_expr)(input) {
-        return Some((Operand68000::Ea(Ea68000::Abs), rest, Some(expr)));
+
+    // A standalone register needs no expression node. Leave suffixed
+    // and displacement forms to the address parsers below.
+    let mut reg = None;
+    if let Some((rest, label)) = identifier(input) {
+        let text = get_str(&label);
+        // Recognise symbol(An) before the expression parser treats it as a call.
+        if first == Identifier && rest.first().is_some_and(|t| t.kind == OpenBracket) {
+            if let Some((ea, rest)) = displacement(rest) {
+                return Some((Operand68000::Ea(ea), rest, Some(symbol_node(text, label))));
+            }
+        }
+        let ea = match first {
+            Identifier if text.eq_ignore_ascii_case("sr") => Some(Ea68000::Sr),
+            Identifier if text.eq_ignore_ascii_case("ccr") => Some(Ea68000::Ccr),
+            _ => register(text),
+        };
+        if let Some(ea) = ea {
+            if rest.is_empty() || rest.first()?.kind == Comma {
+                return Some((Operand68000::Ea(ea), rest, None));
+            }
+            reg = Some((ea, rest));
+        }
     }
-    None
+    let parsed = parse_expr(input).ok();
+    if let Some((rest, expr)) = parsed {
+        if !matches!(first, Identifier | Label)
+            && rest.first().is_some_and(|t| t.kind == OpenBracket)
+        {
+            if let Some((ea, rest)) = displacement(rest) {
+                return Some((Operand68000::Ea(ea), rest, Some(expr)));
+            }
+        }
+        if let Some((size, rest)) = parse_size_suffix(rest) {
+            let ea = if size == Size::W {
+                Ea68000::AbsW
+            } else {
+                Ea68000::AbsL
+            };
+            return Some((Operand68000::Ea(ea), rest, Some(expr)));
+        }
+    }
+    if let Some((ea, rest)) = reg {
+        return Some((Operand68000::Ea(ea), rest, None));
+    }
+    let (rest, expr) = parsed?;
+    Some((Operand68000::Ea(Ea68000::Abs), rest, Some(expr)))
 }
 
 // ---------------------------------------------------------------------------
@@ -486,70 +461,41 @@ fn form_matches(
 // ---------------------------------------------------------------------------
 // entry
 
-/// Parse one operand pair; returns the matched row, the parsed operands,
-/// the expression children, and the rest.
+/// Parse operands once, including at most one expression per operand.
 fn parse_opcode_operands<'a>(
     input: TSpan<'a>,
     sp: TSpan<'a>,
-    rows: Vec<usize>,
-) -> PResult<'a, (usize, Instr68000, Vec<NodeId>)> {
-    let is_movem = rows.iter().any(|&i| {
-        matches!(
-            table().row(i).form,
-            Form::MovemRe | Form::MovemEr | Form::MovemPd
-        )
-    });
-
-    let (rest, (op1, expr1)) = if is_movem {
-        if let Some((list, rest)) = parse_reglist(input) {
-            (rest, (Some(Operand68000::Movem(list)), None))
-        } else {
-            match parse_operand(input) {
-                Some((op, rest, expr)) => (rest, (Some(op), expr)),
-                None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-            }
-        }
+    is_movem: bool,
+) -> PResult<'a, (Instr68000, smallvec::SmallVec<[NodeId; 2]>)> {
+    let mismatch = || fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch);
+    let list =
+        |input| parse_reglist(input).map(|(regs, rest)| (Operand68000::Movem(regs), rest, None));
+    let (first, rest, expr1) = if is_movem {
+        list(input).or_else(|| parse_operand(input))
     } else {
-        match parse_operand(input) {
-            Some((op, rest, expr)) => (rest, (Some(op), expr)),
-            None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-        }
-    };
+        parse_operand(input)
+    }
+    .ok_or_else(mismatch)?;
 
-    let (rest, (op2, expr2)) = match rest.first().map(|t| t.kind) {
-        Some(TokenKind::Comma) => {
-            let (rest, _) = TokenKind::Comma.parse(rest).ok().unwrap();
-            if is_movem && matches!(op1, Some(Operand68000::Ea(_))) {
-                match parse_reglist(rest) {
-                    Some((list, rest)) => (rest, (Some(Operand68000::Movem(list)), None)),
-                    None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-                }
-            } else {
-                match parse_operand(rest) {
-                    Some((op, rest, expr)) => (rest, (Some(op), expr)),
-                    None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-                }
-            }
+    let (rest, op2, expr2) = if rest.first().is_some_and(|t| t.kind == TokenKind::Comma) {
+        let (rest, _) = TokenKind::Comma.parse(rest)?;
+        let (second, rest, expr) = if is_movem && matches!(first, Operand68000::Ea(_)) {
+            list(rest)
+        } else {
+            parse_operand(rest)
         }
-        _ => (rest, (None, None)),
+        .ok_or_else(mismatch)?;
+        (rest, Some(second), expr)
+    } else {
+        (rest, None, None)
     };
 
     let ins = Instr68000 {
-        op1,
+        op1: Some(first),
         op2,
         short: false,
     };
-    let row = rows
-        .iter()
-        .copied()
-        .find(|&i| form_matches(table().row(i).form, table().row(i), &ins.op1, &ins.op2));
-
-    let row = match row {
-        Some(r) => r,
-        None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-    };
-
-    let mut children = Vec::new();
+    let mut children = smallvec::SmallVec::new();
     if let Some(e) = expr1 {
         children.push(e);
     }
@@ -557,39 +503,29 @@ fn parse_opcode_operands<'a>(
         children.push(e);
     }
 
-    Ok((rest, (row, ins, children)))
+    Ok((rest, (ins, children)))
 }
 
 pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     // mnemonic (an identifier or classified opcode) plus an optional
     // trailing `.b`/`.w`/`.l` suffix token.
-    let (rest, sp, mn, suffix) = {
-        use TokenKind::{CpuOpcode, Identifier, Label};
-        let (rest, (msp, matched)) = ms(alt((CpuOpcode(Cpu), Identifier, Label)))(input)?;
-        let text = get_text(matched).to_ascii_lowercase();
-        let mut rest = rest;
-        let mut suffix = None;
-        if let Some((s, r)) = parse_size_suffix(rest) {
-            suffix = Some(s);
-            rest = r;
-        }
-        let (mn, embedded) = match text.rsplit_once('.') {
-            Some((m, s)) if suffix_size(&format!(".{s}")).is_some() => {
-                (m.to_string(), suffix_size(&format!(".{s}")))
-            }
-            _ => (text, None),
-        };
-        if suffix.is_none() {
-            suffix = embedded;
-        }
-        (rest, msp, mn, suffix)
+    use TokenKind::{CpuOpcode, Identifier, Label};
+    let (rest, (sp, matched)) = ms(alt((CpuOpcode(Cpu), Identifier, Label)))(input)?;
+    let text = ascii_lowercase(get_str(&matched));
+    let (mn, embedded) = text
+        .rfind('.')
+        .and_then(|i| suffix_size(&text[i..]).map(|size| (&text[..i], Some(size))))
+        .unwrap_or((&text, None));
+    let (suffix, rest) = match parse_size_suffix(rest) {
+        Some((size, rest)) => (Some(size), rest),
+        None => (embedded, rest),
     };
 
     // dc.b / dc.w / dc.l data directives and ds.b / ds.w / ds.l space
     // reservations (MadMac spellings).
     if mn == "dc" || mn == "ds" {
         let size = suffix.ok_or_else(|| fatal(sp, CpuAssemblyErrorKind::MissingOperand))?;
-        let item = match (mn.as_str(), size) {
+        let item = match (mn, size) {
             ("dc", Size::B) => AstNodeKind::EmitBytes(0),
             ("dc", Size::W) => AstNodeKind::EmitWords(0),
             ("dc", Size::L) => AstNodeKind::EmitLongs(0),
@@ -622,28 +558,11 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         return Ok((rest, node));
     }
 
-    let mut rows = table()
-        .lookup(&mn, suffix)
+    let rows = table()
+        .lookup(mn, suffix)
         .ok_or_else(|| fatal(sp, CpuAssemblyErrorKind::UnknownOpcode("68000")))?;
 
-    // A `.b`/`.s` suffix on a branch mnemonic forces the 8-bit form
-    // (MadMac m_br: SIZB/SIZS = short; the bare form auto-extends).
-    let mut short = false;
-    if suffix == Some(Size::B) {
-        if let Some(bare) = table().lookup(&mn, None) {
-            let bcc8: Vec<usize> = bare
-                .iter()
-                .copied()
-                .filter(|&i| table().row(i).form == Form::Bcc8)
-                .collect();
-            if !bcc8.is_empty() {
-                short = true;
-                rows = bcc8;
-            }
-        }
-    }
-
-    // no operands: inherent forms (nop, rts, dc.w special-cased below)
+    // Inherent forms (nop, rts).
     if rest.is_empty() {
         let row = rows
             .iter()
@@ -666,35 +585,26 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
         return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch);
     }
 
-    let (rest, (row, mut ins, children)) = match parse_opcode_operands(rest, sp, rows.clone()) {
-        Ok(x) => x,
-        // MadMac: `sub #imm,<ea>` assembles as `subi` and `cmp a1,a0`
-        // as `cmpa` (the base mnemonic lacks those forms). Retry with
-        // each alias until one matches.
-        Err(_) => {
-            let aliases: [Option<Vec<usize>>; 2] = [
-                table().alias_rows(&mn, suffix),
-                table().an_alias_rows(&mn, suffix),
-            ];
-            let mut matched = None;
-            for candidate in aliases.into_iter().flatten() {
-                if let Ok((rest2, (row2, ins2, children2))) =
-                    parse_opcode_operands(rest, sp, candidate)
-                {
-                    let mut ins = ins2;
-                    ins.short = short;
-                    let node = from_item_children_tspan(OpCode(row2, ins), &children2, sp);
-                    matched = Some((rest2, node));
-                    break;
-                }
-            }
-            match matched {
-                Some((rest2, node)) => return Ok((rest2, node)),
-                None => return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch),
-            }
-        }
+    let is_movem = rows.iter().any(|&i| {
+        matches!(
+            table().row(i).form,
+            Form::MovemRe | Form::MovemEr | Form::MovemPd
+        )
+    });
+    let (rest, (mut ins, children)) = parse_opcode_operands(rest, sp, is_movem)?;
+    // MadMac aliases share the base instruction's operand syntax. Only
+    // retry row selection so expressions enter the arena once.
+    let select = |rows: &[usize]| {
+        rows.iter().copied().find(|&i| {
+            let row = table().row(i);
+            form_matches(row.form, row, &ins.op1, &ins.op2)
+        })
     };
-    ins.short = short;
+    let row = select(rows)
+        .or_else(|| table().alias_rows(mn, suffix).and_then(select))
+        .or_else(|| table().an_alias_rows(mn, suffix).and_then(select))
+        .ok_or_else(|| fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch))?;
+    ins.short = suffix == Some(Size::B) && table().row(row).form == Form::Bcc8;
     let item = OpCode(row, ins);
     let node = from_item_children_tspan(item, &children, sp);
     Ok((rest, node))

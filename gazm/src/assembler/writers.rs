@@ -5,7 +5,7 @@ use crate::{
     astformat, debug_mess,
     error::GResult,
     info_mess, interesting_mess,
-    messages::{info, phase, status},
+    messages::{info, measured, phase, record_phase, status},
     opts::BinReference,
     status_err,
 };
@@ -16,7 +16,10 @@ use grl_utils::{hash::get_hash, FileIo};
 use anyhow::Context as AnyContext;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 // Version 3 reflects the compact source-mapping indexes and single-separator
 // symbol syntax serialization; version 4 adds the optional `TargetInfo`
@@ -83,38 +86,55 @@ enum AccessType {
     ReadWrite,
 }
 
+// Timings travel with the result because either encoder can run on a
+// different Rayon worker from the one capturing the target report.
+struct EncodedArtifact {
+    bytes: Vec<u8>,
+    serialize: std::time::Duration,
+    envelope: std::time::Duration,
+}
+
 fn encode_artifact<T: Serialize>(
     magic: &[u8; 4],
     target_info: Option<&TargetInfo>,
     value: &T,
-) -> GResult<Vec<u8>> {
-    let payload = bincode::serialize(value).context("Unable to serialize binary artifact")?;
-
-    // The header block is length-prefixed and inserted between the fixed
-    // envelope and the payload; version and flags advertise it (contract
-    // §4). Since v5 the header is a rmp-serde *named map*, so fields can
-    // be added freely: readers default missing fields and ignore unknown
-    // ones. v4 (bincode, positional) is frozen for old-file compat.
-    let mut body = Vec::with_capacity(payload.len());
-    let (version, flags) = if let Some(info) = target_info {
-        let header =
-            rmp_serde::to_vec_named(info).context("Unable to serialize TargetInfo header")?;
-        body.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        body.extend_from_slice(&header);
-        (ARTIFACT_VERSION_NAMED_HEADER, FLAG_HAS_TARGET_INFO)
-    } else {
-        (ARTIFACT_VERSION, 0)
-    };
-    body.extend_from_slice(&payload);
-
-    let payload_len = u64::try_from(body.len()).context("Binary artifact is too large")?;
-    let mut output = Vec::with_capacity(16 + body.len());
-    output.extend_from_slice(magic);
-    output.extend_from_slice(&version.to_le_bytes());
-    output.extend_from_slice(&flags.to_le_bytes());
-    output.extend_from_slice(&payload_len.to_le_bytes());
-    output.extend_from_slice(&body);
-    Ok(output)
+) -> GResult<EncodedArtifact> {
+    // Stream the payload straight into its envelope. The body length is
+    // unknown until serialization finishes, so backpatch it at the end.
+    const LENGTH: std::ops::Range<usize> = 8..16;
+    const PREFIX: usize = LENGTH.end;
+    let (bytes, envelope) = measured(|| -> GResult<Vec<u8>> {
+        let (version, flags) = if target_info.is_some() {
+            (ARTIFACT_VERSION_NAMED_HEADER, FLAG_HAS_TARGET_INFO)
+        } else {
+            (ARTIFACT_VERSION, 0)
+        };
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(magic);
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        if let Some(info) = target_info {
+            // Version 5 carries a length-prefixed MessagePack named map.
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            rmp_serde::encode::write_named(&mut bytes, info)
+                .context("Unable to serialize TargetInfo header")?;
+            let size = u64::try_from(bytes.len() - PREFIX - 8)
+                .context("TargetInfo header is too large")?;
+            bytes[PREFIX..PREFIX + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        Ok(bytes)
+    });
+    let mut bytes = bytes?;
+    let (result, serialize) = measured(|| bincode::serialize_into(&mut bytes, value));
+    result.context("Unable to serialize binary artifact")?;
+    let body_len = u64::try_from(bytes.len() - PREFIX).context("Binary artifact is too large")?;
+    bytes[LENGTH].copy_from_slice(&body_len.to_le_bytes());
+    Ok(EncodedArtifact {
+        bytes,
+        serialize,
+        envelope,
+    })
 }
 
 fn join_paths<P: AsRef<Path>, I: Iterator<Item = P>>(i: I, sep: &str) -> String {
@@ -135,61 +155,93 @@ impl Assembler {
     /// Write any outputs that need writing
     pub fn write_outputs(&mut self) -> GResult<()> {
         status("Writing files", |_| {
-            phase("write_roms", || self.write_bin_chunks())?;
-            phase("checksums", || self.checksum_report());
-            self.write_metadata_outputs()?;
+            self.write_roms_and_metadata()?;
             self.write_deps_file()?;
             self.write_ast_file()?;
             Ok(())
         })
     }
 
-    fn write_bin_chunks(&mut self) -> GResult<()> {
-        for bin_to_write in &self.asm_out.bin_to_write_chunks {
-            if let Some(parent) = bin_to_write.bin_desc.file.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Unable to create output directory {parent:?}"))?;
+    fn write_roms_and_metadata(&mut self) -> GResult<()> {
+        let (dirs, dir_time) = measured(|| -> GResult<()> {
+            for bin_to_write in &self.asm_out.bin_to_write_chunks {
+                if let Some(parent) = bin_to_write.bin_desc.file.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("Unable to create output directory {parent:?}"))?;
+                }
             }
-        }
-        info("Writing binary chunks", |_| {
-            let writes = self
-                .asm_out
-                .bin_to_write_chunks
+            Ok(())
+        });
+        record_phase("rom_directories", dir_time);
+        dirs?;
+        let chunks = &self.asm_out.bin_to_write_chunks;
+        let overlap = !chunks.is_empty()
+            && matches!(
+                self.opts.metadata,
+                Some(crate::opts::Metadata::Derived(true) | crate::opts::Metadata::File(_))
+            );
+        // When encoders are active, one ROM writer per target avoids
+        // contention. ROM-only targets can use the pool for distinct paths.
+        let parallel = !overlap && chunks.len() > 1 && {
+            let mut paths = std::collections::HashSet::with_capacity(chunks.len());
+            chunks
                 .iter()
-                .map(|bin_to_write| {
-                    (
-                        bin_to_write.data.clone(),
-                        bin_to_write.bin_desc.file.clone(),
-                        bin_to_write.bin_desc.addr.clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
+                .all(|chunk| paths.insert(&chunk.bin_desc.file))
+        };
+        let write = || {
+            let save = |chunk: &grl_sources::BinToWrite| {
+                let file = &chunk.bin_desc.file;
+                fs::write(file, &chunk.data)
+                    .with_context(|| format!("Unable to write binary file {file:?}"))
+            };
+            measured(|| {
+                if parallel {
+                    chunks.par_iter().map(save).collect::<Vec<_>>()
+                } else {
+                    chunks.iter().map(save).collect()
+                }
+            })
+        };
 
-            let results = writes
-                .par_iter()
-                .map(|(data, file, _range)| {
-                    fs::write(file, data)
-                        .with_context(|| format!("Unable to write binary file {file:?}"))
-                })
-                .collect::<Vec<_>>();
-
-            for ((_, file, range), result) in writes.iter().zip(results) {
-                result?;
-                self.source_file_loader.add_to_files_written(file.clone());
-                debug_mess!(
-                    "Written binary: {:?} ${:x} ${:x}",
-                    file,
-                    range.start,
-                    range.len()
-                );
+        let (results, write_time, metadata) = info("Writing binary chunks", |_| {
+            let encode = || self.encode_metadata();
+            if !overlap {
+                let (results, elapsed) = write();
+                return (results, elapsed, encode());
             }
-            Ok::<(), anyhow::Error>(())
-        })?;
-
+            // Keep metadata timings on the target thread. Both jobs borrow
+            // the ROMs, and the scope joins all writes before metadata is saved.
+            let mut results = Vec::new();
+            let mut elapsed = std::time::Duration::ZERO;
+            let metadata = rayon::in_place_scope(|scope| {
+                scope.spawn(|_| (results, elapsed) = write());
+                encode()
+            });
+            (results, elapsed, metadata)
+        });
+        record_phase("rom_write", write_time);
+        record_phase("write_roms", dir_time + write_time);
+        for (chunk, result) in chunks.iter().zip(results) {
+            result?;
+            let desc = &chunk.bin_desc;
+            self.source_file_loader
+                .add_to_files_written(desc.file.clone());
+            debug_mess!(
+                "Written binary: {:?} ${:x} ${:x}",
+                desc.file,
+                desc.addr.start,
+                desc.addr.len()
+            );
+        }
+        // Preserve error precedence and never replace metadata after a failed ROM write.
+        phase("checksums", || self.checksum_report());
+        if let Some((path, data)) = metadata? {
+            Self::write_metadata(&path, &data)?;
+        }
         Ok(())
     }
 
-    /// Encode the source map and symbols in parallel, then write one bundle.
+    /// Encode the source map and symbols in parallel into one bundle.
     /// Versioned envelopes let readers reject unsupported formats.
     ///
     /// Writing is driven by the `metadata` option (contract §5):
@@ -199,56 +251,58 @@ impl Assembler {
     /// envelopes concatenated back to back, each carrying the
     /// `TargetInfo` header. The old two-file `.map`/`.sym` layout is
     /// removed.
-    fn write_metadata_outputs(&self) -> GResult<()> {
+    fn encode_metadata(&self) -> GResult<Option<(PathBuf, Vec<u8>)>> {
         let Some((target, bundle_path)) = self.metadata_paths()? else {
-            return Ok(());
+            return Ok(None);
         };
 
         // The header is part of the metadata bundle.
-        let target_info = Some(TargetInfo {
-            target_name: target,
-            cpu: self.opts.cpu,
-            mem_size: self.opts.mem_size,
-            exec_addr: self.asm_out.exec_addr,
-            bin_references: self.opts.bin_references.clone(),
-            checksums: self
-                .opts
-                .checksums
-                .iter()
-                .map(|(name, c)| RomChecksum {
-                    name: name.clone(),
-                    addr: c.addr,
-                    size: c.size,
-                    sha1: c.sha1.clone(),
-                })
-                .collect(),
-            sections: self
-                .asm_out
-                .sections
-                .iter()
-                .map(|s| Section {
-                    name: s.name.clone(),
-                    logical_range: s.logical_range.clone(),
-                    physical_range: s.physical_range.clone(),
-                    access: match s.access_type {
-                        crate::assembler::AccessType::ReadWrite => AccessType::ReadWrite,
-                        crate::assembler::AccessType::ReadOnly => AccessType::Read,
-                    },
-                })
-                .collect(),
-            tool_version: env!("CARGO_PKG_VERSION").to_string(),
-            struct_sizes: self
-                .asm_out
-                .struct_sizes
-                .iter()
-                .filter_map(|(scope_id, size)| {
-                    let name = self
-                        .get_symbols()
-                        .get_scope_info_from_id(*scope_id)
-                        .map(|info| info.name.clone());
-                    name.map(|name| StructSize { name, size: *size })
-                })
-                .collect(),
+        let target_info = phase("metadata_target_info", || {
+            Some(TargetInfo {
+                target_name: target,
+                cpu: self.opts.cpu,
+                mem_size: self.opts.mem_size,
+                exec_addr: self.asm_out.exec_addr,
+                bin_references: self.opts.bin_references.clone(),
+                checksums: self
+                    .opts
+                    .checksums
+                    .iter()
+                    .map(|(name, c)| RomChecksum {
+                        name: name.clone(),
+                        addr: c.addr,
+                        size: c.size,
+                        sha1: c.sha1.clone(),
+                    })
+                    .collect(),
+                sections: self
+                    .asm_out
+                    .sections
+                    .iter()
+                    .map(|s| Section {
+                        name: s.name.clone(),
+                        logical_range: s.logical_range.clone(),
+                        physical_range: s.physical_range.clone(),
+                        access: match s.access_type {
+                            crate::assembler::AccessType::ReadWrite => AccessType::ReadWrite,
+                            crate::assembler::AccessType::ReadOnly => AccessType::Read,
+                        },
+                    })
+                    .collect(),
+                tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                struct_sizes: self
+                    .asm_out
+                    .struct_sizes
+                    .iter()
+                    .filter_map(|(scope_id, size)| {
+                        let name = self
+                            .get_symbols()
+                            .get_scope_info_from_id(*scope_id)
+                            .map(|info| info.name.clone());
+                        name.map(|name| StructSize { name, size: *size })
+                    })
+                    .collect(),
+            })
         });
 
         // Both envelopes are built in parallel, then concatenated into
@@ -256,34 +310,53 @@ impl Assembler {
         let (source, symbols) = phase("metadata_encode", || {
             rayon::join(
                 || {
-                    let database = SourceDatabase::for_serialization(
-                        &self.asm_out.source_map,
-                        self.sources(),
-                        self.asm_out
-                            .bin_to_write_chunks
-                            .iter()
-                            .map(|chunk| chunk.bin_desc.clone())
-                            .collect(),
-                        self.asm_out.exec_addr,
-                        bundle_path.clone(),
-                    );
-                    encode_artifact(b"GZMP", target_info.as_ref(), &database)
+                    let (database, snapshot_time) = measured(|| {
+                        SourceDatabase::for_serialization(
+                            &self.asm_out.source_map,
+                            self.sources(),
+                            self.asm_out
+                                .bin_to_write_chunks
+                                .iter()
+                                .map(|chunk| chunk.bin_desc.clone())
+                                .collect(),
+                            self.asm_out.exec_addr,
+                            bundle_path.clone(),
+                        )
+                    });
+                    (
+                        encode_artifact(b"GZMP", target_info.as_ref(), &database),
+                        snapshot_time,
+                    )
                 },
                 || encode_artifact(b"GZSY", target_info.as_ref(), self.get_symbols()),
             )
         });
+        // These jobs overlap. metadata_encode is the elapsed time for both.
+        let (source, snapshot) = source;
+        record_phase("metadata_snapshot", snapshot);
         let source = source?;
         let symbols = symbols?;
+        record_phase("metadata_source_serialize", source.serialize);
+        record_phase("metadata_symbols_serialize", symbols.serialize);
+        record_phase("metadata_source_envelope", source.envelope);
+        record_phase("metadata_symbols_envelope", symbols.envelope);
 
-        let mut data = Vec::with_capacity(source.len() + symbols.len());
-        data.extend_from_slice(&source);
-        data.extend_from_slice(&symbols);
+        let data = phase("metadata_bundle", || {
+            // Reuse the source envelope instead of copying both into a third buffer.
+            let mut data = source.bytes;
+            data.extend_from_slice(&symbols.bytes);
+            data
+        });
 
+        Ok(Some((bundle_path, data)))
+    }
+
+    fn write_metadata(bundle_path: &Path, data: &[u8]) -> GResult<()> {
         if let Some(parent) = bundle_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Unable to create output directory {parent:?}"))?;
         }
-        phase("metadata_write", || fs::write(&bundle_path, &data))
+        phase("metadata_write", || fs::write(bundle_path, data))
             .with_context(|| format!("Unable to write {bundle_path:?}"))?;
         interesting_mess!("Written metadata bundle: {}", bundle_path.to_string_lossy());
         Ok(())
@@ -435,7 +508,7 @@ mod tests {
     #[test]
     fn artifact_without_header_round_trips_as_v3() {
         let payload: Vec<u32> = vec![1, 2, 3];
-        let bytes = encode_artifact(b"GZMP", None, &payload).unwrap();
+        let bytes = encode_artifact(b"GZMP", None, &payload).unwrap().bytes;
 
         let art = decode_artifact(&bytes, Magic::SourceMap).unwrap();
         assert_eq!(art.version, ARTIFACT_VERSION);
@@ -453,9 +526,15 @@ mod tests {
     fn artifact_with_header_round_trips_through_reader() {
         let info = sample_target_info();
         let payload: Vec<u32> = vec![7, 8];
-        let bytes = encode_artifact(b"GZSY", Some(&info), &payload).unwrap();
+        let bytes = encode_artifact(b"GZSY", Some(&info), &payload)
+            .unwrap()
+            .bytes;
 
         let art = decode_artifact(&bytes, Magic::Symbols).unwrap();
+        assert_eq!(art.payload, bincode::serialize(&payload).unwrap());
+        let header = rmp_serde::to_vec_named(&info).unwrap();
+        assert_eq!(&bytes[24..24 + header.len()], header);
+
         assert_eq!(art.version, ARTIFACT_VERSION_NAMED_HEADER);
         assert_eq!(art.flags, FLAG_HAS_TARGET_INFO);
 
@@ -483,6 +562,55 @@ mod tests {
         assert_eq!(decoded, payload);
     }
 
+    #[test]
+    fn batch_source_maps_follow_metadata_output() {
+        use crate::opts::BuildType;
+
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("gazm_batch_map_{}.gazm", std::process::id()));
+        std::fs::write(&path, "    org $1000\n    fcb $12, $34\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            project_file: path.clone(),
+            assemble_dir: Some(dir),
+            build_type: BuildType::Check,
+            metadata: Some(Metadata::Derived(true)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Library callers can inspect a checked program without writing files.
+        asm.assemble().unwrap();
+        assert!(asm.asm_out.source_map.get_mapping(0x1000).is_some());
+        for (mode, metadata, mapped) in [
+            (BuildType::Check, Some(Metadata::Derived(true)), false),
+            (
+                BuildType::Build,
+                Some(Metadata::File("out.meta".into())),
+                true,
+            ),
+            (BuildType::Build, Some(Metadata::Derived(false)), false),
+            (BuildType::Build, Some(Metadata::Derived(true)), true),
+            (BuildType::Build, None, false),
+        ] {
+            asm.opts.build_type = mode;
+            asm.opts.metadata = metadata;
+            asm.opts.configure_batch();
+            asm.reassemble().unwrap();
+            let map = &asm.asm_out.source_map;
+            assert_eq!(map.get_mapping(0x1000).is_some(), mapped);
+            if !mapped {
+                assert!(map.mappings.is_empty());
+                assert!(map.addr_to_mapping.is_empty());
+                assert!(map.phys_addr_to_mapping.is_empty());
+            }
+            assert_eq!(
+                asm.get_binary().get_bytes(0x1000, 2).unwrap(),
+                &[0x12, 0x34]
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// End to end: `metadata = true` writes `<target>.meta` with the
     /// header, the in-asm sections are persisted, and the reader's
     /// `Target::load_file` accepts the bundle.
@@ -491,6 +619,8 @@ mod tests {
         let src = r#"
             section rom_01, start = $1000, size = $1000
             nop
+            put $2000
+            fcb $12, $34
             section dp_ram, start = $9800, size = $100
             rmb 2
         "#;
@@ -506,9 +636,24 @@ mod tests {
             ..Default::default()
         };
         let mut asm = Assembler::new(opts).unwrap();
+        asm.opts.configure_batch();
         let res = asm.assemble();
         assert!(res.is_ok(), "Assembly failed: {:?}", res.err());
-        asm.write_outputs().unwrap();
+        let (result, _, timing) = crate::messages::capture(|| asm.write_outputs());
+        result.unwrap();
+        for name in [
+            "metadata_target_info",
+            "metadata_snapshot",
+            "metadata_source_serialize",
+            "metadata_source_envelope",
+            "metadata_symbols_serialize",
+            "metadata_symbols_envelope",
+            "metadata_encode",
+            "metadata_bundle",
+            "metadata_write",
+        ] {
+            assert!(timing.phases.contains_key(name), "missing {name}");
+        }
 
         let bundle = dir.join("mytest.meta");
         let target = gazm_metadata::Target::load_file(&bundle).unwrap();
@@ -518,6 +663,21 @@ mod tests {
         let loc = map.location_at(0x1000).unwrap();
         assert_eq!(map.source_text(&loc).unwrap().trim(), "nop");
         assert_eq!(map.addresses_for(loc.file_id, loc.line), [0x1000]);
+
+        // PUT relocates the data in the ROM without changing the logical PC.
+        let data = map.location_at(0x1001).unwrap();
+        assert_eq!(map.source_text(&data).unwrap().trim(), "fcb $12, $34");
+        assert_eq!(map.location_at_physical(0x2000).unwrap().line, data.line);
+        assert!(map.location_at(0x2000).is_none());
+        assert!(map.location_at_physical(0x1001).is_none());
+        let records = &asm.asm_out.source_map.mappings;
+        assert_eq!(
+            records
+                .iter()
+                .filter(|m| m.line == data.line && m.file_id == data.file_id)
+                .count(),
+            1
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&bundle);
 
@@ -536,6 +696,37 @@ mod tests {
 
         // The single `nop` must show up as an instruction boundary.
         assert!(!target.source_map.boundaries().is_empty());
+    }
+
+    #[test]
+    fn repeated_rom_path_keeps_last_write() {
+        let path = std::env::temp_dir().join(format!("gazm-repeat-{}.bin", std::process::id()));
+        let mut asm = Assembler::new(Opts::default()).unwrap();
+        asm.add_bin_to_write(&path, 0..1).unwrap();
+        asm.add_bin_to_write(&path, 1..3).unwrap();
+        asm.write_outputs().unwrap();
+        assert_eq!(fs::read(&path).unwrap().len(), 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_rom_write_preserves_previous_metadata() {
+        let dir = std::env::temp_dir().join(format!("gazm-rom-failure-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("previous.meta");
+        fs::write(&bundle, b"previous").unwrap();
+        let mut asm = Assembler::new(Opts {
+            assemble_dir: Some(dir.clone()),
+            metadata: Some(Metadata::File(bundle.to_string_lossy().into_owned())),
+            ..Default::default()
+        })
+        .unwrap();
+        // A directory is a valid parent but cannot be opened as a ROM file.
+        asm.add_bin_to_write(&dir, 0..1).unwrap();
+        assert!(asm.write_outputs().is_err());
+        assert_eq!(fs::read(&bundle).unwrap(), b"previous");
+        fs::remove_file(bundle).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     /// metadata absent + no explicit paths -> nothing written.
