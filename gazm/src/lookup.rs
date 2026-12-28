@@ -178,6 +178,37 @@ mod tests {
     use crate::{assembler::Assembler, opts::Opts};
 
     #[test]
+    fn batch_reassembly_skips_only_the_editor_index() {
+        let path = std::env::temp_dir().join(format!("gazm_batch_{}.gazm", std::process::id()));
+        std::fs::write(&path, "    org $1000\nstart:\n    jmp start\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            project_file: path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        asm.assemble().unwrap();
+        assert!(asm.asm_out.lookup.is_some());
+        asm.opts.skip_lookup = true;
+        asm.reassemble().unwrap();
+        assert!(asm.asm_out.lookup.is_none());
+        assert!(asm.asm_out.ast.is_some());
+        assert!(asm
+            .get_symbols()
+            .get_root_reader()
+            .get_symbol_info("start")
+            .is_ok());
+        asm.opts.skip_lookup = false;
+        asm.reassemble().unwrap();
+        assert!(asm
+            .asm_out
+            .lookup
+            .unwrap()
+            .references()
+            .any(|(name, _)| name == "start"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn lookup_shares_symbols_until_the_assembler_mutates_them() {
         let path = std::env::temp_dir().join(format!("gazm_lookup_{}.gazm", std::process::id()));
         std::fs::write(&path, "    org $1000\nstart:\n    jmp start\n").unwrap();

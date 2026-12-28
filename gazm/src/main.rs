@@ -242,6 +242,8 @@ fn do_build(opts: &Opts) -> Result<(), GazmErrorKind> {
             let target_span = tracing::info_span!("target", name = target_name, cpu = ?opts.cpu);
             let _target_guard = target_span.enter();
 
+            // LSP and explain use the library default and retain the index.
+            asm.opts.skip_lookup = true;
             asm.assemble()?;
 
             // Only write outputs if this is of buildtype Build
@@ -317,13 +319,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_some_and(|o| matches!(o.build_type, BuildType::Build | BuildType::Check))
     {
         std::thread::scope(|scope| {
-            let handles = opts.into_iter().map(|opts| {
-                scope.spawn(move || {
+            // Start all targets first, then join in configuration order so
+            // diagnostics and timing rows stay ordered.
+            let mut handles = Vec::with_capacity(opts.len());
+            for opts in opts {
+                handles.push(scope.spawn(move || {
                     let (ret, output, timing) = messages::capture(|| do_build(&opts));
                     (opts, ret, output, timing)
-                })
-            });
+                }));
+            }
             handles
+                .into_iter()
                 .map(|handle| handle.join().expect("target build thread panicked"))
                 .collect::<Vec<_>>()
         })

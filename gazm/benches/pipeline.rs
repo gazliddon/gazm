@@ -5,8 +5,13 @@ use gazm::assembler::Assembler;
 fn pipeline(c: &mut Criterion) {
     let mut output =
         std::env::var_os("GAZM_PHASES").map(|path| std::fs::File::create_new(path).unwrap());
-    for case in common::cases() {
-        let name = case.benchmark_name();
+    let batch = std::env::var_os("GAZM_BENCH_BATCH").is_some();
+    for mut case in common::cases() {
+        case.opts.skip_lookup = batch;
+        let mut name = case.benchmark_name();
+        if batch {
+            name.push_str("/batch");
+        }
         let threads = case.threads();
         eprintln!("{name} frontend threads={threads}");
         let mut cached = case.checked();

@@ -88,6 +88,9 @@ pub struct Opts {
     pub mem_size: usize,
     pub max_errors: usize,
     pub no_async: bool,
+    /// Skip the editor's reference and definition index for batch builds.
+    #[serde(skip)]
+    pub skip_lookup: bool,
     pub bin_references: Vec<BinReference>,
     pub cpu: crate::cpukind::CpuKind,
 
@@ -151,6 +154,7 @@ impl Default for Opts {
             lsp_config: Default::default(),
             target_name: Default::default(),
             no_async: false,
+            skip_lookup: false,
             verbose_errors: false,
             error_mismatches: false,
             build_type: BuildType::Build,

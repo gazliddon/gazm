@@ -26,7 +26,7 @@ use crate::{
 
 use grl_sources::{
     fileloader::SourceFileLoader, AsmSource, BinToWrite, ItemType, Position, SourceDatabase,
-    SourceErrorType, SourceFile, SourceFiles, SourceInfo, SourceMapping,
+    SourceErrorType, SourceFile, SourceFiles, SourceInfo, SourceMapping, TextEditTrait,
 };
 use grl_utils::{FResult, FileIo, PathSearcher};
 
@@ -568,7 +568,7 @@ impl Assembler {
                 .sources
                 .id_to_source_file
                 .values()
-                .map(|source| source.get_entire_source().lines().count())
+                .map(|source| source.get_text().num_of_lines())
                 .sum();
             crate::messages::record_parse_stats(files, lines);
         })
@@ -639,11 +639,16 @@ impl Assembler {
             Ok::<(), GazmErrorKind>(())
         })?;
 
-        let lookup = status("Lookup", |_| {
-            LabelUsageAndDefintions::from_shared(&ast_tree, Arc::clone(&self.asm_out.symbols), docs)
-        });
+        if !self.opts.skip_lookup {
+            self.asm_out.lookup = Some(status("Lookup", |_| {
+                LabelUsageAndDefintions::from_shared(
+                    &ast_tree,
+                    Arc::clone(&self.asm_out.symbols),
+                    docs,
+                )
+            }));
+        }
         self.asm_out.ast = Some(ast_tree);
-        self.asm_out.lookup = Some(lookup);
         Ok(())
     }
 }

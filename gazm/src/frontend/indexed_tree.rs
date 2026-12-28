@@ -146,6 +146,7 @@ impl<T> IndexedTree<T> {
         NodeId::at(base)
     }
 
+    #[inline(always)]
     pub(crate) fn value(&self, id: NodeId) -> &T {
         match self.slots.get(id.index()) {
             None => &self.values[id.index()],

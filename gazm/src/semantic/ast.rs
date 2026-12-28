@@ -778,10 +778,9 @@ impl<'a> AstCtx<'a> {
         current_scope_id: u64,
         node_id: AstNodeId,
     ) -> Result<SymbolScopeId, Diagnostic> {
-        let scoped = ScopedName::new(name);
-        let parts: Vec<&str> = scoped.path().to_vec();
-        let symbol = scoped.symbol().to_string();
         let symbols = self.ctx.get_symbols();
+        let scoped = ScopedName::parse(name, symbols.syntax());
+        let parts = scoped.path();
         let root = symbols.get_root_scope_id();
 
         // Locate the first path segment: anchored at root for absolute
@@ -789,7 +788,10 @@ impl<'a> AstCtx<'a> {
         // crate's `get_sub_scope_id` treats the last segment as a symbol,
         // so a single-segment lookup would be a no-op — use the navigator's
         // child-scope lookup instead.
-        let current = if scoped.is_abs() {
+        let current = if parts.is_empty() {
+            // An absolute name such as `::label` has no child scope.
+            Some(root)
+        } else if scoped.is_abs() {
             find_child_scope(symbols, root, parts[0])
         } else {
             find_visible_scope(symbols, current_scope_id, parts[0])
@@ -801,7 +803,7 @@ impl<'a> AstCtx<'a> {
                 .with_explanation(crate::help::ErrCode::ScopeNotFound));
         };
 
-        for part in &parts[1..] {
+        for part in parts.iter().skip(1) {
             match find_child_scope(symbols, current, part) {
                 Some(next) => current = next,
                 None => {
@@ -813,7 +815,7 @@ impl<'a> AstCtx<'a> {
         }
 
         symbols
-            .get_symbol_info(&symbol, current)
+            .get_symbol_info(scoped.symbol(), current)
             .map(|si| si.symbol_id)
             .map_err(|_| {
                 self.node_error(format!("Symbol not found: {name}"), node_id, false)
@@ -829,27 +831,20 @@ impl<'a> AstCtx<'a> {
         node_id: AstNodeId,
     ) -> Result<SymbolScopeId, Diagnostic> {
         // Chain first: current scope and its ancestors.
-        if let Ok(si) = self.get_reader(scopes).get_symbol_info(name) {
-            return Ok(si.symbol_id);
+        if let Ok(id) =
+            self.ctx
+                .get_symbols()
+                .resolve_label(name, scopes.scope(), Default::default())
+        {
+            return Ok(id);
         }
 
         // Top-level fallback: symbols whose scope is a root child.
         let symbols = self.ctx.get_symbols();
         let root = symbols.get_root_scope_id();
-        let mut matches: Vec<(SymbolScopeId, String)> = Vec::new();
-        for (sid, info) in symbols.symbols().iter() {
-            if info.name() != name {
-                continue;
-            }
-            if let Some(scope_info) = symbols.get_scope_info_from_id(sid.scope_id) {
-                if scope_info.parent_id == Some(root) {
-                    matches.push((*sid, scope_info.name.clone()));
-                }
-            }
-        }
-
-        match matches.len() {
-            0 => {
+        let mut matches = symbols.top_level_definitions(name);
+        match (matches.next(), matches.next()) {
+            (None, _) => {
                 let msg = match self.scope_name_hint(name, scopes, root) {
                     Some(scope) => format!(
                         "Symbol not found: {name} — did you mean the scope `{scope}`? \
@@ -861,9 +856,13 @@ impl<'a> AstCtx<'a> {
                     .node_error(msg, node_id, false)
                     .with_explanation(crate::help::ErrCode::SymbolNotFound))
             }
-            1 => Ok(matches[0].0),
-            _ => {
-                let list: Vec<_> = matches.iter().map(|(_, s)| format!("`{s}`")).collect();
+            (Some((id, _)), None) => Ok(id),
+            (Some(first), Some(second)) => {
+                let list: Vec<_> = [first, second]
+                    .into_iter()
+                    .chain(matches)
+                    .map(|(_, scope)| format!("`{scope}`"))
+                    .collect();
                 Err(self
                     .node_error(
                         format!(
@@ -891,21 +890,7 @@ impl<'a> AstCtx<'a> {
             scope = info.parent_id;
         }
 
-        // Top-level scopes, derived from the symbols they contain (a scope
-        // with no symbols can't be hinted, but structs and named scopes
-        // always have members).
-        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for sid in self.ctx.get_symbols().symbols().keys() {
-            if !seen.insert(sid.scope_id) {
-                continue;
-            }
-            if let Some(info) = self.ctx.get_symbols().get_scope_info_from_id(sid.scope_id) {
-                if info.parent_id == Some(root) && info.name == name {
-                    return Some(info.name);
-                }
-            }
-        }
-        None
+        find_child_scope(self.ctx.get_symbols(), root, name).map(|_| name.to_owned())
     }
 
     fn scope_labels_node(
@@ -1208,17 +1193,15 @@ pub(crate) fn find_visible_scope(
     start_scope: u64,
     name: &str,
 ) -> Option<u64> {
-    let mut scope = Some(start_scope);
-    while let Some(s) = scope {
-        if let Some(child) = find_child_scope(symbols, s, name) {
+    let mut nav = ScopeNav::new(symbols);
+    nav.set_scope(start_scope);
+    loop {
+        if let Some(child) = nav.find_child(name) {
             return Some(child);
         }
-        scope = symbols
-            .get_scope_info_from_id(s)
-            .and_then(|info| info.parent_id);
+        // The root is the final ancestor and has already been searched.
+        nav.up().ok()?;
     }
-    let root = symbols.get_root_scope_id();
-    find_child_scope(symbols, root, name)
 }
 
 /// True when this label node is the argument of a `sizeof(Name)` call:
