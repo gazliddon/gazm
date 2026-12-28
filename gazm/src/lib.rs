@@ -13,6 +13,7 @@ mod cpu_backend;
 
 pub mod assembler;
 pub mod cli;
+pub mod cpu6502;
 pub mod cpu6800;
 pub mod cpu68000;
 pub mod cpu6809;

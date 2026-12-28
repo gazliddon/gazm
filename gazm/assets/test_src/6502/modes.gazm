@@ -1,0 +1,25 @@
+org $1000
+start: LDA #$42
+    sta $20
+    sta $20,x
+    sta $1234
+    sta $1234,x
+    sta $1234,y
+    sta ($20,x)
+    sta ($20),y
+    adc ($10,x)
+    adc ($10),y
+    cmp ($10),y
+    lda $1234,x
+    ror $1234
+    ror $1234,x
+    sty $1234
+    cld
+    asl a
+    lsr
+    ldx $10,y
+    lda >$0042
+    bne next
+    nop
+next: jmp ($1234)
+    dw start

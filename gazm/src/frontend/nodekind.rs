@@ -21,6 +21,8 @@ pub enum CpuSpecific {
     Cpu68000(crate::cpu68000::frontend::NodeKind68000),
     #[serde(skip)]
     CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc),
+    #[serde(skip)]
+    Cpu6502(crate::cpu6502::Op),
 }
 
 use super::{BaseNode, CtxTrait};

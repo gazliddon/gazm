@@ -22,6 +22,9 @@ macro_rules! cpu_dispatch {
             crate::frontend::CpuSpecific::Cpu6800(nk) => {
                 crate::cpu6800::assembler::compile_node($self, $node, nk, $scope)
             }
+            crate::frontend::CpuSpecific::Cpu6502(nk) => {
+                crate::cpu6502::compile_node($self, $node, nk, $scope)
+            }
             crate::frontend::CpuSpecific::CpuZ80(nk) => {
                 crate::cpu_z80::assembler::compile_node($self, $node, nk, $scope)
             }
@@ -41,6 +44,9 @@ macro_rules! cpu_dispatch {
             crate::frontend::CpuSpecific::Cpu6800(nk) => {
                 crate::cpu6800::assembler::size_node_internal($sizer, $self, $id, nk)
             }
+            crate::frontend::CpuSpecific::Cpu6502(nk) => {
+                crate::cpu6502::size_node_internal($sizer, $self, $id, nk)
+            }
             crate::frontend::CpuSpecific::CpuZ80(nk) => {
                 crate::cpu_z80::assembler::size_node_internal($sizer, $self, $id, nk)
             }
@@ -56,6 +62,7 @@ macro_rules! cpu_dispatch {
         match $cpu {
             crate::cpukind::CpuKind::Cpu6809 => crate::cpu6809::frontend::parse_opcode($input),
             crate::cpukind::CpuKind::Cpu6800 => crate::cpu6800::frontend::parse_opcode($input),
+            crate::cpukind::CpuKind::Cpu6502 => crate::cpu6502::parse_opcode($input),
             crate::cpukind::CpuKind::CpuZ80 => crate::cpu_z80::frontend::parse_opcode($input),
             crate::cpukind::CpuKind::Cpu68000 => crate::cpu68000::frontend::parse_opcode($input),
             crate::cpukind::CpuKind::CpuJagrisc => crate::cpujrisc::frontend::parse_opcode($input),
@@ -71,6 +78,7 @@ macro_rules! cpu_dispatch {
         match $cpu {
             crate::cpukind::CpuKind::Cpu6809 => crate::cpu6809::frontend::lex_identifier($text),
             crate::cpukind::CpuKind::Cpu6800 => crate::cpu6800::frontend::lex_identifier($text),
+            crate::cpukind::CpuKind::Cpu6502 => crate::cpu6502::lex_identifier($text),
             crate::cpukind::CpuKind::CpuZ80 => crate::cpu_z80::frontend::lex_identifier($text),
             crate::cpukind::CpuKind::Cpu68000 => crate::cpu68000::frontend::lex_identifier($text),
             crate::cpukind::CpuKind::CpuJagrisc => crate::cpujrisc::frontend::lex_identifier($text),
