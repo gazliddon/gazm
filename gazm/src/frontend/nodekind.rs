@@ -238,29 +238,8 @@ pub enum MsgPart {
     Value(usize),
 }
 
-/// Identity of a binary operator, so precedence lives in one table
-/// (`binary_operator`) while the integer and float semantics live in one
-/// place (the evaluator). Keep the variants in step with the table.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BinaryOp {
-    Mul,
-    Div,
-    Add,
-    Sub,
-    ShiftL,
-    ShiftR,
-    BitAnd,
-    BitXor,
-    BitOr,
-    Equal,
-    NotEqual,
-    LessThan,
-    LessThanEqual,
-    GreaterThan,
-    GreaterThanEqual,
-    LogicalAnd,
-    LogicalOr,
-}
+// Parsing supplies precedence. IR and semantic evaluation share operator identities.
+pub use gazm_ir::BinaryOp;
 
 impl AstNodeKind {
     pub fn zero() -> Self {

@@ -318,29 +318,10 @@ pub fn eval(
     evaluate()
 }
 
-/// The integer semantics of a binary operator. Mirrors `apply_float`;
-/// both live here so operator behaviour stays in one place.
 fn apply_int(op: BinaryOp, l: i64, r: i64) -> Result<i64, EvalErrorEnum> {
-    use BinaryOp::*;
-    Ok(match op {
-        Mul => l * r,
-        Div if r == 0 => return Err(EvalErrorEnum::DivisionByZero),
-        Div => l.checked_div(r).ok_or(EvalErrorEnum::DivisionOverflow)?,
-        Add => l + r,
-        Sub => l - r,
-        ShiftL => l << (r as u64),
-        ShiftR => l >> (r as u64),
-        BitAnd => l & r,
-        BitXor => l ^ r,
-        BitOr => l | r,
-        Equal => (l == r) as i64,
-        NotEqual => (l != r) as i64,
-        LessThan => (l < r) as i64,
-        LessThanEqual => (l <= r) as i64,
-        GreaterThan => (l > r) as i64,
-        GreaterThanEqual => (l >= r) as i64,
-        LogicalAnd => (l != 0 && r != 0) as i64,
-        LogicalOr => (l != 0 || r != 0) as i64,
+    op.apply(l, r).map_err(|e| match e {
+        gazm_ir::ArithmeticError::DivisionByZero => EvalErrorEnum::DivisionByZero,
+        gazm_ir::ArithmeticError::DivisionOverflow => EvalErrorEnum::DivisionOverflow,
     })
 }
 

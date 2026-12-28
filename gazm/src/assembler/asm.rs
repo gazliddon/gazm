@@ -644,6 +644,30 @@ impl Assembler {
     fn assemble_tokens(&mut self, file: &Path) -> GResult<()> {
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, file)?;
 
+        #[cfg(feature = "ir-verify")]
+        let ir = if self.opts.cpu == crate::cpukind::CpuKind::CpuZ80
+            && (cfg!(test)
+                || std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1")))
+        {
+            Some(crate::messages::phase("ir_lower", || {
+                super::ir::lower(self, &ast_tree)
+            })?)
+        } else {
+            None
+        };
+
+        #[cfg(feature = "ir-verify")]
+        let ir_layout = ir
+            .as_ref()
+            .map(|program| {
+                crate::messages::phase("ir_layout", || {
+                    program
+                        .layout(1_000_000)
+                        .map_err(|e| format!("IR layout: {e:?}"))
+                })
+            })
+            .transpose()?;
+
         status("Compiling", |_| {
             let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;
             crate::messages::record_plan_entries(plan.entries().len());
@@ -656,6 +680,12 @@ impl Assembler {
             crate::messages::phase("emission", || {
                 super::compile::compile(self, &ast_tree, &plan)
             })?;
+            #[cfg(feature = "ir-verify")]
+            if let Some(layout) = &ir_layout {
+                crate::messages::phase("ir_verify", || {
+                    super::ir::verify(layout, self, &ast_tree, &plan)
+                })?;
+            }
             Ok::<(), GazmErrorKind>(())
         })?;
 

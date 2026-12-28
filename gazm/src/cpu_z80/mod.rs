@@ -1,5 +1,7 @@
 pub mod assembler;
 pub mod frontend;
+#[cfg(feature = "ir-verify")]
+pub(crate) mod ir;
 
 /// The shared AST node kind, aliased for the backend's `From` impls.
 pub type NodeKind = crate::frontend::AstNodeKind;
@@ -127,6 +129,21 @@ mod tests {
             assemble_bytes("ex_indexed", src, 0, expected.len()),
             expected
         );
+    }
+
+    #[test]
+    fn z80_repeated_branch_to_forward_label() {
+        let src = "org $100\n    repeat 2 {\n        jr done\n    }\ndone: dw done";
+        assert_eq!(
+            assemble_bytes("repeat_jr", src, 0x100, 6),
+            [0x18, 2, 0x18, 0, 4, 1]
+        );
+    }
+
+    #[test]
+    fn forward_label_arithmetic() {
+        let src = "org $100\nstart: dw end-start\n   db (end-start)*2\nend: nop";
+        assert_eq!(assemble_bytes("label_math", src, 0x100, 4), [3, 0, 6, 0]);
     }
 
     #[test]

@@ -181,3 +181,8 @@ folding. Targets must avoid sharing output destinations.
 The encoder writes each header and payload into its own vector, records
 the lengths in the reserved fields, then appends the symbols to the source
 vector. Readers see the same two consecutive versioned envelopes.
+
+## Experimental assembly IR
+
+See [Assembly IR](ASSEMBLY_IR.md) for the source-independent library, Z80
+verification mode, measurements and remaining migration work.
