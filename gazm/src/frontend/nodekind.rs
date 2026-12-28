@@ -16,9 +16,8 @@ pub enum CpuSpecific {
     Cpu6809(NodeKind6809),
     Cpu6800(NodeKind6800),
     Cpu6502(crate::cpu6502::Op),
-    // Keep skipped variants last so bincode and Serde agree on variant indices.
-    #[serde(skip)]
     CpuZ80(NodeKindZ80),
+    // Keep skipped variants last so bincode and Serde agree on variant indices.
     #[serde(skip)]
     Cpu68000(crate::cpu68000::frontend::NodeKind68000),
     #[serde(skip)]

@@ -1,4 +1,3 @@
-use crate::cpu_z80::assembler::ISA_DBASE;
 use crate::cpu_z80::frontend::{field_value, NodeKindZ80, OperandParseType};
 use crate::{
     assembler::{write_relative_byte, write_signed_byte, Assembler},
@@ -6,7 +5,7 @@ use crate::{
     semantic::AstNodeRef,
 };
 
-use emuz80::isa::Instruction;
+use emuz80::isa::{Row, ROWS};
 
 /// Compile a Z80 node: write the opcode bytes (with register/bit/vector
 /// fields ORed in) then the operand bytes.
@@ -18,7 +17,7 @@ pub fn compile_node(
 ) -> GResult<()> {
     match node_kind {
         NodeKindZ80::OpCode(id, op) => {
-            let ins = ISA_DBASE.get_by_id(id).expect("stale instruction id");
+            let ins = &ROWS[id.0];
             compile_opcode(asm, node, ins, op, current_scope_id)?;
         }
         NodeKindZ80::Illegal => panic!(),
@@ -29,7 +28,7 @@ pub fn compile_node(
 fn compile_opcode(
     asm: &mut Assembler,
     node: AstNodeRef,
-    ins: &Instruction,
+    ins: &Row,
     op: OperandParseType,
     current_scope_id: u64,
 ) -> GResult<()> {
@@ -40,9 +39,9 @@ fn compile_opcode(
     // Opcode value with the symbolic fields ORed into the low byte.
     let mut opval = ins.opcode as u64;
     let mut low = (opval & 0xff) as u8;
-    for (var, shift) in &ins.bit_fields {
+    for &(var, shift) in ins.bit_fields {
         let value = field_value(var, &op).ok_or_else(|| {
-            asm.make_user_error(format!("internal: missing bit field {var}"), node, true)
+            asm.make_user_error(format!("internal: missing bit field {var:?}"), node, true)
         })?;
         low |= value << shift;
     }
@@ -89,7 +88,7 @@ fn compile_opcode(
 fn write_operand(
     asm: &mut Assembler,
     node: AstNodeRef,
-    ins: &Instruction,
+    ins: &Row,
     pc: usize,
     current_scope_id: u64,
 ) -> GResult<()> {

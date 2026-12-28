@@ -18,7 +18,12 @@ Multi-target checks and builds now start all targets before waiting for
 results. Diagnostics and timing rows stay in configuration order. Give
 concurrent targets distinct output paths.
 
-For trusted 6502, 6800 and 6809 projects, try the optional persistent cache.
+Gazm now uses generated Z80 instruction tables for parsing, sizing and
+emission. Repeated `EX AF,AF'` instructions assemble correctly. Indexed
+operands such as `LD A,(IX)` use a zero displacement, and `OUT0 (n),r`
+now accepts the register after the port.
+
+For trusted 6502, 6800, 6809 and Z80 projects, try the optional persistent cache.
 
 ```sh
 gazm check --ast-cache -v

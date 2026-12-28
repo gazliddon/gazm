@@ -248,6 +248,11 @@ pub enum TokenKind {
     #[token("'")]
     Apostrophe,
 
+    // Consume the suffix before a later quote can turn two exchanges
+    // into a single multiline MadMac string.
+    #[regex("[aA][fF]'")]
+    AfPrime,
+
     #[token("(")]
     OpenBracket,
 
@@ -750,8 +755,7 @@ mod tests {
     fn apostrophe_is_a_token_not_a_char_literal_error() {
         // MadMac single-quoted strings: a balanced `'ab'` run is one
         // SingleQuotedString token (dc.b 'text'). The Z80 backend's
-        // `EX AF,AF'` is unaffected — an unmatched trailing `'` still
-        // lexes as a bare Apostrophe token.
+        // `EX AF,AF'` is unaffected — the register includes its suffix.
         let source = crate::frontend::create_source_file("'ab'");
         let (tokens, errors) = to_tokens_no_comment_with_errors(&source);
         assert!(errors.is_empty(), "unexpected lexer errors: {errors:?}");
@@ -760,12 +764,17 @@ mod tests {
             vec![TokenKind::SingleQuotedString]
         );
 
+        let source = crate::frontend::create_source_file("'");
+        let (tokens, errors) = to_tokens_no_comment_with_errors(&source);
+        assert!(errors.is_empty());
+        assert_eq!(tokens[0].kind, TokenKind::Apostrophe);
+
         let source = crate::frontend::create_source_file("AF'");
         let (tokens, errors) = to_tokens_no_comment_with_errors(&source);
         assert!(errors.is_empty(), "unexpected lexer errors: {errors:?}");
         assert_eq!(
             tokens.iter().map(|token| token.kind).collect::<Vec<_>>(),
-            vec![TokenKind::Identifier, TokenKind::Apostrophe,]
+            vec![TokenKind::AfPrime]
         );
     }
 

@@ -49,7 +49,7 @@ impl Cache {
         if !opts.ast_cache
             || !matches!(
                 opts.cpu,
-                CpuKind::Cpu6809 | CpuKind::Cpu6800 | CpuKind::Cpu6502
+                CpuKind::Cpu6809 | CpuKind::Cpu6800 | CpuKind::Cpu6502 | CpuKind::CpuZ80
             )
         {
             return None;
@@ -186,6 +186,12 @@ fn decode(mut bytes: &[u8], key: &Key, req: &TokenizeRequest) -> Option<AstTree>
             use super::CpuSpecific;
             use crate::{cpu6800::frontend::NodeKind6800, cpu6809::frontend::NodeKind6809};
             match cpu {
+                CpuSpecific::CpuZ80(op) => {
+                    let crate::cpu_z80::frontend::NodeKindZ80::OpCode(id, _) = op else {
+                        return None;
+                    };
+                    emuz80::isa::ROWS.get(id.0)?;
+                }
                 CpuSpecific::Cpu6809(NodeKind6809::OpCode(id, _)) => {
                     crate::cpu6809::assembler::ISA_DBASE
                         .instructions()
@@ -304,6 +310,13 @@ mod tests {
         assert!(hit);
         assert_eq!(fresh.tree, cached.tree);
         opts.cpu = CpuKind::CpuZ80;
+        let program = "    ld a,(ix-2)\n    set 4,(iy),b\n    jr nz,target\ntarget: nop\n";
+        let (fresh, hit) = parse(&opts, program);
+        assert!(!hit && !fresh.has_errors());
+        let (cached, hit) = parse(&opts, program);
+        assert!(hit);
+        assert_eq!(fresh.tree, cached.tree);
+        opts.cpu = CpuKind::Cpu68000;
         assert!(Cache::new(&opts).is_none());
         fs::remove_dir_all(dir).unwrap();
     }

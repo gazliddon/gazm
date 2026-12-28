@@ -882,3 +882,37 @@ check from 6.276 to 5.954 ms and build from 6.377 to 6.227 ms.
 All 13 Stargate ROMs matched, as did 117,210 available T2K bytes. The
 archive still lacks 5,808 bytes. Changes on those two workloads were
 within normal variation.
+
+## Z80 build performance on Pac-Man
+
+The local fixture has a 16,384-byte reference and two layouts of the same
+program. The single listing uses two source files including its entry point.
+The modular build uses 19 modules, an include list and an entry point.
+Use a disposable project copy because both configurations write the same
+combined binary and four chip images.
+
+```sh
+gazm build
+cmp maincpu.bin rebuilt.bin
+gazm build modular.toml
+cmp maincpu.bin rebuilt.bin
+```
+
+Baseline Gazm `9d834a5` with sibling crates `764bbbf`. Both revisions used
+Cargo release builds and Rayon's default worker count. Each case ran in a
+fresh process with four warmups and 80 measured builds in shuffled order.
+The table reports median wall time in milliseconds with p90 in parentheses.
+It includes startup and writes. The harness removed the combined output
+before timing and checked both the combined bytes and concatenated chip
+images after timing each run. The OS file cache was warm.
+
+| Layout | Baseline | Generated tables | Generated tables with warm `--ast-cache` |
+| --- | ---: | ---: | ---: |
+| Single listing | 27.81 (29.97) | 4.97 (5.32) | 4.25 (4.55) |
+| Modular | 14.32 (15.82) | 4.65 (5.05) | 4.42 (4.74) |
+
+A separate 30-run sample using `--timings` put median `load_lex_parse` at
+24.24 → 1.75 ms for the single listing and 10.93 → 1.15 ms for modular
+assembly with disk caching disabled. Sizing and emission together stayed
+near 0.3 ms. The main saving came from compiling the operand templates once
+and removing per-instruction sorting, splitting and string allocation.

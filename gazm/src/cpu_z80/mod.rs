@@ -36,6 +36,10 @@ mod tests {
     fn z80_instructions_encode() {
         let cases: &[(&str, &[u8])] = &[
             ("nop", &[0x00]),
+            ("out0 ($12),b", &[0xed, 0x01, 0x12]),
+            ("out0 ($12),a", &[0xed, 0x39, 0x12]),
+            ("jp ($1234)", &[0xc3, 0x34, 0x12]),
+            ("ld (ix),42", &[0xdd, 0x36, 0, 42]),
             ("halt", &[0x76]),
             ("ld a,5", &[0x3e, 0x05]),
             ("ld b,c", &[0x41]),
@@ -110,6 +114,19 @@ mod tests {
             let got = assemble_bytes(&format!("enc_{i}"), &src, 0, expected.len());
             assert_eq!(&got, expected, "encoding of {line:?}");
         }
+    }
+
+    #[test]
+    fn exchange_and_implicit_displacements() {
+        let src =
+            "org 0\n  ex af,af'\n  LD A,(IX)\n  EX AF,AF'\n  ld (iy),a\n  jp (ix)\n  bit 3,(iy)";
+        let expected = [
+            0x08, 0xdd, 0x7e, 0, 0x08, 0xfd, 0x77, 0, 0xdd, 0xe9, 0xfd, 0xcb, 0, 0x5e,
+        ];
+        assert_eq!(
+            assemble_bytes("ex_indexed", src, 0, expected.len()),
+            expected
+        );
     }
 
     #[test]

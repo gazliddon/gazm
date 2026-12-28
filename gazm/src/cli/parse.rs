@@ -136,7 +136,7 @@ fn ast_cache_arg() -> Arg {
     Arg::new("ast-cache")
         .long("ast-cache")
         .action(ArgAction::SetTrue)
-        .help("Cache parsed 6502/6800/6809 files in .gazm (trusted projects only)")
+        .help("Cache parsed 6502/6800/6809/Z80 files in .gazm (trusted projects only)")
 }
 
 fn make_config_file_arg() -> Arg {

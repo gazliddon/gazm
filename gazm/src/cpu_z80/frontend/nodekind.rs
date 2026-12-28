@@ -1,10 +1,10 @@
 #![forbid(unused_imports)]
 use crate::frontend::CpuSpecific;
-use emuz80::isa::InstructionId;
+use emuz80::isa::{Field, InstructionId};
 
 /// 8-bit registers. `IXH`/`IXL`/`IYH`/`IYL` are the undocumented halves of
 /// IX/IY; they select the DD/FD prefixed encodings of `r`-forms.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum Reg8 {
     B,
     C,
@@ -70,7 +70,7 @@ impl Reg8 {
 
 /// 16-bit register pairs. `AF` is deliberately absent — it has its own
 /// literal templates (POP AF, PUSH AF) and is not a `dd` operand.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum Pair {
     BC,
     DE,
@@ -111,7 +111,7 @@ impl Pair {
 /// How an instruction's parsed operands are carried in the AST: which
 /// register/bit/vector values to OR into the opcode byte, and how many
 /// expression children follow (evaluated in order: d then n).
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum OperandParseType {
     None,
     /// One expression child (n/nn/e/d).
@@ -145,13 +145,13 @@ pub enum OperandParseType {
 
 /// The value a `bit_fields` variable takes for this operand: `r`/`r1`/`r2`
 /// -> register field, `dd` -> pair field, `b` -> bit number, `p` -> vector.
-pub fn field_value(var: &str, op: &OperandParseType) -> Option<u8> {
+pub fn field_value(var: Field, op: &OperandParseType) -> Option<u8> {
     use OperandParseType::{
         BitIndexed, BitIndexedReg, BitIndirect, BitReg, IndexedReg, IndirectReg, Pair, PairExpr,
         Reg, RegExpr, RegIndexed, RegIndirect, RegReg, Restart,
     };
     match var {
-        "r" => match op {
+        Field::R => match op {
             Reg(r)
             | RegExpr(r)
             | RegReg(r, _)
@@ -163,31 +163,30 @@ pub fn field_value(var: &str, op: &OperandParseType) -> Option<u8> {
             | BitIndexedReg(_, r) => Some(r.bits()),
             _ => None,
         },
-        "r1" => match op {
+        Field::R1 => match op {
             RegReg(r1, _) => Some(r1.bits()),
             _ => None,
         },
-        "r2" => match op {
+        Field::R2 => match op {
             RegReg(_, r2) => Some(r2.bits()),
             _ => None,
         },
-        "dd" => match op {
+        Field::Dd => match op {
             Pair(p) | PairExpr(p) => Some(p.bits()),
             _ => None,
         },
-        "b" => match op {
+        Field::B => match op {
             BitReg(b, _) | BitIndirect(b) | BitIndexed(b) | BitIndexedReg(b, _) => Some(*b),
             _ => None,
         },
-        "p" => match op {
+        Field::P => match op {
             Restart(p) => Some(*p),
             _ => None,
         },
-        _ => None,
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Default)]
 pub enum NodeKindZ80 {
     #[default]
     Illegal,

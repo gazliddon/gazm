@@ -16,10 +16,7 @@ pub fn size_node_internal(
 ) -> GResult<()> {
     match &node_kind {
         NodeKindZ80::OpCode(ins, _) => {
-            let instruction = crate::cpu_z80::assembler::ISA_DBASE
-                .get_by_id(*ins)
-                .unwrap();
-            sizer.advance_pc(instruction.size);
+            sizer.advance_pc(emuz80::isa::ROWS[ins.0].size);
         }
         NodeKindZ80::Illegal => panic!(),
     }
