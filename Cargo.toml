@@ -1,5 +1,5 @@
 [workspace]
-members = ["gazm", "gazm-metadata", "makehelp", "gazm-analysis"]
+members = ["gazm", "gazm-metadata", "makehelp"]
 resolver = "2"
 
 [profile.release]
