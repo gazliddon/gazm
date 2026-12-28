@@ -24,6 +24,10 @@ pub struct Compiler<'a> {
 /// Replay the sized statements, checking the logical PC before each write.
 /// Each visit uses the original AST kind unless sizing recorded a fixup.
 pub fn compile(asm: &mut Assembler, tree: &Ast, plan: &AssemblyPlan) -> GResult<()> {
+    if !asm.opts.skip_source_map {
+        // At most one source mapping per planned statement.
+        asm.asm_out.source_map.reserve(plan.entries().len());
+    }
     let compiler = Compiler { tree };
     for (entry, fixup) in plan.iter() {
         compiler.compile_entry(asm, entry, fixup)?;

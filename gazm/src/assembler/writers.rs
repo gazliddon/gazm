@@ -98,6 +98,7 @@ fn encode_artifact<T: Serialize>(
     magic: &[u8; 4],
     target_info: Option<&TargetInfo>,
     value: &T,
+    capacity: usize,
 ) -> GResult<EncodedArtifact> {
     // Stream the payload straight into its envelope. The body length is
     // unknown until serialization finishes, so backpatch it at the end.
@@ -109,7 +110,7 @@ fn encode_artifact<T: Serialize>(
         } else {
             (ARTIFACT_VERSION, 0)
         };
-        let mut bytes = Vec::with_capacity(4096);
+        let mut bytes = Vec::with_capacity(4096 + capacity);
         bytes.extend_from_slice(magic);
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&flags.to_le_bytes());
@@ -164,8 +165,13 @@ impl Assembler {
 
     fn write_roms_and_metadata(&mut self) -> GResult<()> {
         let (dirs, dir_time) = measured(|| -> GResult<()> {
+            let mut previous = None;
             for bin_to_write in &self.asm_out.bin_to_write_chunks {
                 if let Some(parent) = bin_to_write.bin_desc.file.parent() {
+                    if previous == Some(parent) {
+                        continue;
+                    }
+                    previous = Some(parent);
                     fs::create_dir_all(parent)
                         .with_context(|| format!("Unable to create output directory {parent:?}"))?;
                 }
@@ -180,9 +186,8 @@ impl Assembler {
                 self.opts.metadata,
                 Some(crate::opts::Metadata::Derived(true) | crate::opts::Metadata::File(_))
             );
-        // When encoders are active, one ROM writer per target avoids
-        // contention. ROM-only targets can use the pool for distinct paths.
-        let parallel = !overlap && chunks.len() > 1 && {
+        // Repeated destinations must keep their original write order.
+        let parallel = chunks.len() > 1 && {
             let mut paths = std::collections::HashSet::with_capacity(chunks.len());
             chunks
                 .iter()
@@ -196,7 +201,14 @@ impl Assembler {
             };
             measured(|| {
                 if parallel {
-                    chunks.par_iter().map(save).collect::<Vec<_>>()
+                    // Use coarse batches to limit contention while the two
+                    // metadata encoders share the pool.
+                    let batch = if overlap { chunks.len() / 2 } else { 1 };
+                    chunks
+                        .par_iter()
+                        .with_min_len(batch)
+                        .map(save)
+                        .collect::<Vec<_>>()
                 } else {
                     chunks.iter().map(save).collect()
                 }
@@ -305,13 +317,22 @@ impl Assembler {
             })
         });
 
+        // Capacity hints only. The source buffer will also hold the symbol
+        // envelope, so leave room for it before encoding either payload.
+        let symbols_size = self.get_symbols().symbols().len()
+            * std::mem::size_of::<crate::gazmsymbols::SymbolInfo>();
+        let map = &self.asm_out.source_map;
+        let bundle_size = symbols_size
+            + std::mem::size_of_val(map.mappings.as_slice())
+            + std::mem::size_of_val(map.addr_to_mapping.as_slice())
+            + std::mem::size_of_val(map.phys_addr_to_mapping.as_slice());
         // Both envelopes are built in parallel, then concatenated into
         // the single bundle file.
         let (source, symbols) = phase("metadata_encode", || {
             rayon::join(
                 || {
                     let (database, snapshot_time) = measured(|| {
-                        SourceDatabase::for_serialization(
+                        SourceDatabase::serialization_view(
                             &self.asm_out.source_map,
                             self.sources(),
                             self.asm_out
@@ -324,11 +345,18 @@ impl Assembler {
                         )
                     });
                     (
-                        encode_artifact(b"GZMP", target_info.as_ref(), &database),
+                        encode_artifact(b"GZMP", target_info.as_ref(), &database, bundle_size),
                         snapshot_time,
                     )
                 },
-                || encode_artifact(b"GZSY", target_info.as_ref(), self.get_symbols()),
+                || {
+                    encode_artifact(
+                        b"GZSY",
+                        target_info.as_ref(),
+                        self.get_symbols(),
+                        symbols_size,
+                    )
+                },
             )
         });
         // These jobs overlap. metadata_encode is the elapsed time for both.
@@ -508,7 +536,7 @@ mod tests {
     #[test]
     fn artifact_without_header_round_trips_as_v3() {
         let payload: Vec<u32> = vec![1, 2, 3];
-        let bytes = encode_artifact(b"GZMP", None, &payload).unwrap().bytes;
+        let bytes = encode_artifact(b"GZMP", None, &payload, 0).unwrap().bytes;
 
         let art = decode_artifact(&bytes, Magic::SourceMap).unwrap();
         assert_eq!(art.version, ARTIFACT_VERSION);
@@ -526,7 +554,7 @@ mod tests {
     fn artifact_with_header_round_trips_through_reader() {
         let info = sample_target_info();
         let payload: Vec<u32> = vec![7, 8];
-        let bytes = encode_artifact(b"GZSY", Some(&info), &payload)
+        let bytes = encode_artifact(b"GZSY", Some(&info), &payload, 0)
             .unwrap()
             .bytes;
 
@@ -639,6 +667,31 @@ mod tests {
         asm.opts.configure_batch();
         let res = asm.assemble();
         assert!(res.is_ok(), "Assembly failed: {:?}", res.err());
+        // One source file keeps map ordering deterministic. Compare both
+        // v5 payloads with their owned equivalents before testing the reader.
+        let bundle = dir.join("mytest.meta");
+        {
+            let map = &asm.asm_out.source_map;
+            let owned =
+                SourceDatabase::for_serialization(map, asm.sources(), vec![], None, bundle.clone());
+            let view = SourceDatabase::serialization_view(
+                map,
+                asm.sources(),
+                vec![],
+                None,
+                bundle.clone(),
+            );
+            assert_eq!(
+                bincode::serialize(&owned).unwrap(),
+                bincode::serialize(&view).unwrap()
+            );
+            let symbols = asm.get_symbols();
+            let snapshot = grl_symbols::serialize::Seriablizable::from(symbols);
+            assert_eq!(
+                bincode::serialize(&snapshot).unwrap(),
+                bincode::serialize(symbols).unwrap()
+            );
+        }
         let (result, _, timing) = crate::messages::capture(|| asm.write_outputs());
         result.unwrap();
         for name in [
@@ -655,7 +708,6 @@ mod tests {
             assert!(timing.phases.contains_key(name), "missing {name}");
         }
 
-        let bundle = dir.join("mytest.meta");
         let target = gazm_metadata::Target::load_file(&bundle).unwrap();
         // The writer omits runtime indexes. The reader must still resolve
         // the instruction in both directions while the source exists.

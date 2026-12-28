@@ -600,3 +600,107 @@ saved only another 0.027 ms on the Stargate build, so scheduling is unchanged.
 
 All 13 Stargate ROMs and 117,210 available T2K bytes matched. T2K does
 not use either backend and remains below 10 ms on both median commands.
+
+### Build-time 6809 and 6800 instruction tables
+
+The emulator build scripts read the bundled opcode JSON and emit Rust
+tables into Cargo's OUT_DIR alongside the existing executor macros.
+Edit the source JSON and rebuild to change the tables. Neither bundled
+JSON document appears in the release executable. The measured binary
+shrank from 9,313,848 to 9,177,848 bytes.
+
+The 6809 parser looks up canonical instruction IDs by mnemonic and mode.
+The generated direct-page index uses the same preferred-encoding rules as
+the generic reader. The decoder indexes the original instruction order
+and maps gaps to the unknown row. The 6800 has 256 generated rows and
+a mnemonic lookup shared by all modes of each instruction.
+
+The parsers no longer deserialize either bundled ISA at startup. Owned
+instruction data is still initialized on first use. The 6800 caches mode
+maps and register sets per mnemonic, and the 6809 caches individual rows.
+Full 6809 metadata requests can still materialize the generic indexes
+from generated rows. Explicitly supplied custom databases remain supported.
+
+Medians in ms against the previous release binary with automatic Rayon
+scheduling and no persistent AST cache. Frontend measurements use 60
+profiled checks. CLI measurements use 100 fresh processes per executable
+and command, including output writes for builds.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Stargate 6809 frontend | 2.175 | 2.127 |
+| Stargate 6800 sound frontend | 0.954 | 0.742 |
+| Stargate check | 9.435 | 9.262 |
+| Stargate build | 10.511 | 10.399 |
+| T2K check | 9.387 | 9.396 |
+| T2K build | 9.616 | 9.557 |
+
+The two Stargate targets run concurrently, so frontend savings do not
+add directly to CLI savings. Tests compare the generated tables with the
+source definitions, including all 256 6800 opcodes and all 65,536 6809
+decoder inputs. All 13 Stargate ROMs and the available 117,210 T2K bytes
+matched. The 5,808 bytes absent from the T2K source archive remain excluded.
+
+### Reference ROM range cache
+
+During emission a cursor remembers the physical interval covered by the
+first matching reference, including gaps where no ROM is defined. Earlier
+declarations clip the interval on both sides so that jumps, reverse writes
+and overlapping ROMs retain declaration order. Adding a reference resets
+the cursor. The full-image comparison uses a separate local cursor.
+
+The release comparison used automatic Rayon scheduling and no persistent
+AST cache. The emission median covers 80 timed main-target checks. CLI
+medians cover 100 fresh processes per command and executable, including
+file writes for builds. Times are in ms.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Stargate main emission | 0.974 | 0.934 |
+| Stargate check | 9.409 | 9.318 |
+| Stargate build | 10.420 | 10.354 |
+| T2K check | 9.463 | 9.454 |
+| T2K build | 9.688 | 9.640 |
+
+The small CLI changes overlap normal run-to-run variation. Separate
+experiments with parallel reference loading and whole-block comparisons
+showed no consistent additional benefit. Reads stay sequential and writes
+still check each byte. Regression tests cover overlaps, backward seeks,
+logical vs physical error addresses, gap invalidation and patching an
+editor mismatch. All 13 Stargate ROMs and 117,210 available T2K reference
+bytes matched. The 5,808 missing T2K bytes remain excluded.
+
+### Borrowed metadata and batched ROM writes
+
+The v5 writer borrows mapping vectors, symbol tables and symbol records
+during encoding. The owned snapshot API remains available. Emission
+reserves mapping space from the plan length. Encoder buffers use the
+in-memory sizes as initial estimates and can grow. With metadata enabled,
+Rayon splits Stargate's 12 main ROMs into two batches alongside the
+encoders. Repeated paths stay sequential. Metadata publication still
+waits for successful ROM writes.
+
+Release binaries, default Rayon, no persistent AST cache, warm filesystem.
+CLI medians include 100 fresh processes per command and binary, including
+writes for builds. Stargate main-target phase medians use 80 separate
+instrumented builds. Times are in ms. Encoding overlaps ROM writes, so
+the phase savings cannot be added together.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Source snapshot | 0.0554 | 0.0017 |
+| Metadata encoding | 0.349 | 0.218 |
+| ROM writes | 0.633 | 0.502 |
+| Total writing | 0.915 | 0.776 |
+| Stargate check | 9.485 | 9.526 |
+| Stargate build | 10.708 | 10.485 |
+| T2K check | 9.828 | 9.879 |
+| T2K build | 10.104 | 10.118 |
+
+Stargate builds saved about 0.22 ms. The checks and T2K builds showed
+little change. The reader matched both Stargate targets across 21,274
+mappings, 13,290 boundaries and 4,296 scoped symbol names and values.
+Target info matched after sorting unordered collections. The single-file
+regression test also compares both encoded payloads with the owned format.
+All 13 ROMs and 117,210 available T2K bytes matched. The archive still
+lacks 5,808 bytes.
