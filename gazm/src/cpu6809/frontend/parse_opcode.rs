@@ -14,7 +14,8 @@ use super::{
     NodeKind6809::{OpCode, Operand, OperandIndexed},
 };
 
-use emu6809::isa::{AddrModeEnum, Instruction, InstructionId, InstructionInfo};
+use emu6809::builtin::{self, Modes};
+use emu6809::isa::{AddrModeEnum, InstructionId, InstructionInfo};
 use unraveler::{alt, Collection};
 
 pub fn get_opcode_info(id: InstructionId) -> Option<&'static InstructionInfo> {
@@ -59,13 +60,13 @@ fn parse_opcode_arg(input: TSpan) -> PResult<NodeId> {
 fn parse_opcode_with_arg_parts<'a>(
     rest: TSpan<'a>,
     sp: TSpan<'a>,
-    info: &'a InstructionInfo,
+    info: Modes,
 ) -> PResult<'a, NodeId> {
     // Register-list and transfer instructions each have just one mode.
     // Other mnemonics can dispatch directly on the operand tokens.
-    let parse_arg = match info.ops.as_slice() {
-        [row] if row.addr_mode == AddrModeEnum::RegisterSet => parse_reg_set_operand,
-        [row] if row.addr_mode == AddrModeEnum::RegisterPair => parse_opcode_reg_pair,
+    let parse_arg = match info.single_mode() {
+        Some(AddrModeEnum::RegisterSet) => parse_reg_set_operand,
+        Some(AddrModeEnum::RegisterPair) => parse_opcode_reg_pair,
         _ => parse_opcode_arg,
     };
 
@@ -79,7 +80,7 @@ fn parse_opcode_with_arg_parts<'a>(
         };
 
         match get_instruction(amode, info) {
-            Some(instruction) => Ok((amode, instruction.id())),
+            Some(id) => Ok((amode, id)),
             None => Err(fatal(
                 sp,
                 CpuAssemblyErrorKind::ThisAddrModeUnsupported(format!("{amode:?}")),
@@ -95,12 +96,12 @@ fn parse_opcode_with_arg_parts<'a>(
 fn parse_opcode_no_arg_parts<'a>(
     rest: TSpan<'a>,
     sp: TSpan<'a>,
-    ins: &'a InstructionInfo,
+    ins: Modes,
 ) -> PResult<'a, NodeId> {
     parse_inherent(
         rest,
         sp,
-        || ins.get_instruction_id(AddrModeEnum::Inherent),
+        || ins.get(AddrModeEnum::Inherent),
         |ins| OpCode(ins, ParseInherent).into(),
         CpuAssemblyErrorKind::MissingOperand,
     )
@@ -115,18 +116,16 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
     }
 }
 
-fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &InstructionInfo)> {
+fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, Modes)> {
     use TokenKind::{CpuOpcode, Identifier};
     let (rest, sp) = alt((Identifier, CpuOpcode(CpuKind::Cpu6809)))(input)?;
-    let info = ISA_DBASE
-        .get_opcode(crate::frontend::get_str(&sp))
-        .ok_or_else(|| err_kind_nomatch(sp))?;
+    let info = builtin::modes(crate::frontend::get_str(&sp)).ok_or_else(|| err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }
 
-fn get_instruction(amode: AddrModeParseType, info: &InstructionInfo) -> Option<&Instruction> {
+fn get_instruction(amode: AddrModeParseType, info: Modes) -> Option<InstructionId> {
     use AddrModeEnum::*;
-    let get = |amode| info.get_instruction(&amode);
+    let get = |amode| info.get(amode);
 
     match amode {
         AddrModeParseType::Indexed(..) => get(Indexed),

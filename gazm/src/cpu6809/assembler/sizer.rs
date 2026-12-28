@@ -1,11 +1,11 @@
 #![forbid(unused_imports)]
 
 use crate::cpu6809::frontend::{
-    get_opcode_info, AddrModeParseType, IndexParseType, IndexWidth,
+    AddrModeParseType, IndexParseType, IndexWidth,
     NodeKind6809::{self, OpCode},
 };
 
-use emu6809::isa::{AddrModeEnum, InstructionId};
+use emu6809::{builtin, isa::InstructionId};
 
 use crate::{
     assembler::{Assembler, ByteSize, ByteSizes, Sizer},
@@ -23,7 +23,7 @@ fn size_indexed(
 ) -> GResult<()> {
     {
         let current_scope_id = sizer.scopes.scope();
-        let instruction = crate::cpu6809::assembler::ISA_DBASE.get_by_id(ins);
+        let instruction = builtin::instruction(ins);
 
         sizer.advance_pc(instruction.size);
         use IndexParseType::*;
@@ -165,7 +165,7 @@ pub fn size_node_internal(
         }
 
         NodeKind6809::OpCode(ins, amode) => {
-            let instruction = crate::cpu6809::assembler::ISA_DBASE.get_by_id(*ins);
+            let instruction = builtin::instruction(*ins);
             match amode {
                 AddrModeParseType::Extended(false) => {
                     let mut size = instruction.size;
@@ -173,9 +173,8 @@ pub fn size_node_internal(
                         asm.asm_out.direct_page,
                         || asm.try_eval_first_arg(node, current_scope_id),
                         || {
-                            get_opcode_info(*ins)
-                                .and_then(|i_type| i_type.get_instruction(&AddrModeEnum::Direct))
-                                .map(|i| (i.size, i.id().0))
+                            builtin::direct_encoding(*ins)
+                                .map(|id| (builtin::instruction(id).size, id.0))
                         },
                         |new_id| {
                             let new_item = OpCode(InstructionId(new_id), AddrModeParseType::Direct);
