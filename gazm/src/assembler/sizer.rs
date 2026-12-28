@@ -238,7 +238,7 @@ impl<'a> Sizer<'a> {
         use AstNodeKind::*;
 
         let node = self.get_node(id);
-        let i = &node.value().item.clone();
+        let i = &node.value().item;
         let current_scope_id = self.scopes.scope();
 
         asm.set_pc_symbol_internal(self.get_pc())?;

@@ -83,7 +83,6 @@ impl Opts {
                     ignore_relative_offset_errors: m.contains_id("ignore-relative-offset-errors"),
                     project_file: m.get_one::<String>("project-file").unwrap().into(),
                     ast_file: m.get_one::<String>("ast-file").map(PathBuf::from),
-                    assemble_dir: Some(std::env::current_dir().unwrap()),
                     ..Default::default()
                 };
 

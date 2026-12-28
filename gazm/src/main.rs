@@ -280,7 +280,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get_one::<std::path::PathBuf>("timings-file")
         .cloned();
 
-    let opts = Opts::from_arg_matches(matches)?;
+    let launch_dir = std::env::current_dir()?;
+    let mut opts = Opts::from_arg_matches(matches)?;
+    for target in &mut opts {
+        target.launch_dir = Some(launch_dir.clone());
+    }
 
     let is_lsp = opts.first().is_some_and(|o| o.build_type == BuildType::Lsp);
     let mut _trace_guard = None;

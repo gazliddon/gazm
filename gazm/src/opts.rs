@@ -64,6 +64,10 @@ pub struct Opts {
 
     pub project_file: PathBuf,
 
+    /// Captured once at CLI startup and shared by all targets and editor rebuilds.
+    /// Library callers can leave this unset to capture it at assembler creation.
+    #[serde(skip)]
+    pub launch_dir: Option<PathBuf>,
     pub assemble_dir: Option<PathBuf>,
     /// Write the metadata bundle — a v5 `TargetInfo` header plus the
     /// source-map and symbols envelopes — when set: `metadata = true`
@@ -133,6 +137,7 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             cpu: Default::default(),
+            launch_dir: None,
             assemble_dir: Default::default(),
             ignore_relative_offset_errors: false,
             madmac_compat: false,

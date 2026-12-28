@@ -92,6 +92,7 @@ fn project(args: &ArgMatches) -> Result<Opts> {
             .join(", ")
     );
     let mut opts = targets.pop().context("Missing target")?;
+    opts.launch_dir = Some(std::env::current_dir()?);
     opts.update_vars();
     opts.verbose = crate::messages::Verbosity::Silent;
     opts.update_paths()?;

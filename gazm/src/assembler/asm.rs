@@ -161,11 +161,11 @@ impl Assembler {
         // Keep editor-provided source snapshots when rebuilding the context.
         // The normal CLI starts with an empty database, while the LSP may have
         // unsaved buffers that must be used instead of reading from disk.
-        let sources = std::mem::take(&mut self.source_file_loader.sources);
-        let tokens = std::mem::take(&mut self.token_store);
-        let new_ctx = Assembler::try_from(self.opts.clone()).expect("can't reset all");
-        let mut new_ctx = new_ctx;
-        new_ctx.source_file_loader.sources = sources;
+        let mut new_ctx = Self::try_from(self.opts.clone()).expect("can't reset all");
+        std::mem::swap(
+            &mut new_ctx.source_file_loader.sources,
+            &mut self.source_file_loader.sources,
+        );
         // Editor/check-mode assembly must keep compiling after the first
         // reference-ROM mismatch so independent diagnostics (for example an
         // immediate operand that does not fit) are still reported.
@@ -175,7 +175,7 @@ impl Assembler {
         // Reuse tokenized files whose source snapshot is unchanged.  This is
         // particularly important for LSP rebuilds, where editing one file
         // should not force every included file through the lexer again.
-        new_ctx.token_store = tokens;
+        new_ctx.token_store = std::mem::take(&mut self.token_store);
         let cached_files = new_ctx.token_store.tokens.len();
         new_ctx.token_store.tokens.retain(|path, tokenized| {
             new_ctx
@@ -387,10 +387,14 @@ impl From<&Assembler> for SourceDatabase {
 /// Default settings for Context
 impl Default for Assembler {
     fn default() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_default();
         Self {
-            source_file_loader: Default::default(),
-            cwd: std::env::current_dir().unwrap(),
-            opts: Default::default(),
+            source_file_loader: SourceFileLoader::with_working_dir(&cwd),
+            opts: Opts {
+                launch_dir: Some(cwd.clone()),
+                ..Opts::default()
+            },
+            cwd,
             token_store: TokenStore::new(),
             asm_out: Default::default(),
         }
@@ -468,14 +472,25 @@ impl AsmOut {
 impl TryFrom<Opts> for Assembler {
     type Error = String;
 
-    fn try_from(opts: Opts) -> Result<Self, String> {
+    fn try_from(mut opts: Opts) -> Result<Self, String> {
+        let launch_dir = match &opts.launch_dir {
+            Some(dir) => dir,
+            None => opts
+                .launch_dir
+                .insert(std::env::current_dir().map_err(|e| e.to_string())?),
+        };
+        if !launch_dir.is_absolute() {
+            return Err("The launch directory must be absolute".into());
+        }
+        let cwd = match &opts.assemble_dir {
+            Some(dir) => launch_dir.join(dir),
+            None => launch_dir.to_owned(),
+        };
+        // Output resets and configured reference ROMs use the same project root.
+        opts.assemble_dir = Some(cwd.clone());
+        let source_file_loader = SourceFileLoader::with_working_dir(launch_dir);
         let asm_out = AsmOut::try_from(opts.clone())?;
         let token_store = TokenStore::new();
-        let source_file_loader = SourceFileLoader::default();
-        let cwd = opts
-            .assemble_dir
-            .clone()
-            .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
 
         let mut ret = Self {
             token_store,
@@ -484,9 +499,7 @@ impl TryFrom<Opts> for Assembler {
             asm_out,
             opts,
         };
-
-        let cwd = ret.cwd.clone();
-        ret.get_source_file_loader_mut().set_search_paths(&[cwd]);
+        ret.source_file_loader.add_search_path(&ret.cwd);
 
         let file = ret.get_project_file().map_err(|e| e.to_string())?;
 
@@ -779,5 +792,43 @@ impl Assembler {
             Some(info) => Diagnostic::from_text(err, &info, is_failure),
             None => Diagnostic::without_position(err, is_failure),
         }
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+
+    #[test]
+    fn launch_and_project_directories_survive_resets() {
+        // Use a different launch directory without changing the process cwd
+        // underneath concurrent tests.
+        let launch = std::env::temp_dir().join(format!("gazm-launch-{}", std::process::id()));
+        let project = launch.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("main.gazm"), "    org $1000\n    include \"shared.gazm\"\n    include \"leaf.gazm\"\n    writebin \"result.bin\",$1000,2\n").unwrap();
+        std::fs::write(launch.join("shared.gazm"), "    fcb 1\n").unwrap();
+        std::fs::write(project.join("shared.gazm"), "    fcb 2\n").unwrap();
+        std::fs::write(src.join("leaf.gazm"), "    fcb 3\n").unwrap();
+        let mut asm = Assembler::new(Opts {
+            launch_dir: Some(launch.clone()),
+            assemble_dir: Some("project".into()),
+            project_file: "src/main.gazm".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..2 {
+            asm.assemble().unwrap();
+            assert_eq!(asm.cwd, project);
+            assert_eq!(asm.get_binary().get_bytes(0x1000, 2).unwrap(), &[1, 3]);
+            assert_eq!(
+                asm.asm_out.bin_to_write_chunks[0].bin_desc.file,
+                project.join("result.bin")
+            );
+        }
+        asm.reassemble().unwrap();
+        assert_eq!(asm.get_binary().get_bytes(0x1000, 2).unwrap(), &[1, 3]);
+        std::fs::remove_dir_all(launch).unwrap();
     }
 }

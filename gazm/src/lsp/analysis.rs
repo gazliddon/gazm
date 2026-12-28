@@ -50,8 +50,17 @@ impl ProjectAnalysis {
             return (result, _previous);
         }
 
-        let base_dir = opts
-            .project_file
+        let launch = opts
+            .launch_dir
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let root = opts
+            .assemble_dir
+            .as_deref()
+            .map(|dir| launch.join(dir))
+            .unwrap_or_else(|| launch.to_owned());
+        let project = root.join(&opts.project_file);
+        let base_dir = project
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
         let mut sources = SourceFiles::with_base_dir(base_dir);
@@ -66,13 +75,10 @@ impl ProjectAnalysis {
         // Rebuild from a fresh assembler when the set of open documents changes.
         // Reusing the previous source table can leave stale FileId entries behind
         // when Neovim opens the definition buffer after a goto-definition request.
-        let Ok(mut assembler) = Assembler::new_with_sources(analysis_opts.clone(), sources.clone())
-        else {
+        let Ok(mut assembler) = Assembler::new_with_sources(analysis_opts, sources) else {
             // Bad project config: keep the previous analysis state.
             return (result, _previous);
         };
-        assembler.opts = analysis_opts;
-        assembler.source_file_loader.sources = sources;
         assembler.collect_reference_mismatches();
 
         if let Err(error) = assembler.assemble() {
