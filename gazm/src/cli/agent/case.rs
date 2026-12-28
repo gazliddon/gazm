@@ -191,6 +191,12 @@ impl Case {
                             u8::try_from(val)?;
                         }
                         exec.regs.set(&reg, val.try_into()?);
+                    } else if let Some(target) = dest.trim().strip_prefix("word ") {
+                        // Setup bypasses the write log, just like byte initialisation.
+                        let i = usize::from(addr(asm, target)?);
+                        let [hi, lo] = u16::try_from(val)?.to_be_bytes();
+                        exec.bus.bytes[i] = hi;
+                        exec.bus.bytes[(i + 1) & 0xffff] = lo;
                     } else {
                         exec.bus.bytes[usize::from(addr(asm, dest)?)] = val.try_into()?;
                     }

@@ -19,7 +19,7 @@ Run `gazm test --list`, `gazm test paddle --trace` or `gazm test --failed --json
 
 * Each case gets a fresh flat 64 KiB image with zeroed registers except S or SP, which defaults to $BFFF. Use `set @s, stack_top` to select the caller's stack pointer. No interrupts, peripherals or banking are simulated. Seed input ports like RAM.
 * Use decimal, $hex, %binary or a symbol as a value. A bare destination means one byte at that address. Use `@a`, `@x` etc. for registers. Write one statement per line, with inputs first and at most one call.
-* An assembly-only test can check `assert word reset_vector == reset`. Words are big-endian. Comparisons support ==, !=, <, <=, > and >=.
+* An assembly-only test can check `assert word reset_vector == reset`. Use `set word head, first_object` to seed a pointer. Words are big-endian and wrap at $FFFF. Comparisons support ==, !=, <, <=, > and >=.
 * Calls must return to the synthetic caller within 100000 instructions. Cycles include the return and exclude the simulated call. Stack use measures extra depth beyond the two-byte return address. `assert preserved x,s` compares final values with caller values.
 * `assert writes_only screen..work_ram,stack_base..stack_top` permits writes in two half-open ranges. Use `..=` for an inclusive end or `writes_only none` to forbid writes. Actual stores count even when a byte is restored. Setup and the synthetic return address are excluded.
 

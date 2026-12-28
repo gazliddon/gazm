@@ -47,6 +47,23 @@ fn routine_reports_failures_replays_and_stops() {
             .contains("did not return"));
         assert_eq!(run(&["test", "absent"], 2)["ok"], false);
         fs::remove_file(root.join("build/gazm-failed-main.json")).unwrap();
+        fs::write(
+            &path,
+            r#"test "pointer" {
+    set word $ffff, $1234
+    assert $ffff == $12
+    assert $0000 == $34
+    assert word $ffff == $1234
+}
+test "overflow" {
+    set word $1234, 65536
+    assert word $1234 == 0
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(run(&["test", "pointer"], 0)["passed"], 1);
+        assert_eq!(run(&["test", "overflow"], 1)["failed"], 1);
     }
     fs::remove_dir_all(root).unwrap();
 }
