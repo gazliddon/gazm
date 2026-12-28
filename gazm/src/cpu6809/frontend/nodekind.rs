@@ -18,7 +18,7 @@ pub enum IndexParseType {
     AddB(RegEnum),                       // (+/- B),R              1 0 |
     AddA(RegEnum),                       // (+/- A),R              1 0 |
     AddD(RegEnum),                       // (+/- D),R              4 0 |
-    PCOffset,                            // (+/- 7 bit offset),PC  1 1 |
+    PCOffset(IndexWidth),                // signed 8- or 16-bit displacement from PC
     ExtendedIndirect,                    //  [expr]
     Constant5BitOffset(RegEnum, i8),
     ConstantByteOffset(RegEnum, i8),
@@ -64,7 +64,7 @@ impl IndexParseType {
             Constant5BitOffset(r, off) => reg(r) | (off as u8 & 0x1f),
             ConstantByteOffset(r, _) => 0b1000_1000 | reg(r),
             ConstantWordOffset(r, _) => 0b1000_1001 | reg(r),
-            PCOffset | ConstantOffset(..) => panic!("Internal error"),
+            PCOffset(_) | ConstantOffset(..) => panic!("Internal error"),
         }
     }
 }

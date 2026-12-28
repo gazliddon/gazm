@@ -28,7 +28,7 @@ pub fn compile_indexed(
     asm.write_byte(idx_byte, node)?;
 
     match imode {
-        PCOffset | ConstantOffset(..) => {
+        PCOffset(_) | ConstantOffset(..) => {
             panic!("Should not happen")
         }
 

@@ -237,7 +237,7 @@ fn lowercase_indexed_text(raw: &str, imode: IndexParseType) -> String {
         | IndexParseType::Constant5BitOffset(..)
         | IndexParseType::ConstantByteOffset(..)
         | IndexParseType::ConstantWordOffset(..)
-        | IndexParseType::PCOffset
+        | IndexParseType::PCOffset(_)
         | IndexParseType::PcOffsetWord(..)
         | IndexParseType::PcOffsetByte(..) => {
             if let Some((expr_part, reg_part)) = raw.rsplit_once(',') {

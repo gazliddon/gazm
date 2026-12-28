@@ -12,7 +12,7 @@ use crate::{cpukind::CpuKind, frontend::FrontEndErrorKind};
 impl GazmParser {
     /// Consume the label terminator: MadMac `name::` (global) or `name:`.
     fn consume_label_colon(input: TSpan) -> PResult<TSpan> {
-        alt((TokenKind::DoubleColon, TokenKind::Colon)).parse(input)
+        alt((TokenKind::Colon, TokenKind::DoubleColon)).parse(input)
     }
 
     // Parse a single assembly statement
@@ -268,31 +268,33 @@ impl GazmParser {
         Ok((rest, node))
     }
 
-    /// Parse a bare `break`/`continue` statement, or `None` if the first
-    /// word is not one of them — or is a label of that name (`break:`,
-    /// `continue:`), which stays a label.
-    fn parse_loop_control(input: TSpan) -> PResult<Option<NodeId>> {
-        for (kw, kind) in [
-            ("break", AstNodeKind::Break),
-            ("continue", AstNodeKind::Continue),
-        ] {
-            if let Ok((rest, sp)) = keyword(kw)(input) {
-                if matches!(rest.first().map(|token| token.kind), Some(TokenKind::Colon)) {
-                    return Ok((input, None));
-                }
-                let node = from_item_tspan(kind, sp);
-                return Ok((rest, Some(node)));
-            }
+    /// Only bare keywords control a loop. A trailing colon defines a label.
+    fn loop_control(input: TSpan) -> Option<AstNodeKind> {
+        let token = input.first()?;
+        if token.kind != TokenKind::Identifier
+            || matches!(
+                input.at(1).map(|t| t.kind),
+                Some(TokenKind::Colon | TokenKind::DoubleColon)
+            )
+        {
+            return None;
         }
-        Ok((input, None))
+        let word = token.extra.get_text();
+        if word.eq_ignore_ascii_case("break") {
+            Some(AstNodeKind::Break)
+        } else if word.eq_ignore_ascii_case("continue") {
+            Some(AstNodeKind::Continue)
+        } else {
+            None
+        }
     }
 
     pub fn parse_statement(input: TSpan) -> PResult<NodeId> {
         use TokenKind::*;
 
-        let (rest, loop_control) = Self::parse_loop_control(input)?;
-        if let Some(node) = loop_control {
-            return Ok((rest, node));
+        if let Some(kind) = Self::loop_control(input) {
+            let (rest, sp) = Identifier.parse(input)?;
+            return Ok((rest, from_item_tspan(kind, sp)));
         }
 
         if matches!(
@@ -364,6 +366,31 @@ mod tests {
         frontend::{create_source_file, make_tspan, to_tokens_no_comment, AstNodeKind},
         opts::Opts,
     };
+
+    #[test]
+    fn loop_keywords_can_still_name_labels() {
+        for (text, kind) in [
+            ("bReAk", AstNodeKind::Break),
+            ("CONTINUE", AstNodeKind::Continue),
+        ] {
+            let opts = Opts::default();
+            let arena = crate::frontend::ParseArena::default();
+            for suffix in ["", ":", "::"] {
+                let source = create_source_file(&format!("{text}{suffix}"));
+                let tokens = to_tokens_no_comment(&source);
+                let input = make_tspan(&tokens, &source, &opts, &arena);
+                let (rest, id) = GazmParser::parse_statement(input).unwrap();
+                assert!(rest.is_empty());
+                arena.inspect(id, |item| {
+                    if suffix.is_empty() {
+                        assert_eq!(item, &kind);
+                    } else {
+                        assert!(matches!(item, AstNodeKind::AssignmentFromPc(_)));
+                    }
+                });
+            }
+        }
+    }
 
     #[test]
     fn colon_labels_consume_colon() {

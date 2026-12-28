@@ -73,7 +73,7 @@ impl GazmParser {
         }
         let (rest, (sp, matched)) = ms(preceded(
             alt((Pling, At)),
-            alt((TokenKind::Label, TokenKind::Identifier)),
+            alt((TokenKind::Identifier, TokenKind::Label)),
         ))(input)?;
 
         let label_def = Text(matched.extra().intern(get_str(&matched)));
@@ -83,7 +83,7 @@ impl GazmParser {
 
     pub fn parse_non_scoped_label(input: TSpan) -> PResult<NodeId> {
         use LabelDefinition::Text;
-        let (rest, sp) = alt((TokenKind::Label, TokenKind::Identifier))(input)?;
+        let (rest, sp) = alt((TokenKind::Identifier, TokenKind::Label))(input)?;
         Ok((
             rest,
             from_item_tspan(
@@ -101,18 +101,14 @@ impl GazmParser {
 
     pub fn parse_label(input: TSpan) -> PResult<NodeId> {
         alt((
+            Self::parse_non_scoped_label,
             Self::parse_local_label,
             Self::parse_scoped_label,
-            Self::parse_non_scoped_label,
         ))(input)
     }
 
     pub fn parse_label_assignment_pc(input: TSpan) -> PResult<NodeId> {
-        alt((
-            Self::parse_local_label,
-            Self::parse_scoped_label,
-            Self::parse_non_scoped_label,
-        ))(input)
+        Self::parse_label(input)
     }
     pub fn parse_big_import(input: TSpan) -> PResult<NodeId> {
         use CommandKind::Import;

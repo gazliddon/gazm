@@ -123,10 +123,10 @@ pub fn parse_opcode(input: TSpan) -> PResult<NodeId> {
 
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &InstructionInfo)> {
     use TokenKind::{CpuOpcode, Identifier};
-    let (rest, (sp, matched)) = ms(alt((CpuOpcode(CpuKind::Cpu6809), Identifier)))(input)?;
+    let (rest, (sp, matched)) = ms(alt((Identifier, CpuOpcode(CpuKind::Cpu6809))))(input)?;
     let info = ISA_DBASE
         .get_opcode(crate::frontend::get_str(&matched))
-        .ok_or(err_kind_nomatch(sp))?;
+        .ok_or_else(|| err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }
 

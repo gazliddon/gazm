@@ -103,17 +103,30 @@ fn size_indexed(
                 sizer.set_node_fixup(id, new_item);
             }
 
-            PCOffset => {
+            PCOffset(width) => {
                 let node = sizer.get_node(id);
                 let (v, _) = asm.eval_first_arg(node, current_scope_id)?;
-                sizer.advance_pc(1);
-
-                let new_amode = match v.byte_size() {
-                    ByteSizes::Zero => PcOffsetByte(0),
-                    ByteSizes::Bits5(v) | ByteSizes::Byte(v) => PcOffsetByte(v),
-                    ByteSizes::Word(v) => {
+                // PC-relative addressing never has a 5-bit or zero-byte form.
+                let new_amode = match width {
+                    IndexWidth::Auto | IndexWidth::Byte if i8::try_from(v).is_ok() => {
                         sizer.advance_pc(1);
-                        PcOffsetWord(v)
+                        PcOffsetByte(v as i8)
+                    }
+                    IndexWidth::Auto | IndexWidth::Word if i16::try_from(v).is_ok() => {
+                        sizer.advance_pc(2);
+                        PcOffsetWord(v as i16)
+                    }
+                    _ => {
+                        let dest_type = match width {
+                            IndexWidth::Bits5 => "5-bit PC-relative offset",
+                            IndexWidth::Byte => "8-bit PC-relative offset",
+                            _ => "16-bit PC-relative offset",
+                        };
+                        return Err(crate::assembler::BinaryError::DoesNotFit {
+                            dest_type: dest_type.to_owned(),
+                            val: v,
+                        }
+                        .into());
                     }
                 };
 

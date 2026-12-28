@@ -936,6 +936,42 @@ CONT:       nop
     }
 
     #[test]
+    fn pc_relative_and_extended_indirect_widths() {
+        let src = r#"
+            org $1000
+            lda 5,pc
+            lda <5,pc
+            lda >5,pc
+            lda [>5,pc]
+            lda [>5]
+            lda [0]
+            lda [$100]
+            lda -128,pc
+            lda 128,pc
+        "#;
+        let expected = [
+            0xa6, 0x8c, 5, 0xa6, 0x8c, 5, 0xa6, 0x8d, 0, 5, 0xa6, 0x9d, 0, 5, 0xa6, 0x9f, 0, 5,
+            0xa6, 0x9f, 0, 0, 0xa6, 0x9f, 1, 0, 0xa6, 0x8c, 0x80, 0xa6, 0x8d, 0, 0x80,
+        ];
+        assert_eq!(
+            assemble_bytes("pc_width", src, 0x1000, expected.len()),
+            expected
+        );
+    }
+
+    #[test]
+    fn pc_relative_offsets_reject_overflow() {
+        for (offset, width) in [("<128", 8), ("<-129", 8), (">32768", 16), ("-32769", 16)] {
+            let src = format!("    org $1000\n    lda {offset},pc\n");
+            let error = assemble_error("pc_overflow", &src);
+            assert!(
+                error.contains(&format!("{width}-bit PC-relative offset")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn literal_bytes_and_expressions_preserve_layout() {
         let src = r#"
             org $1000

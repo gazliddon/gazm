@@ -94,7 +94,7 @@ pub fn get_index_reg(input: TSpan) -> PResult<RegEnum> {
 
 /// Parse a single register
 pub fn get_register(input: TSpan) -> PResult<RegEnum> {
-    let (rest, sp) = alt((kind(Label), kind(Identifier)))(input)?;
+    let (rest, sp) = alt((kind(Identifier), kind(Label)))(input)?;
 
     get_str(&sp)
         .parse::<RegEnum>()

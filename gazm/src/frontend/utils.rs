@@ -171,7 +171,7 @@ where
 
 /// Get's a string if this is label
 pub fn get_label_string(input: TSpan) -> PResult<String> {
-    map(alt((kind(Label), kind(Identifier))), |sp| get_text(sp))(input)
+    map(alt((kind(Identifier), kind(Label))), |sp| get_text(sp))(input)
 }
 
 #[allow(unused_imports)]

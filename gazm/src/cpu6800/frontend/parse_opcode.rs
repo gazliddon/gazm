@@ -16,11 +16,11 @@ use emu6800::cpu_core::{AddrModeEnum, Instruction, OpcodeData, OpcodeId, RegEnum
 use unraveler::{alt, match_span as ms, opt, sep_pair, Collection};
 
 fn get_opcode(input: TSpan<'_>) -> PResult<'_, (TSpan<'_>, &Instruction)> {
-    let (rest, (sp, matched)) = ms(alt((TokenKind::CpuOpcode(Cpu), TokenKind::Identifier)))(input)?;
+    let (rest, (sp, matched)) = ms(alt((TokenKind::Identifier, TokenKind::CpuOpcode(Cpu))))(input)?;
     let text = get_text(matched).to_lowercase();
     let info = DBASE
         .get_opcode(text.as_str())
-        .ok_or(err_kind_nomatch(sp))?;
+        .ok_or_else(|| err_kind_nomatch(sp))?;
     Ok((rest, (sp, info)))
 }
 
