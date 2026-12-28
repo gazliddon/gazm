@@ -250,6 +250,7 @@ struct Definitions {
     scopes: Vec<AstNodeId>,
     macros: Vec<AstNodeId>,
     has_locals: bool,
+    local_sites: Vec<AstNodeId>,
     work: SymbolWork,
 }
 
@@ -374,8 +375,13 @@ impl<'a> AstCtx<'a> {
         status("Semantic analysis", |_| {
             let defs = crate::messages::phase("collect_definitions", || self.collect_definitions());
             crate::messages::phase("create_scopes", || self.create_scopes(&defs.scopes))?;
+            // Estimate the slots needed for resolved symbols and macro calls.
+            // Local renaming reuses the same slots during scoping.
+            self.ast_tree.tree.reserve_replacements(
+                defs.work.assignments.len() + defs.work.labels.len() + defs.work.macro_sites.len(),
+            );
             if defs.has_locals {
-                crate::messages::phase("rename_locals", || self.rename_locals());
+                crate::messages::phase("rename_locals", || self.rename_locals(defs.local_sites));
             }
             let work = defs.work;
             crate::messages::phase("process_macros_definitions", || {
@@ -504,9 +510,14 @@ impl<'a> AstCtx<'a> {
                         attached = false;
                     }
                 }
+                AstNodeKind::AssignmentFromPc(LabelDefinition::Text(_))
+                | AstNodeKind::TokenizedFile(..) => defs.local_sites.push(node.id()),
                 AstNodeKind::LocalAssignment(_)
                 | AstNodeKind::LocalAssignmentFromPc(_)
-                | AstNodeKind::LocalLabel(_) => defs.has_locals = true,
+                | AstNodeKind::LocalLabel(_) => {
+                    defs.has_locals = true;
+                    defs.local_sites.push(node.id());
+                }
                 _ => {}
             }
             if attached {
@@ -545,15 +556,37 @@ impl<'a> AstCtx<'a> {
                 self.get_tree_mut().detach(id);
             }
 
-            let mdefs: HashMap<String, (AstNodeId, Vec<String>)> = detached
-                .iter()
-                .copied()
-                .filter_map(|id| {
-                    let item = &self.get_tree().get(id).unwrap().value().item;
-                    item.unwrap_macro_def()
-                        .map(|(nm, params)| (nm.into(), (id, params.to_vec())))
-                })
-                .collect();
+            struct MacroInfo {
+                id: AstNodeId,
+                params: ThinVec<String>,
+                loop_indexes: ThinVec<String>,
+            }
+
+            // A definition can have many callers. Discover its loop bindings
+            // once, after nested macro definitions have been detached.
+            let mut mdefs = HashMap::with_capacity(detached.len());
+            for &id in detached {
+                let body = self.ast_tree.tree.get(id).unwrap();
+                let AstNodeKind::MacroDef(name, params) = &body.value().item else {
+                    continue;
+                };
+                let loop_indexes = body
+                    .descendants()
+                    .filter_map(|node| match &node.value().item {
+                        AstNodeKind::Repeat { index: Some(name) }
+                        | AstNodeKind::For { index: name } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                mdefs.insert(
+                    name.clone(),
+                    MacroInfo {
+                        id,
+                        params: params.clone(),
+                        loop_indexes,
+                    },
+                );
+            }
 
             let mut mcalls = vec![];
             let mut scopes = self.get_root_scope_tracker();
@@ -572,8 +605,8 @@ impl<'a> AstCtx<'a> {
                             .create_or_get_scope_for_parent(&caller_scope_name, scopes.scope())
                             .map_err(|error| self.sym_to_user_error(error, id))?;
 
-                        if let Some((macro_id, params)) = mdefs.get(name) {
-                            mcalls.push((*macro_id, macro_caller_scope_id, params, id, val.pos));
+                        if let Some(definition) = mdefs.get(name) {
+                            mcalls.push((definition, macro_caller_scope_id, id, val.pos));
                         } else {
                             let suggestions = similar_names(name, mdefs.keys().map(String::as_str));
                             let message = if suggestions.is_empty() {
@@ -599,35 +632,24 @@ impl<'a> AstCtx<'a> {
             }
 
             // Create new nodes to replace the current macro call nodes
-            // let mut nodes_to_change: Vec<(AstNodeId, AstNodeId)> = vec![];
-            for (macro_id, scope_id, params, caller_node_id, pos) in mcalls.into_iter() {
-                let params_vec_of_id: Result<ThinVec<_>, _> = params
+            for (definition, scope_id, caller_node_id, pos) in mcalls {
+                let caller_scope = ScopeTracker::new(scope_id);
+                let params_vec_of_id: Result<ThinVec<_>, _> = definition
+                    .params
                     .iter()
-                    .map(|p| self.create_symbol(p, caller_node_id, &ScopeTracker::new(scope_id)))
+                    .map(|p| self.create_symbol(p, caller_node_id, &caller_scope))
                     .collect();
 
                 // Loop variables (repeat index, for index) are created in
                 // the caller scope too, exactly like macro params, so body
                 // references resolve by name at eval time. The sizer then
                 // sets the value per iteration.
-                let macro_body = self
-                    .get_tree()
-                    .get(macro_id)
-                    .expect("macro body node should exist");
-                let mut loop_indexes: Vec<String> = vec![];
-                for node in macro_body.descendants() {
-                    match &node.value().item {
-                        AstNodeKind::Repeat { index: Some(name) }
-                        | AstNodeKind::For { index: name } => loop_indexes.push(name.clone()),
-                        _ => {}
-                    }
-                }
-                for name in loop_indexes {
-                    let _ = self.create_symbol(&name, caller_node_id, &ScopeTracker::new(scope_id));
+                for name in &definition.loop_indexes {
+                    let _ = self.create_symbol(name, caller_node_id, &caller_scope);
                 }
 
                 let item = MacroCallProcessed {
-                    macro_id,
+                    macro_id: definition.id,
                     scope_id,
                     params_vec_of_id: params_vec_of_id?,
                 };
@@ -638,13 +660,13 @@ impl<'a> AstCtx<'a> {
                     .replace_node_take_children(caller_node_id, replacement_id);
             }
 
-            self.macro_defs = mdefs.values().map(|(a, _)| *a).collect();
+            self.macro_defs = mdefs.values().map(|definition| definition.id).collect();
 
             Ok(())
         })
     }
 
-    fn rename_locals(&mut self) {
+    fn rename_locals(&mut self, mut sites: Vec<AstNodeId>) {
         info("Renaming locals into globals", |_x| {
             use AstNodeKind::*;
             use LabelDefinition::*;
@@ -653,9 +675,12 @@ impl<'a> AstCtx<'a> {
             // resets it. Reuse the prefix buffer for /global/local or /local.
             let names = &self.ctx.token_store.names;
             let mut prefix = String::new();
-            let tree = &mut self.ast_tree.tree;
-            for id in tree.ids() {
-                let v = tree.get(id).unwrap().value();
+            // Includes are visited inline, but each file owns a contiguous
+            // range of IDs. Restore file order so a child file cannot change
+            // the parent's prefix when the parent resumes after an include.
+            sites.sort_unstable();
+            for &id in &sites {
+                let v = self.ast_tree.tree.value(id);
                 let mut qualify = |label: &LabelDefinition| {
                     label.map_string(|name| {
                         let len = prefix.len();
@@ -682,7 +707,7 @@ impl<'a> AstCtx<'a> {
                     }
                     _ => continue,
                 };
-                tree.value_mut(id).item = replacement;
+                self.ast_tree.set_item(id, replacement);
             }
         });
     }
@@ -1276,15 +1301,25 @@ mod generic_tests {
         let root = tree.root().id();
         let local = || Text("loop".into());
         tree.append(root, item(LocalAssignmentFromPc(local())));
+        let include = tree.append(root, item(Include("child.asm".into())));
         tree.append(root, item(LocalLabel(local())));
         tree.append(root, item(AssignmentFromPc(Text("second".into()))));
         tree.append(root, item(LocalLabel(local())));
         tree.append(root, item(TokenizedFile("file.asm".into(), None)));
         tree.append(root, item(LocalLabel(local())));
 
+        // Child files are attached after the parent is indexed, even when
+        // the include is between a local definition and its use.
+        let child = tree.orphan(item(TokenizedFile("child.asm".into(), None)));
+        tree.append(child, item(AssignmentFromPc(Text("child".into()))));
+        let child_local = tree.append(child, item(LocalLabel(local())));
+        tree.replace(include, child, false);
         let mut asm = Assembler::default();
         let mut ctx = AstCtx::base(Ast::new(tree), &mut asm);
-        ctx.rename_locals();
+        let defs = ctx.collect_definitions();
+        ctx.rename_locals(defs.local_sites);
+        assert!(matches!(&ctx.get_tree().value(child_local).item,
+            Label(Text(name)) if name.as_ref() == "/child/loop"));
         let labels: Vec<_> = ctx
             .get_tree()
             .root()

@@ -1040,10 +1040,11 @@ CONT:       nop
             }
 
             org $1000
-            start: gen_table($10, 4)
+            start: gen_table($10, 2)
+                   gen_table($14, 2)
         "#;
 
-        // 4 x fdb at $1000: 0x10, 0x12, 0x14, 0x16
+        // Both calls need an independent index starting at zero.
         assert_eq!(
             assemble_bytes("repeat_macro_table", src, 0x1000, 8),
             vec![0x00, 0x10, 0x00, 0x12, 0x00, 0x14, 0x00, 0x16]

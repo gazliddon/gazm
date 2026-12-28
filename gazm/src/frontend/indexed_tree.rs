@@ -175,6 +175,13 @@ impl<T> IndexedTree<T> {
         &mut self.values[i]
     }
 
+    /// Reserve storage for replacements without copying shared file nodes.
+    pub(crate) fn reserve_replacements(&mut self, count: usize) {
+        if !self.instances.is_empty() {
+            self.values.reserve(count);
+        }
+    }
+
     /// Replacing a file-backed value needs no copy of the old payload.
     pub(crate) fn set_value(&mut self, id: NodeId, value: T) {
         if let Some(i) = self.local_index(id) {
@@ -492,6 +499,9 @@ mod tests {
         let mut view = IndexedTree::from_file(&file, file.ids().len());
         let second = view.attach_file(&file);
         let other = local.in_instance(second);
+        view.reserve_replacements(8);
+        assert!(view.values.capacity() >= 8);
+        assert!(view.values.is_empty());
         assert!(std::ptr::eq(view.value(local), view.value(other)));
         view.set_value(other, 'x');
         assert_eq!(*view.value(other), 'x');
