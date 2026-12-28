@@ -48,10 +48,11 @@ impl LabelNames {
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Clone)]
+#[derive(Debug, PartialEq, Hash, Clone, serde::Serialize, serde::Deserialize)]
 pub enum LabelDefinition {
     Text(Arc<str>),
     TextScoped(Arc<str>),
+    #[serde(skip)]
     Scoped(SymbolScopeId),
 }
 

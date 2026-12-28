@@ -35,6 +35,7 @@ pub struct TimingReport {
     pub eval_calls: usize,
     pub source_files: usize,
     pub source_lines: usize,
+    pub ast_cache_hits: usize,
     pub token_cache_hits: usize,
     pub token_cache_misses: usize,
 }
@@ -109,6 +110,14 @@ pub fn record_parse_stats(source_files: usize, source_lines: usize) {
         if let Some(report) = timing.borrow_mut().as_mut() {
             report.source_files = source_files;
             report.source_lines = source_lines;
+        }
+    });
+}
+
+pub fn record_ast_cache_hit() {
+    CAPTURED_TIMING.with(|timing| {
+        if let Some(report) = timing.borrow_mut().as_mut() {
+            report.ast_cache_hits += 1;
         }
     });
 }

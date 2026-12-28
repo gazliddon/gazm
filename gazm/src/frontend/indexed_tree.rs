@@ -7,14 +7,14 @@ use std::{num::NonZeroU32, sync::Arc};
 pub struct NodeId(NonZeroU32);
 
 impl NodeId {
-    fn at(index: usize) -> Self {
+    pub(super) fn at(index: usize) -> Self {
         Self(NonZeroU32::new((index + 1).try_into().expect("tree exceeds u32 capacity")).unwrap())
     }
     pub(crate) fn in_instance(self, root: Self) -> Self {
         Self::at(root.index() + self.index())
     }
 
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         self.0.get() as usize - 1
     }
 }

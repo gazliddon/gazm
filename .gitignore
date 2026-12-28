@@ -19,3 +19,4 @@ ui.ini
 
 # Local release artifacts downloaded by scripts/release.sh
 .release-artifacts/
+.gazm/ast-*/

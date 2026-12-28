@@ -11,12 +11,15 @@ use crate::{
     semantic::AstNodeId,
 };
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum CpuSpecific {
     Cpu6809(NodeKind6809),
     Cpu6800(NodeKind6800),
+    #[serde(skip)]
     CpuZ80(NodeKindZ80),
+    #[serde(skip)]
     Cpu68000(crate::cpu68000::frontend::NodeKind68000),
+    #[serde(skip)]
     CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc),
 }
 
@@ -25,7 +28,7 @@ use super::{BaseNode, CtxTrait};
 impl CtxTrait for Position {}
 pub type Node = BaseNode<AstNodeKind, Position>;
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ParsedFrom {
     Hexadecimal,
     Decimal,
@@ -35,7 +38,7 @@ pub enum ParsedFrom {
 }
 
 ///Ast Node Items
-#[derive(Debug, PartialEq, Clone, EnumDiscriminants)]
+#[derive(Debug, PartialEq, Clone, EnumDiscriminants, serde::Serialize, serde::Deserialize)]
 #[strum_discriminants(name(AstNodeKindDiscriminants), derive(EnumIter, Hash))]
 pub enum AstNodeKind {
     Cpu(CpuKind),
@@ -51,12 +54,6 @@ pub enum AstNodeKind {
     LocalAssignmentFromPc(LabelDefinition),
 
     MacroCall(String),
-
-    MacroCallProcessed {
-        scope_id: u64,
-        macro_id: AstNodeId,
-        params_vec_of_id: ThinVec<SymbolScopeId>,
-    },
 
     MacroDef(String, ThinVec<String>),
 
@@ -102,12 +99,9 @@ pub enum AstNodeKind {
     StructDef(String),
     StructEntry(String),
 
-    SetPc(usize),
-    SetPutOffset(isize),
     Section(String),
 
     Scope(String),
-    ScopeId(u64),
 
     Expr,
     PostFixExpr,
@@ -126,16 +120,10 @@ pub enum AstNodeKind {
     IncBin(PathBuf),
     IncBinRef(PathBuf),
     GrabMem,
-    IncBinResolved {
-        file: PathBuf,
-        r: std::ops::Range<usize>,
-    },
 
     WriteBin(PathBuf),
 
     TokenizedFile(PathBuf, Option<PathBuf>),
-
-    Errors(ThinVec<ParseError>),
 
     Exec,
     Org,
@@ -212,6 +200,27 @@ pub enum AstNodeKind {
     /// `log <message>` — print a message during assembly (sizing time).
     /// Children: the message's value expressions (see `MsgPart`).
     Log(Vec<MsgPart>),
+    // Keep non-parser variants last. Bincode uses ordinal tags and
+    // serde omits skipped variants when decoding.
+    #[serde(skip)]
+    MacroCallProcessed {
+        scope_id: u64,
+        macro_id: AstNodeId,
+        params_vec_of_id: ThinVec<SymbolScopeId>,
+    },
+    #[serde(skip)]
+    SetPc(usize),
+    #[serde(skip)]
+    SetPutOffset(isize),
+    #[serde(skip)]
+    ScopeId(u64),
+    #[serde(skip)]
+    IncBinResolved {
+        file: PathBuf,
+        r: std::ops::Range<usize>,
+    },
+    #[serde(skip)]
+    Errors(ThinVec<ParseError>),
 }
 
 /// One part of an interpolated `log`/`assert` message. A message is a
@@ -219,7 +228,7 @@ pub enum AstNodeKind {
 /// `log "table: " {sizeof(Proc)} " bytes"`. `Value(i)` is the *i*-th
 /// expression child of the node: for `Assert` the condition is child 0
 /// and values start at child 1; for `Log` values start at child 0.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MsgPart {
     /// Literal text, printed verbatim.
     Text(String),

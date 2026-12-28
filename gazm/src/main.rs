@@ -117,6 +117,12 @@ fn print_timing_report(rows: &[(Opts, TimingReport)]) {
             format_duration(total)
         );
         eprintln!("       {target} ({} plan entries)", report.plan_entries);
+        if opts.ast_cache {
+            eprintln!(
+                "         Disk AST hits: {}/{}",
+                report.ast_cache_hits, report.token_cache_misses
+            );
+        }
         for (name, time) in &report.stages {
             if matches!(name.as_str(), "Clone root" | "AST conversion" | "Lookup") {
                 eprintln!("         {name:<28} {}", format_duration(*time));
@@ -136,6 +142,7 @@ struct TimingRecord<'a> {
     target: &'a str,
     source_files: usize,
     source_lines: usize,
+    ast_cache_hits: usize,
     token_cache_hits: usize,
     token_cache_misses: usize,
     lexing_ms: Option<f64>,
@@ -178,6 +185,7 @@ fn append_timing_history(
             target: opts.target_name.as_deref().unwrap_or("target"),
             source_files: report.source_files,
             source_lines: report.source_lines,
+            ast_cache_hits: report.ast_cache_hits,
             token_cache_hits: report.token_cache_hits,
             token_cache_misses: report.token_cache_misses,
             lexing_ms: duration_ms("Lexing"),

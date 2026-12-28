@@ -92,6 +92,14 @@ impl TryInto<TokenizeResult> for TokenizeRequest {
 impl TokenizeRequest {
     pub fn to_result(mut self) -> TokenizeResult {
         let (tree, errors) = self.tokenize();
+        self.finish(tree, errors)
+    }
+
+    pub(super) fn finish(
+        self,
+        tree: AstTree,
+        errors: NewErrorCollector<FrontEndError>,
+    ) -> TokenizeResult {
         #[cfg(feature = "frontend-profile")]
         let started = std::time::Instant::now();
         let includes = tree
@@ -424,7 +432,8 @@ impl FileJob {
         loader: &SourceFileLoader,
         opts: &Opts,
         names: &super::LabelNames,
-    ) -> Result<(Option<PreparedSource>, TokenizeResult), FrontEndError> {
+        cache: Option<&super::disk_cache::Cache>,
+    ) -> Result<(Option<PreparedSource>, TokenizeResult, bool), FrontEndError> {
         let (source_file, pending) = match self.input {
             Input::Snapshot(source) => (source, None),
             Input::Read(id) => {
@@ -458,7 +467,11 @@ impl FileJob {
             include_stack: Default::default(),
             opt_pos: Some(self.site),
         };
-        Ok((pending, request.to_result()))
+        let (tokens, hit) = match cache {
+            Some(cache) => cache.parse(request),
+            None => (request.to_result(), false),
+        };
+        Ok((pending, tokens, hit))
     }
 }
 
@@ -476,6 +489,7 @@ fn tokenize_project(
 ) -> Result<(), NewErrorCollector<FrontEndError>> {
     let mut errors: NewErrorCollector<FrontEndError> = NewErrorCollector::new(ctx.opts.max_errors);
 
+    let cache = super::disk_cache::Cache::new(&ctx.opts);
     // seed the files to process vec with the project file
     let project_file = match ctx.get_project_file() {
         Ok(file) => file,
@@ -545,8 +559,14 @@ fn tokenize_project(
 
         #[cfg(feature = "frontend-profile")]
         let start = std::time::Instant::now();
-        let run =
-            |job: FileJob| job.run(&ctx.source_file_loader, &ctx.opts, &ctx.token_store.names);
+        let run = |job: FileJob| {
+            job.run(
+                &ctx.source_file_loader,
+                &ctx.opts,
+                &ctx.token_store.names,
+                cache.as_ref(),
+            )
+        };
         #[cfg(feature = "frontend-profile")]
         let run = |job: FileJob| super::profile::track(start, &job.path.clone(), || run(job));
         // Indexed parallel collection preserves discovery order for diagnostics.
@@ -568,13 +588,16 @@ fn tokenize_project(
             results
         };
         for result in results {
-            let (pending, tokens) = match result {
+            let (pending, tokens, hit) = match result {
                 Ok(value) => value,
                 Err(error) => {
                     errors.add(error);
                     continue;
                 }
             };
+            if hit {
+                crate::messages::record_ast_cache_hit();
+            }
             let request = &tokens.request;
             let site = request.opt_pos.unwrap_or_default();
             // Even a failed parse needs its source available for diagnostics.

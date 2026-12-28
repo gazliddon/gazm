@@ -57,6 +57,30 @@ cargo run -p gazm -- check path/to/gazm.toml
 cargo run -p gazm -- build path/to/gazm.toml
 ```
 
+### Reusing parsed files
+
+On trusted 6800 and 6809 projects, opt in per invocation. Both commands
+share the same cache. The first run pays the cost of saving parsed files.
+
+```sh
+gazm check --ast-cache -v
+gazm build --ast-cache -v
+```
+
+Gazm reads each source and checks its resolved path, content hash, CPU,
+variables, parser settings and Gazm executable stamp. A hit skips lexing
+and parsing that file. Include discovery, symbol resolution, sizing,
+emission and binary checks still run. Only `build` writes project outputs.
+The verbose report shows disk hits separately from in-memory token reuse.
+JSONL timing records include `ast_cache_hits`.
+
+The cache stores one revision per source path and target name under
+`.gazm/ast-v1/` beside the config file. Entries for renamed or deleted
+files can remain until you delete this directory. Keep it out of version
+control. Checksums detect accidental damage but do not authenticate files.
+Omit the flag to bypass the cache. Missing, damaged or unwritable entries
+fall back to ordinary parsing.
+
 The direct `asm` command is useful for one-off files:
 
 ```sh

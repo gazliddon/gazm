@@ -2,7 +2,7 @@ use emu6800::cpu_core::{AddrModeEnum, OpcodeId, RegEnum, DBASE};
 
 use crate::frontend::{AstNodeKind, CpuSpecific, GazmParser, Node};
 
-#[derive(PartialEq, Debug, Clone, Copy)]
+#[derive(PartialEq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum AddrModeParseType {
     Indexed,
     Direct,
@@ -14,13 +14,13 @@ pub enum AddrModeParseType {
     Immediate,
 }
 
-#[derive(Debug, PartialEq, Clone, Default)]
+#[derive(Debug, PartialEq, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub enum NodeKind6800 {
     #[default]
     Illegal,
     /// The resolved addressing mode is carried so the sizer knows whether
     /// extended was forced with `>` (and must not collapse to direct).
-    OpCode(OpcodeId, AddrModeParseType),
+    OpCode(#[serde(with = "StoredId")] OpcodeId, AddrModeParseType),
     Operand(AddrModeParseType),
 }
 
@@ -41,3 +41,7 @@ impl From<AddrModeParseType> for AstNodeKind {
         NodeKind6800::Operand(value).into()
     }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "OpcodeId")]
+struct StoredId(pub usize);

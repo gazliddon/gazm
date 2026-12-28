@@ -28,7 +28,7 @@ pub fn reg_pair_to_flags(source: RegEnum, dest: RegEnum) -> u8 {
 /// Use the unique four-bit TFR register numbers as bit positions. The
 /// push/pull encoding overlaps D with A/B and S with U, so it cannot
 /// distinguish duplicate names from distinct names with shared bits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegisterMask(u16);
 
 impl RegisterMask {

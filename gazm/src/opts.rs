@@ -91,6 +91,9 @@ pub struct Opts {
     /// Skip the editor's reference and definition index for batch builds.
     #[serde(skip)]
     pub skip_lookup: bool,
+    /// Opt in to the project-local parsed file cache.
+    #[serde(skip)]
+    pub ast_cache: bool,
     pub bin_references: Vec<BinReference>,
     pub cpu: crate::cpukind::CpuKind,
 
@@ -155,6 +158,7 @@ impl Default for Opts {
             target_name: Default::default(),
             no_async: false,
             skip_lookup: false,
+            ast_cache: false,
             verbose_errors: false,
             error_mismatches: false,
             build_type: BuildType::Build,

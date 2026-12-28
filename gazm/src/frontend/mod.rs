@@ -1,4 +1,5 @@
 mod arena;
+mod disk_cache;
 #[cfg(feature = "frontend-profile")]
 pub mod profile;
 pub use arena::ParseArena;

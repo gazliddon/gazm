@@ -7,27 +7,27 @@ use emu6809::{
     isa::InstructionId,
 };
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum IndexParseType {
-    ConstantOffset(RegEnum, IndexWidth), // arg,R
-    PostInc(RegEnum),                    // ,R+                    2 0 |
-    PostIncInc(RegEnum),                 // ,R++                   3 0 |
-    PreDec(RegEnum),                     // ,-R                    2 0 |
-    PreDecDec(RegEnum),                  // ,--R                   3 0 |
-    Zero(RegEnum),                       // ,R                     0 0 |
-    AddB(RegEnum),                       // (+/- B),R              1 0 |
-    AddA(RegEnum),                       // (+/- A),R              1 0 |
-    AddD(RegEnum),                       // (+/- D),R              4 0 |
-    PCOffset(IndexWidth),                // signed 8- or 16-bit displacement from PC
-    ExtendedIndirect,                    //  [expr]
-    Constant5BitOffset(RegEnum, i8),
-    ConstantByteOffset(RegEnum, i8),
-    ConstantWordOffset(RegEnum, i16),
+    ConstantOffset(#[serde(with = "StoredRegister")] RegEnum, IndexWidth), // arg,R
+    PostInc(#[serde(with = "StoredRegister")] RegEnum), // ,R+                    2 0 |
+    PostIncInc(#[serde(with = "StoredRegister")] RegEnum), // ,R++                   3 0 |
+    PreDec(#[serde(with = "StoredRegister")] RegEnum),  // ,-R                    2 0 |
+    PreDecDec(#[serde(with = "StoredRegister")] RegEnum), // ,--R                   3 0 |
+    Zero(#[serde(with = "StoredRegister")] RegEnum),    // ,R                     0 0 |
+    AddB(#[serde(with = "StoredRegister")] RegEnum),    // (+/- B),R              1 0 |
+    AddA(#[serde(with = "StoredRegister")] RegEnum),    // (+/- A),R              1 0 |
+    AddD(#[serde(with = "StoredRegister")] RegEnum),    // (+/- D),R              4 0 |
+    PCOffset(IndexWidth),                               // signed 8- or 16-bit displacement from PC
+    ExtendedIndirect,                                   //  [expr]
+    Constant5BitOffset(#[serde(with = "StoredRegister")] RegEnum, i8),
+    ConstantByteOffset(#[serde(with = "StoredRegister")] RegEnum, i8),
+    ConstantWordOffset(#[serde(with = "StoredRegister")] RegEnum, i16),
     PcOffsetWord(i16),
     PcOffsetByte(i8),
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum IndexWidth {
     Auto,
     Bits5,
@@ -118,7 +118,7 @@ fn rbits(r: RegEnum) -> u8 {
     }
 }
 
-#[derive(PartialEq, Debug, Clone, Copy)]
+#[derive(PartialEq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum AddrModeParseType {
     Indexed(IndexParseType, bool),
     Direct,
@@ -127,7 +127,10 @@ pub enum AddrModeParseType {
     Inherent,
     Immediate,
     RegisterSet,
-    RegisterPair(RegEnum, RegEnum),
+    RegisterPair(
+        #[serde(with = "StoredRegister")] RegEnum,
+        #[serde(with = "StoredRegister")] RegEnum,
+    ),
 }
 
 impl From<AddrModeParseType> for NodeKind {
@@ -142,12 +145,12 @@ impl From<NodeKind6809> for NodeKind {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Default)]
+#[derive(Debug, PartialEq, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub enum NodeKind6809 {
     #[default]
     Illegal,
     SetDp,
-    OpCode(InstructionId, AddrModeParseType),
+    OpCode(#[serde(with = "StoredId")] InstructionId, AddrModeParseType),
     Operand(AddrModeParseType),
     OperandIndexed(IndexParseType, bool),
     RegisterSet(RegisterMask),
@@ -163,4 +166,23 @@ impl NodeKind6809 {
     pub fn operand_from_index_mode(imode: IndexParseType, indirect: bool) -> NodeKind {
         NodeKind6809::OperandIndexed(imode, indirect).into()
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "InstructionId")]
+struct StoredId(pub usize);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "RegEnum")]
+enum StoredRegister {
+    A,
+    B,
+    D,
+    X,
+    Y,
+    U,
+    S,
+    DP,
+    CC,
+    PC,
 }

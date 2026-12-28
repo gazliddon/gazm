@@ -46,6 +46,12 @@ impl Vars {
         self.vars.insert(var.into(), value.into());
     }
 
+    pub(crate) fn sorted_entries(&self) -> Vec<(&String, &String)> {
+        let mut entries: Vec<_> = self.vars.iter().collect();
+        entries.sort_unstable();
+        entries
+    }
+
     pub fn get_var(&self, v: &str) -> Option<&String> {
         self.vars.get(v)
     }

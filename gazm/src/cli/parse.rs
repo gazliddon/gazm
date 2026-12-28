@@ -42,6 +42,8 @@ fn load_opts_with_build_type(m: &ArgMatches, build_type: BuildType) -> ConfigErr
     };
     for target in &mut opts {
         target.build_type = build_type.clone();
+        target.ast_cache =
+            matches!(build_type, BuildType::Check | BuildType::Build) && m.get_flag("ast-cache");
         target.update_vars();
     }
     Ok(opts)
@@ -136,6 +138,13 @@ impl Opts {
     }
 }
 
+fn ast_cache_arg() -> Arg {
+    Arg::new("ast-cache")
+        .long("ast-cache")
+        .action(ArgAction::SetTrue)
+        .help("Cache parsed 6800/6809 files in .gazm (trusted projects only)")
+}
+
 fn make_config_file_arg() -> Arg {
     Arg::new("config-file")
         .help("load config file")
@@ -224,12 +233,14 @@ pub fn parse_command_line() -> ArgMatches {
         )
         .subcommand(
             Command::new("build")
+                .arg(ast_cache_arg())
                 .arg(trace_arg())
                 .about("build using the config file")
                 .arg(make_config_file_arg()),
         )
         .subcommand(
             Command::new("check")
+                .arg(ast_cache_arg())
                 .arg(trace_arg())
                 .about("Check syntax using the config file")
                 .arg(make_config_file_arg()),
