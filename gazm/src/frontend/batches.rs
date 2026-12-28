@@ -92,13 +92,21 @@ fn run_jobs<T: Send>(
     }
 }
 
-// The extra token anchors empty spans at the end of this line, just as in
-// the full document. Only the line itself is visible to statement parsers.
-fn commit_line(inputs: &ParseInputs, tokens: &[Token], len: usize) -> Option<()> {
+// The extra token anchors empty spans at the end of the chunk, just as in
+// the full document. Only the chunk itself is visible to statement parsers.
+fn commit_chunk(inputs: &ParseInputs, tokens: &[Token], len: usize) -> Option<()> {
     let mut span = inputs.span(tokens).take(len).ok()?;
+    // A complete repeat ends at its closing brace. Other multiline
+    // statements may need further lookahead (e.g. an else clause).
+    if tokens[len - 1].kind == TokenKind::CloseBrace {
+        let (rest, node) = GazmParser::parse_repeat(span).ok()?;
+        if rest.offset() != len {
+            return None;
+        }
+        inputs.arena.commit(node);
+        return Some(());
+    }
     while span.offset() < len {
-        // Even a successful single-line alternative can be wrong if a block
-        // or import continues in the next window. Retry with full lookahead.
         if GazmParser::multiline_parser(span).is_some() {
             return None;
         }
@@ -125,9 +133,12 @@ fn stream_window(
         ..ParseInputs::new(source, &request.opts, &arena)
     };
     let mut errors = Vec::new();
-    let mut line: Vec<Token> = Vec::with_capacity(32);
+    let mut chunk: Vec<Token> = Vec::with_capacity(32);
     #[cfg(feature = "frontend-profile")]
     let mut count = 0;
+    // Buffer braced statements across lines. A brace crossing a window
+    // boundary discards the speculative parse and retries with full tokens.
+    let mut depth = 0usize;
     for token in window.parser_tokens(&mut errors) {
         // An unmatched quote at the end of a window can be part of a
         // multiline string. Other split tokens produce lexer errors.
@@ -138,24 +149,39 @@ fn stream_window(
         {
             count += 1;
         }
-        if line
-            .last()
-            .is_some_and(|t| t.extra.pos.line() != token.extra.pos.line())
+        if depth == 0
+            && chunk
+                .last()
+                .is_some_and(|t| t.extra.pos.line() != token.extra.pos.line())
         {
-            line.push(token);
-            commit_line(&inputs, &line, line.len() - 1)?;
-            line.clear();
+            chunk.push(token);
+            commit_chunk(&inputs, &chunk, chunk.len() - 1)?;
+            chunk.clear();
         }
-        line.push(token);
+        match token.kind {
+            TokenKind::OpenBrace => {
+                if depth == 0
+                    && !chunk
+                        .first()
+                        .is_some_and(|t| t.extra.get_text().eq_ignore_ascii_case("repeat"))
+                {
+                    return None;
+                }
+                depth += 1;
+            }
+            TokenKind::CloseBrace => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        chunk.push(token);
     }
-    if !errors.is_empty() {
+    if depth != 0 || !errors.is_empty() {
         return None;
     }
     #[cfg(feature = "frontend-profile")]
     super::profile::record(|p| p.tokens = count);
-    let pos = line.last().map(|t| t.extra.pos);
+    let pos = chunk.last().map(|t| t.extra.pos);
     if pos.is_some() {
-        let len = line.len();
+        let len = chunk.len();
         // The next window may start with blank lines or comments.
         for i in end..source.get_text().line_offsets.len() {
             let next = LexWindow::new(source, i..i + 1)
@@ -165,11 +191,11 @@ fn stream_window(
                 return None;
             }
             if let Some(token) = next {
-                line.push(token);
+                chunk.push(token);
                 break;
             }
         }
-        commit_line(&inputs, &line, len)?;
+        commit_chunk(&inputs, &chunk, len)?;
     }
     Some((arena.finish(), pos))
 }
@@ -296,10 +322,30 @@ mod tests {
     }
 
     #[test]
+    fn streaming_nested_repeats_match_serial_nodes_and_positions() {
+        let source = create_source_file(
+            "  nop\n RePeAt 3, i {\n ; } ignored\n repeat 2, j {\n fcb i+j\n }\n }\n nop",
+        );
+        let mut req = TokenizeRequest::for_single_source_file(source.clone(), &Opts::default());
+        let item = AstNodeKind::TokenizedFile(source.file.clone(), None);
+        let lines = source.get_text().line_offsets.len();
+        let (part, pos) = stream_window(&req, &source, 0..lines).unwrap();
+        let streamed = finish(vec![part], &item, pos.unwrap());
+        req.opts.no_async = true;
+        let (serial, errors) = req.tokenize();
+        assert!(!errors.has_errors());
+        assert!(streamed == serial);
+        assert!(stream_window(&req, &source, 0..4).is_none());
+        assert!(stream_window(&req, &source, 4..lines).is_none());
+    }
+
+    #[test]
     fn streaming_retries_when_a_statement_needs_more_input() {
         for text in [
             " import alpha,\n beta\n nop",
             " if 1\n { nop }",
+            " repeat 2\n { nop }",
+            " if 1 { nop }\n else { nop }",
             " fcb \"one\ntwo\"",
         ] {
             let source = create_source_file(text);

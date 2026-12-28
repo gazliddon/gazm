@@ -15,14 +15,14 @@ use crate::{
 pub enum CpuSpecific {
     Cpu6809(NodeKind6809),
     Cpu6800(NodeKind6800),
+    Cpu6502(crate::cpu6502::Op),
+    // Keep skipped variants last so bincode and Serde agree on variant indices.
     #[serde(skip)]
     CpuZ80(NodeKindZ80),
     #[serde(skip)]
     Cpu68000(crate::cpu68000::frontend::NodeKind68000),
     #[serde(skip)]
     CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc),
-    #[serde(skip)]
-    Cpu6502(crate::cpu6502::Op),
 }
 
 use super::{BaseNode, CtxTrait};

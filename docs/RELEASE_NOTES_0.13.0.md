@@ -18,7 +18,7 @@ Multi-target checks and builds now start all targets before waiting for
 results. Diagnostics and timing rows stay in configuration order. Give
 concurrent targets distinct output paths.
 
-For trusted 6800 and 6809 projects, try the optional persistent cache.
+For trusted 6502, 6800 and 6809 projects, try the optional persistent cache.
 
 ```sh
 gazm check --ast-cache -v

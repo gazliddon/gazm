@@ -830,3 +830,55 @@ medians went from 9.410 to 9.194 ms. Host load matters. In the final
 comparison, 96 of 160 Stargate builds finished under 10 ms, up from 81.
 Both decoded metadata bundles, all 13 Stargate ROMs and the available
 117,210 T2K bytes matched. The archive lacks 5,808 bytes.
+
+### Dropzone NMOS 6502
+
+Use the external Dropzone-6502 fixture with main.gazm including game.gazm.
+Run these commands from the fixture directory with the release binary on PATH.
+
+```sh
+gazm build
+cmp rebuilt.bin expected.bin
+GAZM="$(command -v gazm)" python3 bench.py 100
+```
+
+The 12,965-line game file contains multiline repeat blocks. Previously
+a repeat caused the parallel streaming parser to abandon its work and
+retry with full-file tokens. Each window now buffers complete repeat
+blocks and counts braces in tokens. A split block still triggers a retry
+so the full parser retains control of diagnostics and lookahead.
+
+The 6502 build script generates all 256 opcode records and preferred
+addressing-mode encodings from the documented table and NMOS extensions.
+Three-byte mnemonic lookup handles ASCII case without allocating. The
+parser dispatches on operand prefixes. Sizing still selects zero page or
+absolute when both are possible, and emission uses that selection.
+Choosing literal widths earlier showed little additional benefit.
+
+Release CLI medians in ms with fresh processes, warm filesystem, default
+Rayon and no AST disk cache. Dropzone used 160 shuffled runs per command
+and executable. Stargate and T2K used 100. Separate instrumented Dropzone
+builds used 80 runs, or 45 with --no-async.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Dropzone check | 7.610 | 6.445 |
+| Dropzone build | 7.660 | 6.494 |
+| Dropzone load, lex and parse | 3.304 | 1.996 |
+| Dropzone serial load, lex and parse | 4.113 | 3.046 |
+| Dropzone semantic analysis | 0.626 | 0.704 |
+| Dropzone sizing | 0.340 | 0.367 |
+| Dropzone emission | 0.593 | 0.581 |
+| Stargate check | 8.942 | 9.005 |
+| Stargate build | 9.620 | 9.642 |
+| T2K check | 9.612 | 9.536 |
+| T2K build | 9.679 | 9.745 |
+
+Every Dropzone build matched 46,816 bytes at $0820 through $BEFF.
+The fixture's separate bench.py run deletes the output before each build
+and measured 7.419 ms across 100 verified builds. The optional 6502 AST
+cache reused both files. In a separate 75-run comparison warm hits changed
+check from 6.276 to 5.954 ms and build from 6.377 to 6.227 ms.
+All 13 Stargate ROMs matched, as did 117,210 available T2K bytes. The
+archive still lacks 5,808 bytes. Changes on those two workloads were
+within normal variation.

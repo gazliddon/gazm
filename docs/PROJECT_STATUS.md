@@ -8,7 +8,7 @@ fixture: after building Gazm from source, assemble Stargate and compare every
 generated ROM against the fixture’s `roms.sha1` manifest.
 
 The [draft 0.13.0 notes](RELEASE_NOTES_0.13.0.md) cover changes since
-v0.12.2. Disk caching is optional for 6800 and 6809 projects. Work on a
+v0.12.2. Disk caching is optional for 6502, 6800 and 6809 projects. Work on a
 long-lived check worker is paused. [Benchmarks and open memory questions](CHECK_PERFORMANCE.md)
 record what was tested outside the product.
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::opts::Opts;
-use emu6502::decode::disassemble;
+use emu6502::{cpu_core::ISA, decode::disassemble};
 
 fn assemble(src: &str, count: usize, allow_undocumented: bool) -> Result<Vec<u8>, String> {
     let path = std::env::temp_dir().join(format!(
@@ -77,4 +77,24 @@ fn option_and_diagnostics() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn operand_widths_survive_sizing_and_emission() {
+    let source = r#"
+        org $1000
+a       equ $ff
+        LdA a
+        lda a+1
+        lda >a
+        lda <a,x
+        asl A
+        asl
+        lda later
+later:  nop
+    "#;
+    let expected = [
+        0xa5, 0xff, 0xad, 0, 1, 0xad, 0xff, 0, 0xb5, 0xff, 0x0a, 0x0a, 0xad, 0x0f, 0x10, 0xea,
+    ];
+    assert_eq!(assemble(source, expected.len(), false).unwrap(), expected);
 }

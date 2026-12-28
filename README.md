@@ -64,7 +64,7 @@ cargo run -p gazm -- build path/to/gazm.toml
 
 ### Reusing parsed files
 
-On trusted 6800 and 6809 projects, opt in per invocation. Both commands
+On trusted 6502, 6800 and 6809 projects, opt in per invocation. Both commands
 share the same cache. The first run pays the cost of saving parsed files.
 
 ```sh

@@ -46,7 +46,12 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn new(opts: &Opts) -> Option<Self> {
-        if !opts.ast_cache || !matches!(opts.cpu, CpuKind::Cpu6809 | CpuKind::Cpu6800) {
+        if !opts.ast_cache
+            || !matches!(
+                opts.cpu,
+                CpuKind::Cpu6809 | CpuKind::Cpu6800 | CpuKind::Cpu6502
+            )
+        {
             return None;
         }
         // Instruction IDs are local to the compiled ISA tables. Invalidate
@@ -291,6 +296,13 @@ mod tests {
         assert!(parse(&opts, src).1);
         opts.madmac_compat = !opts.madmac_compat;
         assert!(!parse(&opts, src).1);
+        opts.cpu = CpuKind::Cpu6502;
+        let program = "    lda $20,x\n    lda >$20\n    bne target\ntarget: nop\n";
+        let (fresh, hit) = parse(&opts, program);
+        assert!(!hit && !fresh.has_errors());
+        let (cached, hit) = parse(&opts, program);
+        assert!(hit);
+        assert_eq!(fresh.tree, cached.tree);
         opts.cpu = CpuKind::CpuZ80;
         assert!(Cache::new(&opts).is_none());
         fs::remove_dir_all(dir).unwrap();

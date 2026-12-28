@@ -9,10 +9,10 @@ use crate::{
     },
     semantic::{AstNodeId, AstNodeRef},
 };
-use emu6502::cpu_core::{AddrModeEnum as Mode, Mnemonic, ISA};
-use unraveler::{alt, kind, match_span as ms, Collection};
+use emu6502::cpu_core::{builtin, AddrModeEnum as Mode};
+use unraveler::{alt, kind, Collection};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Op {
     opcode: u8,
     short: Option<u8>,
@@ -23,11 +23,8 @@ impl From<Op> for AstNodeKind {
     }
 }
 
-fn mnemonic(text: &str) -> Option<Mnemonic> {
-    text.parse().ok().filter(|&m| m != Mnemonic::Illegal)
-}
 pub fn lex_identifier(text: &str) -> TokenKind {
-    if mnemonic(text).is_some() {
+    if builtin::modes(text).is_some() {
         TokenKind::CpuOpcode(CpuKind::Cpu6502)
     } else {
         TokenKind::Label
@@ -35,9 +32,11 @@ pub fn lex_identifier(text: &str) -> TokenKind {
 }
 
 fn take(input: TSpan, token: TokenKind) -> Option<TSpan> {
-    kind::<_, crate::frontend::FrontEndError>(token)(input)
-        .ok()
-        .map(|pair| pair.0)
+    if input.first()?.kind == token {
+        input.drop(1).ok()
+    } else {
+        None
+    }
 }
 
 pub fn parse_opcode<'a>(input: TSpan<'a>) -> PResult<'a, NodeId> {
@@ -45,15 +44,10 @@ pub fn parse_opcode<'a>(input: TSpan<'a>) -> PResult<'a, NodeId> {
     use TokenKind::{
         CloseBracket, Comma, CpuOpcode, GreaterThan, Hash, Identifier, LessThan, OpenBracket,
     };
-    let (rest, (sp, name)) = ms(alt((CpuOpcode(CpuKind::Cpu6502), Identifier)))(input)?;
-    let m = mnemonic(get_str(&name)).ok_or_else(|| err_kind_nomatch(sp))?;
-    let code = |mode| {
-        ISA.instructions
-            .get_opcode_info(m, mode)
-            .map(|i| i.opcode_data.opcode)
-    };
+    let (rest, sp) = alt((Identifier, CpuOpcode(CpuKind::Cpu6502)))(input)?;
+    let modes = builtin::modes(get_str(&sp)).ok_or_else(|| err_kind_nomatch(sp))?;
     let finish = |tail: TSpan<'a>, mode, short, children: &[NodeId]| {
-        let Some(opcode) = code(mode).filter(|_| tail.is_empty()) else {
+        let Some(opcode) = modes.get(mode).filter(|_| tail.is_empty()) else {
             return err_fatal(sp, CpuAssemblyErrorKind::OperandsDontMatch);
         };
         Ok((
@@ -62,48 +56,50 @@ pub fn parse_opcode<'a>(input: TSpan<'a>) -> PResult<'a, NodeId> {
         ))
     };
     if rest.is_empty() {
-        if code(Accumulator).is_some() {
+        if modes.get(Accumulator).is_some() {
             return finish(rest, Accumulator, None, &[]);
         }
-        if code(Inherent).is_none() {
+        if modes.get(Inherent).is_none() {
             return err_fatal(sp, CpuAssemblyErrorKind::MissingOperand);
         }
         return finish(rest, Inherent, None, &[]);
     }
-    if code(Accumulator).is_some() {
-        if let Ok((tail, _)) = keyword("a")(rest) {
-            if tail.is_empty() {
+    // The prefix distinguishes immediate, indirect and forced-width
+    // operands. A bare identifier (including a symbol named A) is still
+    // an expression unless this instruction accepts the accumulator.
+    let (operand, force) = match rest.first().map(|t| t.kind) {
+        Some(Hash) => {
+            let (r, _) = kind(Hash)(rest)?;
+            let (tail, expr) = parse_expr(r)?;
+            return finish(tail, Immediate, None, &[expr]);
+        }
+        Some(OpenBracket) => {
+            let (r, _) = kind(OpenBracket)(rest)?;
+            let (r, expr) = parse_expr(r)?;
+            if let Some(r) = take(r, Comma) {
+                let (r, _) = keyword("x")(r)?;
+                let (tail, _) = kind(CloseBracket)(r)?;
+                return finish(tail, IndirectX, None, &[expr]);
+            }
+            let (r, _) = kind(CloseBracket)(r)?;
+            if let Some(r) = take(r, Comma) {
+                let (tail, _) = keyword("y")(r)?;
+                return finish(tail, IndirectY, None, &[expr]);
+            }
+            return finish(r, Indirect, None, &[expr]);
+        }
+        Some(Identifier) if rest.length() == 1 && modes.get(Accumulator).is_some() => {
+            if let Ok((tail, _)) = keyword("a")(rest) {
                 return finish(tail, Accumulator, None, &[]);
             }
+            (rest, None)
         }
-    }
-    if let Some(r) = take(rest, Hash) {
-        let (tail, expr) = parse_expr(r)?;
-        return finish(tail, Immediate, None, &[expr]);
-    }
-    if let Some(r) = take(rest, OpenBracket) {
-        let (r, expr) = parse_expr(r)?;
-        if let Some(r) = take(r, Comma) {
-            let (r, _) = keyword("x")(r)?;
-            let (tail, _) = kind(CloseBracket)(r)?;
-            return finish(tail, IndirectX, None, &[expr]);
-        }
-        let (r, _) = kind(CloseBracket)(r)?;
-        if let Some(r) = take(r, Comma) {
-            let (tail, _) = keyword("y")(r)?;
-            return finish(tail, IndirectY, None, &[expr]);
-        }
-        return finish(r, Indirect, None, &[expr]);
-    }
-    let (r, force) = if let Some(r) = take(rest, LessThan) {
-        (r, Some(true))
-    } else if let Some(r) = take(rest, GreaterThan) {
-        (r, Some(false))
-    } else {
-        (rest, None)
+        Some(LessThan) => (kind(LessThan)(rest)?.0, Some(true)),
+        Some(GreaterThan) => (kind(GreaterThan)(rest)?.0, Some(false)),
+        _ => (rest, None),
     };
-    let (r, expr) = parse_expr(r)?;
-    if code(Relative).is_some() && force.is_none() {
+    let (r, expr) = parse_expr(operand)?;
+    if modes.get(Relative).is_some() && force.is_none() {
         return finish(r, Relative, None, &[expr]);
     }
     let (tail, small, large) = if let Some(r) = take(r, Comma) {
@@ -119,8 +115,8 @@ pub fn parse_opcode<'a>(input: TSpan<'a>) -> PResult<'a, NodeId> {
     match force {
         Some(true) => finish(tail, small, None, &[expr]),
         Some(false) => finish(tail, large, None, &[expr]),
-        None if code(large).is_none() => finish(tail, small, None, &[expr]),
-        None => finish(tail, large, code(small), &[expr]),
+        None if modes.get(large).is_none() => finish(tail, small, None, &[expr]),
+        None => finish(tail, large, modes.get(small), &[expr]),
     }
 }
 
@@ -143,9 +139,12 @@ pub fn size_node_internal(
             sizer.set_node_fixup(id, op);
         }
     }
-    let info = ISA.get_opcode_info(op.opcode).unwrap();
+    let info = &builtin::OPCODES[op.opcode as usize];
     if info.undocumented && !asm.opts.allow_undocumented {
-        return Err(asm.make_user_error("Undocumented 6502 opcode. Set allow-undocumented = true on this target to enable it",node,true).into());
+        return Err(asm.make_user_error(
+            "Undocumented 6502 opcode. Set allow-undocumented = true on this target to enable it",
+            node, true,
+        ).into());
     }
     sizer.advance_pc(info.opcode_data.size as usize);
     Ok(())
@@ -153,7 +152,7 @@ pub fn size_node_internal(
 
 pub fn compile_node(asm: &mut Assembler, node: AstNodeRef, op: Op, scope: u64) -> GResult<()> {
     let pc = asm.get_binary().get_write_address();
-    let info = ISA.get_opcode_info(op.opcode).unwrap();
+    let info = &builtin::OPCODES[op.opcode as usize];
     asm.write_byte(op.opcode, node)?;
     if info.opcode_data.size == 1 {
         return Ok(());
