@@ -9,10 +9,10 @@ CLI / gazm.toml
     Opts + CPU selection
         |
         v
-  Tokenizer + include discovery  ---> source positions / diagnostics
+  Read source + index positions  ---> diagnostics
         |
         v
-  Parser (shared frontend + CPU frontend)
+  Reuse or parse file AST + discover includes
         |
         v
   Shared file trees + assembly view
@@ -21,7 +21,7 @@ CLI / gazm.toml
   Assembler (scopes, symbols, sizing, fixups)
         |
         v
-  Binary / map / symbols / deps / AST / listing writers
+  In-memory emission and checks, then optional output writers
 ```
 
 `gazm/src/main.rs` owns process-level command dispatch. `gazm/src/cli/parse.rs`
@@ -34,8 +34,9 @@ makes the config directory the assembly working directory.
   infrastructure.
 - `cpu6800/`, `cpu6809/`: target-specific token and opcode parsing plus
   encoding/sizing rules.
-- `frontend/tokenize.rs` consumes each temporary parse tree on the parsing
-  worker. TokenStore retains one immutable indexed tree per file snapshot.
+- `frontend/tokenize.rs` coordinates source loading and parsing on Rayon
+  workers or serially. The parser builds indexed nodes directly and emits
+  postfix expressions. TokenStore retains one immutable indexed tree per file snapshot.
   Include paths are resolved for the current assembly. Dependency discovery
   schedules each resolved file once, even when several parents request it.
 - `semantic/` builds an assembly view. Each occurrence has a contiguous range
@@ -52,8 +53,8 @@ makes the config directory the assembly working directory.
   `writers.rs` emits outputs.
 - `error.rs`: shared user-error and diagnostic collection. Preserve this path
   when adding diagnostics so CLI output remains consistent.
-- `lsp/`: server/backend types exist, but the executable's `lsp` branch is
-  currently unfinished.
+- `lsp/`: the language server runs project analysis on a worker and tracks
+  document generations. Editor queries use the reference and definition index.
 - `build.rs` + `makehelp/`: help Markdown is compiled into Rust in Cargo's
   `OUT_DIR` and included by `src/help/mod.rs`.
 
@@ -61,8 +62,35 @@ makes the config directory the assembly working directory.
 
 `gazm.toml` has optional `opts`, `vars`, `checksums`, and `lsp` tables. `opts`
 is deserialized with kebab-case field names and rejects unknown fields. The
-config loader sets `assemble_dir` to the config's parent, so relative project,
-include, and output paths should be reasoned about from that directory.
+CLI captures the launch directory once. The config loader sets `assemble_dir`
+to the config parent. Source lookup checks the launch directory before
+the project and include search paths.
+
+## Target scheduling and cache boundaries
+
+The CLI starts all build or check targets before joining any of them.
+Each owns an assembler and captures its diagnostics and timings. The CLI
+reports them in configuration order. `--no-async` selects a serial frontend
+within each target. Assign concurrent targets distinct output files.
+
+`frontend/disk_cache.rs` is an optional second level after in-memory reuse.
+The filename identifies the source path and target name. The entry checks
+the source hash, path, CPU, compatibility mode, error limit, sorted variables
+and executable stamp. The stamp includes version, size and modification time.
+Each revision replaces the previous entry by renaming a temporary file.
+Unsupported or uncacheable trees fall back to parsing. The cache is local
+to trusted projects. Checksums detect accidental damage. Only reuse entries from trusted sources.
+
+Preserve insertion order for local names and traversal order for sibling
+links. Restore positions with the current source ID and rebind the root's
+include parent. Never persist assembly views, resolved symbols or plans.
+Bincode uses ordinal tags. Keep skipped variants last, and change the
+`ast-v1` directory version when changing the cache format. Run the
+`disk_cache` unit tests and `ast_cache` CLI integration test after changes.
+
+Batch commands set `skip_lookup` to avoid building the editor index.
+The symbol table remains available for assembly. Library callers, LSP and
+`explain` retain the index by default. See [performance measurements](CHECK_PERFORMANCE.md).
 
 ## Extension Points
 
@@ -73,28 +101,8 @@ add an output, extend `Opts`, the assembler output state, and
 Markdown file under `gazm/assets/help/` and let `build.rs` regenerate the
 embedded index.
 
-## Known Limitations
+## Language server and experimental worker
 
-The repository is mid-refactor. Some parser variants contain TODOs, several CPU
-enum variants are placeholders, and LSP/format commands are not complete. Check
-the current source and tests before relying on historical notes in
-`gazm/README.md`.
-
-## Deferred LSP Responsiveness Work
-
-The LSP currently uses a synchronous `BufRead`/`Write` transport and performs
-project analysis inline. This is intentionally unchanged for now. If analysis
-latency begins to affect editing responsiveness, migrate incrementally:
-
-1. Keep the assembler pipeline synchronous and move project analysis onto a
-   dedicated worker.
-2. Send analysis requests through a channel with a monotonically increasing
-   generation number.
-3. Discard results from older generations so stale diagnostics cannot replace
-   newer ones.
-4. Keep protocol writes serialized.
-5. Only then consider replacing the transport with Tokio and using
-   `spawn_blocking` around the synchronous assembler.
-
-Making the assembler itself asynchronous is not part of this plan; its CPU work
-should continue to use explicit parallelism where appropriate.
+The editor language server and the experimental check worker have different
+lifetimes and protocols. The latter was tested separately and is not a CLI
+command. See the [experiment notes](CHECK_PERFORMANCE.md) for memory results.

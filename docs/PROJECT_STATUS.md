@@ -5,11 +5,12 @@
 Gazm is a Rust assembler that can assemble the Stargate 6809 source and produce
 binary-accurate ROM images. The Stargate build is the primary compatibility
 fixture: after building Gazm from source, assemble Stargate and compare every
-generated ROM with `../stargate/orig/roms`.
+generated ROM against the fixture’s `roms.sha1` manifest.
 
-The project also contains emulator-related code and sibling CPU crates. The
-current focus is the assembler and emulators; the plugin, formatter, LSP, and
-other auxiliary tools are not priorities right now.
+The [draft 0.13.0 notes](RELEASE_NOTES_0.13.0.md) cover changes since
+v0.12.2. Disk caching is optional for 6800 and 6809 projects. Work on a
+long-lived check worker is paused. [Benchmarks and open memory questions](CHECK_PERFORMANCE.md)
+record what was tested outside the product.
 
 ## Current goals
 
@@ -27,27 +28,20 @@ other auxiliary tools are not priorities right now.
 
 ## Open technical debt
 
-Tracked items that are not urgent but should be scheduled:
-
-- **Migrate bincode 1.x -> 2.x (or postcard)** for symbol/source-map
-  artifacts. `bincode` 1.3 is flagged unmaintained by
-  [RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141);
-  it is the only runtime dependency with an audit warning. Usage is
-  confined to a single `bincode::serialize` call in
-  `gazm/src/assembler/writers.rs` (`encode_artifact`), behind the
-  versioned header documented in `docs/ARTIFACT_FORMAT.md`. Migrating to
-  bincode 2.x changes the on-disk payload encoding, so bump
-  `ARTIFACT_VERSION` (currently `3`) and confirm consumers reject the old
-  version cleanly. `paste` (unmaintained, RUSTSEC-2024-0436) is a
-  transitive compile-time dependency of `unraveler` in the shared crates
-  workspace; address it there if it ever matters.
+- Track migration from bincode 1.x ([RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141))
+  and review the transitive `paste` dependency in the sibling crates.
+  The disk AST cache and binary metadata have independent format versions.
+  Review both when changing bincode. The AST cache is disposable. Preserve
+  metadata compatibility according to the [artifact format](ARTIFACT_FORMAT.md).
+- Check the Stargate version requirement before preparing a release. See the
+  [release checklist](RELEASING.md).
 
 ## Repository and crate structure
 
 Gazm and the reusable support crates are currently separate Cargo workspaces:
 
 ```text
-development/gazm/      assembler product and CLI
+development/gazm-next/      assembler product and CLI
 development/crates/    shared CPU, source, symbol, evaluation, and parser crates
 development/stargate/  binary-accuracy integration fixture
 ```
@@ -61,7 +55,7 @@ the Gazm repository until their ownership and API boundaries are clearer.
 - Keep reusable CPU/emulator and assembler-infrastructure code in
   `development/crates`.
 - Keep Gazm-specific orchestration, CLI behavior, and product decisions in
-  `development/gazm`.
+  `development/gazm-next`.
 - Treat changes in `development/crates` as changes to a shared library surface;
   check its workspace and downstream users before reorganizing APIs.
 - The Lisp/compiler project `development/clad` has its own workspace and a
@@ -69,15 +63,14 @@ the Gazm repository until their ownership and API boundaries are clearer.
 
 ## Validation commands
 
-From `development/gazm`:
+From `development/gazm-next`:
 
 ```sh
 cargo check --workspace
 cargo test -p gazm
 cargo clippy -p gazm --all-targets
 cargo build -p gazm
-make -C ../stargate clean
-make -C ../stargate ASM="$PWD/target/debug/gazm build"
+(cd ../stargate && "$OLDPWD/target/debug/gazm" build && shasum -c roms.sha1)
 ```
 
 `cargo clippy` must pass clean: the crate denies warnings (`#![deny(warnings)]`
@@ -86,8 +79,7 @@ in `lib.rs`/`main.rs`), with `clippy::result_large_err` deliberately allowed —
 over clippy's 128-byte threshold) because it carries user-facing diagnostic
 payloads. Prefer boxing the kind only if that becomes a measured hot path.
 
-The final Stargate command must leave all generated ROMs byte-identical to
-`../stargate/orig/roms`.
+The Stargate check covers all 13 ROMs. With the Defender and Robotron siblings present, `scripts/check-williams.sh` builds and verifies both projects.
 
 ## Known architectural risk
 

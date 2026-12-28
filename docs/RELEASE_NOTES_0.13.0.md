@@ -1,0 +1,61 @@
+# Gazm 0.13.0 — draft release notes
+
+Proposed minor release after v0.12.2. The assembler currently reports 0.12.2.
+
+## Faster assembly
+
+Gazm parses each file directly into an immutable indexed tree. Repeated
+includes share syntax while keeping their own scopes and edits. The parser
+emits postfix expressions, and sizing produces a plan that the binary writer
+can replay. Indexed scope searches and interned labels reduce repeated work.
+
+Multi-target checks and builds now start all targets before waiting for
+results. Diagnostics and timing rows stay in configuration order. Give
+concurrent targets distinct output paths.
+
+For trusted 6800 and 6809 projects, try the optional persistent cache.
+
+```sh
+gazm check --ast-cache -v
+gazm build --ast-cache -v
+```
+
+The first command populates `.gazm/ast-v1/`. The second can reuse the parsed
+files. Gazm still reads source contents, resolves includes and symbols, sizes
+instructions, emits bytes and checks references. Omit the flag to bypass the
+cache. See the [benchmark results and limitations](CHECK_PERFORMANCE.md).
+
+## Write and test assembly
+
+- Run `gazm explain lda --cpu 6809` or `gazm explain ldaa --cpu 6800` for
+  CPU-specific flags, examples, addressing modes and timings. The same
+  offline help supports editor hover. Use `;;;` comments to document labels.
+- Run `gazm test` to execute isolated 6800 and 6809 routine tests. Seed
+  pointers with `set word`, trace instructions, check memory writes and
+  request JSON results. See the [test guide](../gazm/assets/guides/testing.md).
+- Use `gazm test --machine` for frame-based scenarios with input, memory
+  assertions and screenshots. Review the project's script before running it.
+- The Neovim plugin uses native LSP registration and URI helpers.
+
+## Start a Williams project
+
+```sh
+gazm new demo wms/stargate
+gazm new demo2 wms/robotron
+```
+
+Both templates include assembly sources, hardware notes and tests. The
+Stargate template also includes the Orbital Lights raster demo, cooperative
+tasks, object pools and colour cycling. The Robotron template includes an
+SC1 blitter library. List the built-in machines with `gazm new --list`.
+
+## Upgrading
+
+Existing CLI projects can leave the disk cache disabled. For Rust consumers,
+review explicit `Opts` initialisers for the new `launch_dir`, `skip_lookup`
+and `ast_cache` fields. The library still builds the editor index by default.
+Code that worked directly with the previous tree representation should use
+the indexed AST API. Source builds need the matching sibling crates.
+
+The persistent check worker remains an experiment. This release proposal
+does not install a background process or add a server command.

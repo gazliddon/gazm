@@ -2,6 +2,8 @@
 
 Gazm is a Rust-based assembler for Motorola 6800-family source, currently targeting 6809 and 6800 programs. It provides a reusable assembler library, a command-line interface, generated opcode/help documentation, and an editor plugin with Tree-sitter support.
 
+See the [draft 0.13.0 release notes](docs/RELEASE_NOTES_0.13.0.md) for changes since v0.12.2.
+
 The project is a Cargo workspace:
 
 | Package | Purpose |
@@ -30,6 +32,7 @@ For a fast syntax/type check, use `cargo check -p gazm`. Formatting is checked w
 
 ```sh
 gazm new --list
+gazm new --list
 gazm new demo wms/stargate
 cd demo
 gazm build
@@ -37,6 +40,8 @@ mame stargate -rompath roms -window
 ```
 
 The binary includes compressed, editable projects. Give it a new directory name and a family/machine identifier. Existing directories are left untouched. The [Stargate example](gazm/assets/examples/wms/stargate/README.md) is a silent homebrew game with a joystick test, hardware notes and an agent guide. In a trusted checkout run `gazm test --machine` in the project with MAME installed to test it headlessly.
+
+For the Robotron hardware template use `gazm new demo2 wms/robotron`. See the [SC1 example](gazm/assets/examples/wms/robotron/README.md) and the [Stargate raster demo](gazm/assets/examples/wms/stargate/docs/raster.md).
 
 Add machines under `gazm/assets/examples/<family>/<machine>/` with a buildable `gazm.toml` including a project name. The build packages root Markdown files, `.gitignore` and text files under `src/`, `docs/` and `tests/`. Run `cargo test -p gazm --test new` to extract and assemble every example.
 
@@ -72,7 +77,7 @@ variables, parser settings and Gazm executable stamp. A hit skips lexing
 and parsing that file. Include discovery, symbol resolution, sizing,
 emission and binary checks still run. Only `build` writes project outputs.
 The verbose report shows disk hits separately from in-memory token reuse.
-JSONL timing records include `ast_cache_hits`.
+JSONL timing records include `ast_cache_hits`. See the [Stargate performance notes](docs/CHECK_PERFORMANCE.md) for cold, warm and edited-file measurements.
 
 The cache stores one revision per source path and target name under
 `.gazm/ast-v1/` beside the config file. Entries for renamed or deleted
@@ -87,7 +92,7 @@ The direct `asm` command is useful for one-off files:
 cargo run -p gazm -- asm path/to/program.gazm --mem-size 65536 --max-errors 10
 ```
 
-Global flags include `-v`/`--verbose`, `--verbose-errors`, and `--no-async`. Other subcommands are `test`, `fmt` (currently a placeholder), and `lsp` (currently a placeholder in the binary).
+Global flags include `-v`/`--verbose`, `--verbose-errors`, and `--no-async`. Use `gazm fmt --help` for in-place formatting and `gazm lsp --help` for language server options.
 
 A minimal config looks like:
 
@@ -96,11 +101,10 @@ A minimal config looks like:
 project-file = "program.gazm"
 cpu = "Cpu6809"
 mem-size = 65536
-source-mapping = "program.map"
-syms-file = "program.sym"
+metadata = "program.meta"
 ```
 
-Paths are interpreted relative to the config file directory. See `gazm/assets/gazm.toml` for a checked-in example and `gazm/src/opts.rs` for the complete option model.
+The config directory sets the project root. Source lookup checks the launch directory first, then the configured search paths. See `gazm/assets/gazm.toml` for a checked-in example and `gazm/src/opts.rs` for the complete option model.
 
 ## Frontend profiling
 
@@ -121,11 +125,7 @@ between the measured steps. Timing logs include source paths.
 
 ## Source and output flow
 
-The frontend tokenizes source and recursively discovers `include` files. The semantic layer expands those includes and builds the AST. The assembler resolves scopes/symbols, sizes instructions, compiles bytes, and writes configured outputs such as binaries, maps, symbols, dependency files, and AST/listing artifacts. CPU-specific parsing and instruction encoding live under `gazm/src/cpu6800` and `gazm/src/cpu6809`.
+The frontend parses each file into an immutable indexed tree. The semantic layer creates a separate view for each include occurrence. Sizing produces a linear plan that emission replays. Both `check` and `build` emit bytes in memory. Only `build` writes configured project outputs, including ROMs and optional metadata.
 
 More detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Contributor and AI-agent workflow guidance is in [AGENTS.md](AGENTS.md).
 Current priorities, repository boundaries, and Stargate validation steps are in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
-
-## Current status
-
-6800 and 6809 assembly paths are present and actively evolving. 6502, 65C02, and Z80 are represented in the CPU enum but are not implemented. The `fmt` and `lsp` CLI branches currently report TODO behavior. Historical release notes and open design work remain in `gazm/README.md`, `todo.md`, and `gazm/tood.md`.
