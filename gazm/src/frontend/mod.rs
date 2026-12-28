@@ -1,4 +1,6 @@
 mod arena;
+#[cfg(feature = "frontend-profile")]
+pub mod profile;
 pub use arena::ParseArena;
 mod basetoken;
 mod commands;

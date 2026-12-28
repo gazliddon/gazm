@@ -34,6 +34,8 @@ impl ParseArena {
     }
 
     pub(crate) fn add(&self, item: AstNodeKind, pos: Position, children: &[NodeId]) -> NodeId {
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.node_adds += 1);
         let mut tree = self.0.borrow_mut();
         let parent = tree.orphan(ItemWithPos { item, pos });
         for &child in children {

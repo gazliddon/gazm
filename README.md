@@ -78,6 +78,23 @@ syms-file = "program.sym"
 
 Paths are interpreted relative to the config file directory. See `gazm/assets/gazm.toml` for a checked-in example and `gazm/src/opts.rs` for the complete option model.
 
+## Frontend profiling
+
+Build from the workspace root with `cargo build --release -p gazm --features frontend-profile`.
+Run that binary from the assembly project with `-v build --timings frontend.jsonl`.
+The feature adds a verbose breakdown and a `frontend` array to each JSONL target record.
+Default builds omit the probes. Use `--no-async` after `build` for a serial comparison.
+
+Each nonempty include batch records wall time and its files in discovery order.
+File start and end times are offsets from the batch start. All `_ns` fields use
+nanoseconds. Compare end times to see which file delayed the next batch.
+Summed file durations overlap under Rayon and include waits. Use
+`phases_ms.load_lex_parse` for elapsed time. Reads include byte-cache lookups and
+may hit the OS cache. Editor snapshots skip source preparation. Parsing includes
+AST creation and name interning, with counts for node additions (including
+rolled-back work) and intern calls. File setup and scheduling can leave gaps
+between the measured steps. Timing logs include source paths.
+
 ## Source and output flow
 
 The frontend tokenizes source and recursively discovers `include` files. The semantic layer expands those includes and builds the AST. The assembler resolves scopes/symbols, sizes instructions, compiles bytes, and writes configured outputs such as binaries, maps, symbols, dependency files, and AST/listing artifacts. CPU-specific parsing and instruction encoding live under `gazm/src/cpu6800` and `gazm/src/cpu6809`.

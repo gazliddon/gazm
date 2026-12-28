@@ -92,12 +92,16 @@ impl TryInto<TokenizeResult> for TokenizeRequest {
 impl TokenizeRequest {
     pub fn to_result(mut self) -> TokenizeResult {
         let (tree, errors) = self.tokenize();
+        #[cfg(feature = "frontend-profile")]
+        let started = std::time::Instant::now();
         let includes = tree
             .root()
             .descendants()
             .filter(|n| matches!(n.value().item, AstNodeKind::Include(_)))
             .map(|n| n.id())
             .collect();
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.includes_ns = super::profile::elapsed(started));
         TokenizeResult {
             tree: Arc::new(tree),
             includes,
@@ -126,6 +130,8 @@ impl TokenizeRequest {
         }
 
         let (tokens, lex_errors) = to_tokens_no_comment_with_errors(source);
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.tokens = tokens.len());
 
         let mut errors: NewErrorCollector<FrontEndError> =
             NewErrorCollector::new(self.opts.max_errors);
@@ -155,6 +161,8 @@ impl TokenizeRequest {
             );
         }
 
+        #[cfg(feature = "frontend-profile")]
+        let started = std::time::Instant::now();
         let arena = ParseArena::new(item, tokens.len());
         let mut span = make_tspan(&tokens, source, &self.opts, &arena).lift_extra(|extra| {
             super::ParseContext {
@@ -163,15 +171,25 @@ impl TokenizeRequest {
             }
         });
 
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.arena_setup_ns = super::profile::elapsed(started));
+        #[cfg(feature = "frontend-profile")]
+        let started = std::time::Instant::now();
         let result = GazmParser::parse_all_with_resume(span);
 
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.parse_ns = super::profile::elapsed(started));
         match result {
             Err(e) => errors.add_errors(e),
 
             Ok(rest) => span = rest,
         }
         let pos = super::to_pos(span);
+        #[cfg(feature = "frontend-profile")]
+        let started = std::time::Instant::now();
         let mut tree = arena.finish();
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.arena_finish_ns = super::profile::elapsed(started));
         let root = tree.root().id();
         tree.value_mut(root).pos = pos;
         (tree, errors)
@@ -410,9 +428,24 @@ impl FileJob {
         let (source_file, pending) = match self.input {
             Input::Snapshot(source) => (source, None),
             Input::Read(id) => {
-                let prepared = loader
-                    .prepare_source(&self.path, id)
-                    .map_err(|error| FrontEndError::error_pos(self.site, error))?;
+                #[cfg(not(feature = "frontend-profile"))]
+                let prepared = loader.prepare_source(&self.path, id);
+                #[cfg(feature = "frontend-profile")]
+                let prepared = {
+                    use grl_sources::fileloader::SourceStep;
+                    let mut start = std::time::Instant::now();
+                    loader.prepare_source_observed(&self.path, id, |step| {
+                        let ns = super::profile::elapsed(start);
+                        super::profile::record(|p| match step {
+                            SourceStep::BytesReady => p.read_ns = ns,
+                            SourceStep::Utf8Validated => p.utf8_ns = ns,
+                            SourceStep::SourceReady => p.source_ns = ns,
+                        });
+                        start = std::time::Instant::now();
+                    })
+                };
+                let prepared =
+                    prepared.map_err(|error| FrontEndError::error_pos(self.site, error))?;
                 (prepared.source().clone(), Some(prepared))
             }
         };
@@ -510,18 +543,30 @@ fn tokenize_project(
             return errors.to_result();
         }
 
+        #[cfg(feature = "frontend-profile")]
+        let start = std::time::Instant::now();
         let run =
             |job: FileJob| job.run(&ctx.source_file_loader, &ctx.opts, &ctx.token_store.names);
+        #[cfg(feature = "frontend-profile")]
+        let run = |job: FileJob| super::profile::track(start, &job.path.clone(), || run(job));
         // Indexed parallel collection preserves discovery order for diagnostics.
-        let results: Vec<Result<_, FrontEndError>> =
-            crate::messages::phase("load_lex_parse", || {
-                if parallel && jobs.len() > 1 {
-                    use rayon::prelude::*;
-                    jobs.into_par_iter().map(run).collect()
-                } else {
-                    jobs.into_iter().map(run).collect()
-                }
-            });
+        let results: Vec<_> = crate::messages::phase("load_lex_parse", || {
+            if parallel && jobs.len() > 1 {
+                use rayon::prelude::*;
+                jobs.into_par_iter().map(run).collect()
+            } else {
+                jobs.into_iter().map(run).collect()
+            }
+        });
+        #[cfg(feature = "frontend-profile")]
+        let results = {
+            let wall_ns = super::profile::elapsed(start);
+            let (results, files): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+            if !files.is_empty() {
+                crate::messages::record_batch(super::profile::Batch { wall_ns, files });
+            }
+            results
+        };
         for result in results {
             let (pending, tokens) = match result {
                 Ok(value) => value,

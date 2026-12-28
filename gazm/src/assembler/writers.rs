@@ -5,7 +5,7 @@ use crate::{
     astformat, debug_mess,
     error::GResult,
     info_mess, interesting_mess,
-    messages::{info, status},
+    messages::{info, phase, status},
     opts::BinReference,
     status_err,
 };
@@ -135,8 +135,8 @@ impl Assembler {
     /// Write any outputs that need writing
     pub fn write_outputs(&mut self) -> GResult<()> {
         status("Writing files", |_| {
-            self.write_bin_chunks()?;
-            self.checksum_report();
+            phase("write_roms", || self.write_bin_chunks())?;
+            phase("checksums", || self.checksum_report());
             self.write_metadata_outputs()?;
             self.write_deps_file()?;
             self.write_ast_file()?;
@@ -189,9 +189,8 @@ impl Assembler {
         Ok(())
     }
 
-    /// Serialize the independent metadata outputs together, then write them
-    /// in parallel. Binary artifacts carry a versioned envelope so consumers
-    /// can reject formats they do not understand.
+    /// Encode the source map and symbols in parallel, then write one bundle.
+    /// Versioned envelopes let readers reject unsupported formats.
     ///
     /// Writing is driven by the `metadata` option (contract §5):
     /// `metadata = true` writes the derived `<target>.meta` bundle, a
@@ -254,14 +253,25 @@ impl Assembler {
 
         // Both envelopes are built in parallel, then concatenated into
         // the single bundle file.
-        let (source, symbols) = rayon::join(
-            || {
-                let mut database: SourceDatabase = self.into();
-                database.file_name = bundle_path.clone();
-                encode_artifact(b"GZMP", target_info.as_ref(), &database)
-            },
-            || encode_artifact(b"GZSY", target_info.as_ref(), self.get_symbols()),
-        );
+        let (source, symbols) = phase("metadata_encode", || {
+            rayon::join(
+                || {
+                    let database = SourceDatabase::for_serialization(
+                        &self.asm_out.source_map,
+                        self.sources(),
+                        self.asm_out
+                            .bin_to_write_chunks
+                            .iter()
+                            .map(|chunk| chunk.bin_desc.clone())
+                            .collect(),
+                        self.asm_out.exec_addr,
+                        bundle_path.clone(),
+                    );
+                    encode_artifact(b"GZMP", target_info.as_ref(), &database)
+                },
+                || encode_artifact(b"GZSY", target_info.as_ref(), self.get_symbols()),
+            )
+        });
         let source = source?;
         let symbols = symbols?;
 
@@ -273,7 +283,7 @@ impl Assembler {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Unable to create output directory {parent:?}"))?;
         }
-        fs::write(&bundle_path, &data)
+        phase("metadata_write", || fs::write(&bundle_path, &data))
             .with_context(|| format!("Unable to write {bundle_path:?}"))?;
         interesting_mess!("Written metadata bundle: {}", bundle_path.to_string_lossy());
         Ok(())
@@ -502,6 +512,12 @@ mod tests {
 
         let bundle = dir.join("mytest.meta");
         let target = gazm_metadata::Target::load_file(&bundle).unwrap();
+        // The writer omits runtime indexes. The reader must still resolve
+        // the instruction in both directions while the source exists.
+        let map = &target.source_map;
+        let loc = map.location_at(0x1000).unwrap();
+        assert_eq!(map.source_text(&loc).unwrap().trim(), "nop");
+        assert_eq!(map.addresses_for(loc.file_id, loc.line), [0x1000]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&bundle);
 

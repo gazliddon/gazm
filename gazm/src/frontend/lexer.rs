@@ -359,12 +359,20 @@ pub fn to_tokens_no_comment_with_errors(
 ) -> (Vec<Token<'_>>, Vec<LexError>) {
     use TokenKind::*;
     let not_comment = |k: &TokenKind| k != &DocComment && k != &Comment && k != &Error;
+    #[cfg(feature = "frontend-profile")]
+    let started = std::time::Instant::now();
     let (ret, errors) = to_tokens_kinds(source_file);
+    #[cfg(feature = "frontend-profile")]
+    super::profile::record(|p| p.lex_ns = super::profile::elapsed(started));
+    #[cfg(feature = "frontend-profile")]
+    let started = std::time::Instant::now();
     let tokens = ret
         .into_iter()
         .filter(|(tk, _)| not_comment(tk))
         .map(|(tk, r)| Token::new(tk, ParseText::new(source_file, r)))
         .collect();
+    #[cfg(feature = "frontend-profile")]
+    super::profile::record(|p| p.token_positions_ns = super::profile::elapsed(started));
     (tokens, errors)
 }
 

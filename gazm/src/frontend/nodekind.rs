@@ -142,6 +142,8 @@ pub enum AstNodeKind {
     Put,
     EmitWords(usize),
     EmitBytes(usize),
+    /// A complete directive of literal bytes, shared with the assembly plan.
+    LiteralBytes(std::sync::Arc<[u8]>),
     EmitLongs(usize),
     EmitQuads(usize),
     EmitString(String),

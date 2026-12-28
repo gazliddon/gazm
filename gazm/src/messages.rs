@@ -25,6 +25,8 @@ thread_local! {
 
 #[derive(Debug, Clone, Default)]
 pub struct TimingReport {
+    #[cfg(feature = "frontend-profile")]
+    pub frontend: Vec<crate::frontend::profile::Batch>,
     pub stages: Vec<(String, std::time::Duration)>,
     /// Subphase durations are kept separate from the top-level stage total.
     pub phases: std::collections::BTreeMap<&'static str, std::time::Duration>,
@@ -56,6 +58,15 @@ pub fn capture<R>(f: impl FnOnce() -> R) -> (R, String, TimingReport) {
             (result, output, report)
         })
     })
+}
+
+#[cfg(feature = "frontend-profile")]
+pub(crate) fn record_batch(batch: crate::frontend::profile::Batch) {
+    CAPTURED_TIMING.with(|t| {
+        if let Some(report) = t.borrow_mut().as_mut() {
+            report.frontend.push(batch);
+        }
+    });
 }
 
 /// Accumulate repeated batches (e.g. reads at different include depths).

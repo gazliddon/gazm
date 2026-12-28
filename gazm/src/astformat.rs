@@ -122,6 +122,13 @@ impl<'a> std::fmt::Display for DisplayWrapper<'a> {
             ShiftR => ">>".into(),
 
             ShiftL => "<<".into(),
+            LiteralBytes(bytes) => {
+                let values = bytes
+                    .iter()
+                    .map(|b| format!("${b:02x}"))
+                    .collect::<Vec<_>>();
+                format!("fcb {}", values.join(","))
+            }
             EmitString(text) => format!("{text:?}"),
             EmitWords(_) | EmitBytes(_) | EmitLongs(_) | EmitQuads(_) => {
                 format!("fcb {}", join_children(","))

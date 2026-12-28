@@ -30,21 +30,25 @@ impl GazmParser {
             _ => e,
         };
 
-        let (rest, matched) = alt((
-            Self::parse_macro_def,
-            Self::parse_struct,
-            Self::parse_import,
-            Self::parse_repeat,
-            Self::parse_if,
-            Self::parse_while,
-            Self::parse_for,
-            Self::parse_assert,
-            Self::parse_log,
-            Self::parse_single_line,
-        ))(input)
-        .map_err(err_map)?;
-
-        Ok((rest, matched))
+        // Most lines are ordinary statements. Only try a block or directive
+        // parser when its keyword is present. A keyword can still be a label.
+        let word = input
+            .first()
+            .map(|t| t.extra.get_text())
+            .unwrap_or_default();
+        let special: fn(TSpan) -> PResult<NodeId> = match word {
+            w if w.eq_ignore_ascii_case("macro") => Self::parse_macro_def,
+            w if w.eq_ignore_ascii_case("struct") => Self::parse_struct,
+            w if w.eq_ignore_ascii_case("import") => Self::parse_import,
+            w if w.eq_ignore_ascii_case("repeat") => Self::parse_repeat,
+            w if w.eq_ignore_ascii_case("if") => Self::parse_if,
+            w if w.eq_ignore_ascii_case("while") => Self::parse_while,
+            w if w.eq_ignore_ascii_case("for") => Self::parse_for,
+            w if w.eq_ignore_ascii_case("assert") => Self::parse_assert,
+            w if w.eq_ignore_ascii_case("log") => Self::parse_log,
+            _ => return Self::parse_single_line(input).map_err(err_map),
+        };
+        alt((special, Self::parse_single_line))(input).map_err(err_map)
     }
 
     /// Parse all of this span
@@ -101,6 +105,24 @@ mod tests {
         frontend::{create_source_file, make_tspan, to_tokens_no_comment, ParseArena},
         opts::Opts,
     };
+
+    #[test]
+    fn literal_lists_use_one_node_and_mixed_lists_keep_expressions() {
+        let opts = Opts::default();
+        let source = create_source_file(" fcb 1,2,3\n fcb 1,2+3,4");
+        let tokens = to_tokens_no_comment(&source);
+        let arena = ParseArena::default();
+        let input = make_tspan(&tokens, &source, &opts, &arena);
+        let (rest, first) = GazmParser::parse_next_source_chunk(input).unwrap();
+        use crate::frontend::AstNodeKind;
+        arena.inspect(first, |item| {
+            assert!(matches!(item, AstNodeKind::LiteralBytes(bytes) if **bytes == [1, 2, 3]))
+        });
+        assert_eq!(arena.checkpoint(), 2);
+        let (rest, second) = GazmParser::parse_next_source_chunk(rest).unwrap();
+        arena.inspect(second, |item| assert_eq!(item, &AstNodeKind::EmitBytes(3)));
+        assert!(rest.is_empty());
+    }
 
     #[test]
     fn recovery_preserves_complete_statements_at_eof_and_between_lines() {

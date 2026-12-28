@@ -657,6 +657,11 @@ impl<'a> Sizer<'a> {
                 self.advance_pc(*num_of_bytes);
             }
 
+            LiteralBytes(bytes) => {
+                self.emit(id, i.clone());
+                self.advance_pc(bytes.len());
+            }
+
             EmitString(text) => {
                 self.emit(id, i.clone());
                 self.advance_pc(text.len());
@@ -815,6 +820,7 @@ pub(crate) fn sizer_emits(kind: &AstNodeKindDiscriminants) -> bool {
             | Block
             | EmitWords
             | EmitBytes
+            | LiteralBytes
             | EmitLongs
             | EmitQuads
             | EmitString
@@ -927,6 +933,31 @@ CONT:       nop
             .get_bytes(addr, count)
             .expect("Can't read bytes")
             .to_vec()
+    }
+
+    #[test]
+    fn literal_bytes_and_expressions_preserve_layout() {
+        let src = r#"
+            org $1000
+            FCB 0,$ff,%101
+            fcb 4+1,"AB",-1,end_data-start_data
+        start_data:
+            RePeAt 2 {
+                fcb $80,$fe
+            }
+        end_data:
+            fcb $42
+        "#;
+        assert_eq!(
+            assemble_bytes("literal_bytes", src, 0x1000, 13),
+            [0, 255, 5, 5, b'A', b'B', 255, 4, 128, 254, 128, 254, 66]
+        );
+    }
+
+    #[test]
+    fn literal_overflow_still_reports_the_byte_range_error() {
+        let error = assemble_error("byte_overflow", "    org $1000\n    fcb 1,$100,3\n");
+        assert!(error.contains("i8 or u8"), "{error}");
     }
 
     #[test]

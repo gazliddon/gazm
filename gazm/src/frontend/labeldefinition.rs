@@ -26,6 +26,8 @@ impl std::fmt::Debug for LabelNames {
 
 impl LabelNames {
     pub(crate) fn intern(&self, text: &str) -> Arc<str> {
+        #[cfg(feature = "frontend-profile")]
+        super::profile::record(|p| p.intern_calls += 1);
         let index = self.0.hash.hash_one(text) as usize % self.0.shards.len();
         let mut names = self.0.shards[index].lock().unwrap();
         if let Some(name) = names.get(text) {

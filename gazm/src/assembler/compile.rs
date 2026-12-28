@@ -153,6 +153,15 @@ impl<'a> Compiler<'a> {
                 self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
             }
 
+            LiteralBytes(bytes) => {
+                for &byte in bytes.iter() {
+                    let result = asm.get_binary_mut().write_byte(byte);
+                    self.binary_error_map(asm, node_id, result)?;
+                }
+                let (phys_range, range) = asm.get_binary().range_to_write_address(pc);
+                self.add_mapping(asm, phys_range, range, node_id, ItemType::Command);
+            }
+
             EmitString(text) => {
                 for c in text.as_bytes() {
                     let e = asm.get_binary_mut().write_byte(*c);
@@ -476,6 +485,7 @@ pub(crate) fn compiler_handles(kind: &AstNodeKindDiscriminants) -> bool {
             | Block
             | EmitWords
             | EmitBytes
+            | LiteralBytes
             | EmitLongs
             | EmitQuads
             | EmitString

@@ -21,6 +21,49 @@ fn stage_time(report: &TimingReport, name: &str) -> Option<std::time::Duration> 
         .map(|(_, duration)| *duration)
 }
 
+#[cfg(feature = "frontend-profile")]
+fn print_frontend(batches: &[gazm::frontend::profile::Batch]) {
+    use gazm::frontend::profile::FileProfile;
+    if batches.is_empty() {
+        return;
+    }
+    let files = batches.iter().flat_map(|b| &b.files);
+    let count = |get: fn(&FileProfile) -> usize| files.clone().map(get).sum::<usize>();
+    eprintln!(
+        "         Frontend ({} tokens, {} node adds, {} intern calls)",
+        count(|f| f.tokens),
+        count(|f| f.node_adds),
+        count(|f| f.intern_calls)
+    );
+    for batch in batches {
+        if let Some(last) = batch.files.iter().max_by_key(|f| f.end_ns) {
+            let path = std::path::Path::new(&last.file);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            eprintln!(
+                "           {:>3} files  {:>8.3} ms wall  last finished {name} ({:.3} ms)",
+                batch.files.len(),
+                batch.wall_ns as f64 / 1e6,
+                (last.end_ns - last.start_ns) as f64 / 1e6
+            );
+        }
+    }
+    eprintln!("         Summed file times (parallel jobs overlap)");
+    let show = |label: &str, get: fn(&FileProfile) -> u64| {
+        let ns = files.clone().map(get).sum::<u64>();
+        eprintln!("           {label:<26} {:>8.3} ms", ns as f64 / 1e6);
+    };
+    show("Read / byte cache", |f| f.read_ns);
+    show("UTF-8 validation", |f| f.utf8_ns);
+    show("Source setup + index", |f| f.source_ns);
+    show("Lexer + comment mask", |f| f.lex_ns);
+    show("Tokens + positions", |f| f.token_positions_ns);
+    show("Arena setup + finish", |f| {
+        f.arena_setup_ns + f.arena_finish_ns
+    });
+    show("Parse incl. AST + names", |f| f.parse_ns);
+    show("Include scan", |f| f.includes_ns);
+}
+
 fn print_timing_report(rows: &[(Opts, TimingReport)]) {
     // The timing table is the `-v` output; without `-v` the build is
     // silent apart from the final "All done" line.
@@ -79,6 +122,8 @@ fn print_timing_report(rows: &[(Opts, TimingReport)]) {
                 eprintln!("         {name:<28} {}", format_duration(*time));
             }
         }
+        #[cfg(feature = "frontend-profile")]
+        print_frontend(&report.frontend);
         for (name, time) in &report.phases {
             eprintln!("         {name:<28} {}", format_duration(*time));
         }
@@ -98,6 +143,8 @@ struct TimingRecord<'a> {
     compile_ms: Option<f64>,
     writing_ms: Option<f64>,
     plan_entries: usize,
+    #[cfg(feature = "frontend-profile")]
+    frontend: &'a [gazm::frontend::profile::Batch],
     phases_ms: std::collections::BTreeMap<&'static str, f64>,
     total_ms: f64,
 }
@@ -138,6 +185,8 @@ fn append_timing_history(
             compile_ms: duration_ms("Compiling"),
             writing_ms: duration_ms("Writing files"),
             plan_entries: report.plan_entries,
+            #[cfg(feature = "frontend-profile")]
+            frontend: &report.frontend,
             phases_ms: report
                 .phases
                 .iter()

@@ -236,10 +236,36 @@ impl GazmParser {
         // Each element may be an expression or a `"..."` / `'...'` string
         // literal, which MadMac expands to one byte per character
         // (`dc.b "demo fire to play",0`, `dc.b '[x=',0,'y='`).
-        let (rest, (sp, children)) =
-            ms(preceded(CommandKind::EmitBytes, cut(Self::parse_byte_list)))(input)?;
+        let (args, _) = CommandKind::EmitBytes.parse(input)?;
+        if let Some((rest, bytes)) = Self::literal_bytes(args) {
+            let node = from_item_tspan(AstNodeKind::LiteralBytes(bytes), input);
+            return Ok((rest, node));
+        }
+
+        let (rest, children) = cut(Self::parse_byte_list)(args)?;
+        let sp = input
+            .take(input.length() - rest.length())
+            .map_err(|_| super::err_kind_nomatch(input))?;
         let node = from_item_children_tspan(AstNodeKind::EmitBytes(children.len()), &children, sp);
         Ok((rest, node))
+    }
+
+    /// Recognise an entire line of byte literals before touching the arena.
+    /// Mixed lists and overflow use the expression parser and its diagnostics.
+    fn literal_bytes(args: TSpan) -> Option<(TSpan, std::sync::Arc<[u8]>)> {
+        let tokens = args.as_slice();
+        if tokens.len() % 2 == 0 {
+            return None;
+        }
+        let mut bytes = smallvec::SmallVec::<[u8; 16]>::new();
+        for (index, token) in tokens.iter().enumerate() {
+            match (index % 2, token.kind) {
+                (0, TokenKind::Number((value, _))) => bytes.push(u8::try_from(value).ok()?),
+                (1, Comma) => (),
+                _ => return None,
+            }
+        }
+        Some((args.drop(tokens.len()).ok()?, bytes.as_slice().into()))
     }
 
     pub(crate) fn parse_emit_words(input: TSpan) -> PResult<NodeId> {
