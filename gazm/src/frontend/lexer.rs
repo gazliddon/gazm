@@ -220,6 +220,8 @@ pub enum TokenKind {
     // Consume identifier-like suffixes as part of a number so inputs such as
     // `123abc` and `$12G` produce one useful invalid-number diagnostic rather
     // than silently becoming two unrelated tokens.
+    // Logos needs the same explicit priority on two distinct prefix rules.
+    #[allow(clippy::duplicated_attributes)]
     #[regex(r"[0-9][0-9a-zA-Z_]*", from_dec)]
     #[regex(r"(?&pre_hex)[0-9a-zA-Z_]*", from_hex, priority = 3)]
     #[regex(r"(?&pre_bin)[0-9a-zA-Z_]*", from_bin, priority = 3)]

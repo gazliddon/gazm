@@ -52,7 +52,7 @@ pub fn semantic_tokens_full(text: &str, cpu: CpuKind) -> Value {
     let mut prev_char = 0usize;
 
     for token in &tokens {
-        let Some(tt) = classify_token(&token.kind, &token.extra.get_text(), cpu) else {
+        let Some(tt) = classify_token(&token.kind, token.extra.get_text(), cpu) else {
             continue;
         };
         let (line, char) = token.extra.pos.line_col();
@@ -111,7 +111,7 @@ fn classify_token(kind: &TokenKind, text: &str, cpu: CpuKind) -> Option<TokenTyp
 fn is_register(cpu: CpuKind, text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     let reg_num = |prefix: char, max: u8| -> bool {
-        t.len() == 2 && t.starts_with(prefix) && t[1..].parse::<u8>().map_or(false, |n| n < max)
+        t.len() == 2 && t.starts_with(prefix) && t[1..].parse::<u8>().is_ok_and(|n| n < max)
     };
     match cpu {
         CpuKind::Cpu68000 => {
@@ -119,7 +119,7 @@ fn is_register(cpu: CpuKind, text: &str) -> bool {
                 || reg_num('d', 8)
                 || reg_num('a', 8)
         }
-        CpuKind::CpuJagrisc => t.starts_with('r') && t[1..].parse::<u8>().map_or(false, |n| n < 32),
+        CpuKind::CpuJagrisc => t.starts_with('r') && t[1..].parse::<u8>().is_ok_and(|n| n < 32),
         CpuKind::Cpu6809 => matches!(
             t.as_str(),
             "a" | "b" | "d" | "dp" | "x" | "y" | "u" | "s" | "pc" | "pcr" | "cc"

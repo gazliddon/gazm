@@ -424,8 +424,8 @@ fn form_matches(
         ShiftImm => matches!(e1, Some(e) if is_imm(e)) && matches!(e2, Some(e) if is_dn(e)),
         ShiftReg => matches!(e1, Some(e) if is_dn(e)) && matches!(e2, Some(e) if is_dn(e)),
         ShiftEa => matches!(e1, Some(e) if ea_ok(e, insn.ea_mask)) && op2.is_none(),
-        Bcc8 | Bcc16 => matches!(e1, Some(_)) && op2.is_none(),
-        Dbcc => matches!(e1, Some(e) if is_dn(e)) && matches!(e2, Some(_)),
+        Bcc8 | Bcc16 => e1.is_some() && op2.is_none(),
+        Dbcc => matches!(e1, Some(e) if is_dn(e)) && e2.is_some(),
         Scc => matches!(e1, Some(e) if ea_ok(e, insn.ea_mask)) && op2.is_none(),
         MovemRe => {
             matches!(op1, Some(Operand68000::Movem(_)))

@@ -63,8 +63,7 @@ fn main() {
                 name,stats.total_blocks,stats.total_bytes,stats.max_bytes,tree.nodes().count(),tree.root().descendants().count(),tree.arena_bytes()
             );
         }
-        let (res, _, report) = messages::capture(|| warm.reassemble());
-        res.unwrap();
+        let ((), _, report) = messages::capture(|| warm.reassemble().unwrap());
         println!(
             "{} plan_entries={} inline_bytes={}",
             name,

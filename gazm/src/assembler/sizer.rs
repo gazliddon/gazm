@@ -745,7 +745,7 @@ impl<'a> Sizer<'a> {
                         .get_symbols()
                         .get_symbol_info_from_id(symbol_id)
                         .unwrap();
-                    let bumped = (sym.value.unwrap_or(0) as i64 + 1) as usize;
+                    let bumped = (sym.value.unwrap_or(0) + 1) as usize;
                     let _ = asm.set_symbol_value_internal(symbol_id, bumped);
                 }
             }

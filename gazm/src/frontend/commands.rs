@@ -260,7 +260,7 @@ impl GazmParser {
     /// Mixed lists and overflow use the expression parser and its diagnostics.
     fn literal_bytes(args: TSpan) -> Option<(TSpan, std::sync::Arc<[u8]>)> {
         let tokens = args.as_slice();
-        if tokens.len() % 2 == 0 {
+        if tokens.len().is_multiple_of(2) {
             return None;
         }
         let mut bytes = smallvec::SmallVec::<[u8; 16]>::new();

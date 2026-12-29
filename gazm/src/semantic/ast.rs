@@ -1506,7 +1506,7 @@ mod generic_tests {
         .unwrap();
         let (result, _, report) = messages::capture(|| asm.assemble());
         result.unwrap();
-        assert_eq!(report.token_cache_misses as usize, files.len());
+        assert_eq!(report.token_cache_misses, files.len());
         assert_eq!(asm.get_binary().get_bytes(0, 2).unwrap(), &[9, 9]);
         asm.replace_file_contents(&leaf, "    include \"left.gazm\"\n")
             .unwrap();

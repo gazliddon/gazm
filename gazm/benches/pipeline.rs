@@ -26,8 +26,8 @@ fn pipeline(c: &mut Criterion) {
                         case.verify(&fresh);
                         report
                     } else {
-                        let (res, _, report) = gazm::messages::capture(|| cached.reassemble());
-                        res.unwrap();
+                        let ((), _, report) =
+                            gazm::messages::capture(|| cached.reassemble().unwrap());
                         case.verify(&cached);
                         report
                     };
