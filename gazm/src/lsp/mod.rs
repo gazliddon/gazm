@@ -81,6 +81,7 @@ fn publish_target(writer: &mut impl Write, uri: &str, opts: &Opts) -> Result<(),
 #[serde(rename_all = "kebab-case")]
 pub struct LspConfig {
     pub log_file: Option<PathBuf>,
+    pub profile_test: Option<String>,
 }
 
 pub fn do_lsp(opts: &[Opts]) -> Result<(), String> {
@@ -734,10 +735,14 @@ fn hover_result(
     let Some(source) = text.lines().nth(line) else {
         return Value::Null;
     };
-    if let Some(text) = opcode_hover(source, column, opts) {
+    let path = uri_to_path(&uri);
+    if let Some(mut text) = opcode_hover(source, column, opts) {
+        if let Some(detail) = analysis.profile_at(&path, line) {
+            text.push_str("\n\n");
+            text.push_str(detail);
+        }
         return json!({"contents":{"kind":"markdown","value":text}});
     }
-    let path = uri_to_path(&uri);
     let word = analysis
         .symbol_at(&path, line, column)
         .map(|(name, _)| name)
@@ -1100,6 +1105,43 @@ mod tests {
         let message: Value = serde_json::from_str(body).unwrap();
         assert_eq!(message["jsonrpc"], "2.0");
         assert_eq!(message["id"], 1);
+    }
+
+    #[test]
+    fn routine_profile_uses_open_source() {
+        let dir = std::env::temp_dir().join(format!("profile-help-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("main.gazm");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(
+            dir.join("tests/hot.test.gazm"),
+            "test \"hot\" {\n call work\n assert cycles < 1\n}\n",
+        )
+        .unwrap();
+        let uri = format!("file://{}", path.display());
+        let mut opts = Opts {
+            project_file: path.clone(),
+            assemble_dir: Some(dir.clone()),
+            ..Opts::default()
+        };
+        let docs = HashMap::from([(
+            uri.clone(),
+            "    org $1000\nwork:\n    ldb #4\n!loop: decb\n    bne !loop\n    rts\n".to_owned(),
+        )]);
+        let (off, _) = ProjectAnalysis::build(&docs, &opts, None);
+        assert!(off.profile_at(&path, 4).is_none());
+        opts.lsp_config.profile_test = Some("hot".into());
+        let (a, _) = ProjectAnalysis::build(&docs, &opts, None);
+        let request =
+            json!({"params":{"textDocument":{"uri":uri},"position":{"line":4,"character":5}}});
+        let hover = hover_result(&request, &docs, &a, &opts);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hover.to_string().contains("4 visits"), "{hover} {a:?}");
+        assert!(a
+            .diagnostics_for(&path)
+            .iter()
+            .any(|d| d["severity"] == 2 && d["message"].to_string().contains("Test hot failed")));
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod cpu;
 mod explain;
 mod machine;
 pub mod manual;
+pub(crate) mod profile;
 mod suite;
 
 use super::TomlConfig;
@@ -48,6 +49,10 @@ pub fn test_command() -> Command {
             .about("Assemble and run tests/*.test.gazm in isolated CPU memory")
             .arg(Arg::new("filter").help("Case-insensitive substring of the test name"))
             .arg(flag("list", "List matching tests without assembling"))
+            .arg(
+                flag("profile", "Rank executed instructions by total cycles")
+                    .conflicts_with("list"),
+            )
             .arg(flag("failed", "Rerun previously failed tests"))
             .arg(flag(
                 "trace",
@@ -58,7 +63,7 @@ pub fn test_command() -> Command {
                     "machine",
                     "Build and execute the trusted project's tests/play.sh via sh",
                 )
-                .conflicts_with_all(["filter", "failed", "trace", "list", "target"]),
+                .conflicts_with_all(["filter", "failed", "trace", "profile", "list", "target"]),
             ),
     ))
 }

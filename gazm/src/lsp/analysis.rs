@@ -23,6 +23,7 @@ use crate::{
 
 #[derive(Debug, Default)]
 pub(crate) struct ProjectAnalysis {
+    profiles: HashMap<PathBuf, HashMap<usize, String>>,
     definitions: HashMap<String, Value>,
     pub(super) functions: std::collections::BTreeMap<String, (String, Vec<String>)>,
     pub(super) docs: HashMap<String, String>,
@@ -40,6 +41,79 @@ pub(crate) struct ReferenceMismatch {
 }
 
 impl ProjectAnalysis {
+    pub(super) fn profile_at(&self, file: &Path, line: usize) -> Option<&str> {
+        self.profiles
+            .iter()
+            .find(|(path, _)| same_path(path, file))?
+            .1
+            .get(&line)
+            .map(String::as_str)
+    }
+
+    fn profile_diagnostic(&mut self, file: &Path, line: usize, severity: u8, message: String) {
+        self.diagnostics.push((
+            file.to_owned(),
+            json!({
+                "range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
+                "source":"gazm","severity":severity,"message":message
+            }),
+        ));
+    }
+
+    fn add_profile(&mut self, asm: &Assembler, name: &str, project: &Path) {
+        let run = match crate::cli::agent::profile::observe(asm, name) {
+            Ok(run) => run,
+            Err(e) => {
+                self.profile_diagnostic(project, 0, 2, format!("Cannot profile {name}: {e:#}"));
+                return;
+            }
+        };
+        if let Some(error) = run.failure {
+            self.profile_diagnostic(
+                project,
+                0,
+                2,
+                format!("Test {name} failed after {} cycles: {error}", run.cycles),
+            );
+        }
+        for row in run.rows {
+            let (Some(file), Some(line)) = (row.file, row.line) else {
+                continue;
+            };
+            let line = line - 1;
+            let per_visit = if row.min_cycles == row.max_cycles {
+                row.min_cycles.to_string()
+            } else {
+                format!("{}–{}", row.min_cycles, row.max_cycles)
+            };
+            let visits = if row.hits == 1 { "visit" } else { "visits" };
+            let mut detail = format!(
+                "Test `{name}` · `${:04X}` · {} cycles across {} {visits} ({per_visit} per visit) · {} total cycles",
+                row.pc, row.cycles, row.hits, run.cycles
+            );
+            if let Some(hint) = row.suggestion {
+                self.profile_diagnostic(
+                    &file,
+                    line,
+                    4,
+                    format!("{name} ({} cycles): {hint}", row.cycles),
+                );
+                detail.push_str("\n\n");
+                detail.push_str(&hint);
+            }
+            let entry = self
+                .profiles
+                .entry(file)
+                .or_default()
+                .entry(line)
+                .or_default();
+            if !entry.is_empty() {
+                entry.push_str("\n\n");
+            }
+            entry.push_str(&detail);
+        }
+    }
+
     /// Assemble the current open documents together with project sources.
     pub(crate) fn build(
         documents: &HashMap<String, String>,
@@ -111,6 +185,8 @@ impl ProjectAnalysis {
                     result.diagnostics.push((file, value));
                 }
             }
+        } else if let Some(name) = &opts.lsp_config.profile_test {
+            result.add_profile(&assembler, name, &project);
         }
 
         if let Some(mismatch) = assembler.get_binary().reference_mismatches().first() {

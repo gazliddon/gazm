@@ -56,6 +56,7 @@ pub(super) struct Execution {
     pub regs: Regs,
     pub bus: Bus,
     pub cycles: usize,
+    pub profile: Option<BTreeMap<u16, super::profile::Sample>>,
     pub stack_used: usize,
     pub trace: Vec<(u16, usize)>,
 }
@@ -76,6 +77,7 @@ impl Execution {
                 pc: 0,
             },
             cycles: 0,
+            profile: None,
             stack_used: 0,
             trace: Vec::new(),
         }
@@ -93,6 +95,7 @@ impl Execution {
         let mut pins = Pins::default();
         for _ in 0..100_000 {
             let pc = self.regs.pc;
+            let page = self.regs.dp;
             self.bus.pc = pc;
             let cost = if cpu == CpuKind::Cpu6809 {
                 let mut bus = &mut self.bus;
@@ -103,6 +106,9 @@ impl Execution {
                 self.step_6800()?
             };
             self.cycles += cost;
+            if let Some(profile) = &mut self.profile {
+                profile.entry(pc).or_default().record(cost, page);
+            }
             self.stack_used = self
                 .stack_used
                 .max(usize::from(sp.saturating_sub(self.regs.s)).saturating_sub(2));

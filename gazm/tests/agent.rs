@@ -41,7 +41,30 @@ fn routine_reports_failures_replays_and_stops() {
             .contains("got 3"));
         fs::write(&path, suite.replace("== 4", "== 3")).unwrap();
         assert_eq!(run(&["test", "--failed"], 0)["passed"], 1);
-        assert!(run(&["test", "spin"], 1)["tests"][0]["error"]
+        assert!(failure["tests"][0].get("profile").is_none());
+        let result = run(&["test", "increment", "--profile"], 0);
+        let test = &result["tests"][0];
+        let rows = test["profile"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .windows(2)
+            .all(|w| w[0]["cycles"].as_u64() >= w[1]["cycles"].as_u64()));
+        assert!(
+            rows.iter().any(|r| r["source"] == "inca" && r["line"] == 5),
+            "{test}"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["cycles"].as_u64().unwrap())
+                .sum::<u64>(),
+            test["cycles"].as_u64().unwrap()
+        );
+        let spin = run(&["test", "spin", "--profile", "--trace"], 1);
+        let stopped = &spin["tests"][0];
+        assert_eq!(stopped["trace"].as_array().unwrap().len(), 4096);
+        assert_eq!(stopped["profile"][0]["hits"], 100000);
+        assert_eq!(stopped["profile"][0]["cycles"], stopped["cycles"]);
+        assert!(spin["tests"][0]["error"]
             .as_str()
             .unwrap()
             .contains("did not return"));
