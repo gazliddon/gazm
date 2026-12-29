@@ -92,3 +92,5 @@ Use `Assembler::assemble_with_facts(opts)` for scoped symbol sites, include
 and macro origins, and emitted byte ranges. See the [metadata contract](METADATA_CONTRACT.md).
 The saved metadata format is unchanged. The matching sibling crates revision
 used for local verification is `bae8609`.
+
+See [release measurements](BENCHMARKS_0.13.0.md) for cold builds, warm builds and single-file edits.
