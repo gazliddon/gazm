@@ -662,11 +662,15 @@ impl Assembler {
                     .to_string()
                     .into());
             }
-            let supported = matches!(self.opts.cpu, CpuZ80 | Cpu6809 | Cpu6800);
+            let supported = matches!(self.opts.cpu, CpuZ80 | Cpu6809 | Cpu6800 | Cpu6502);
             if standalone && !supported {
                 return Err(format!("IR-only mode does not support {:?}", self.opts.cpu).into());
             }
-            if supported && (standalone || verify || (cfg!(test) && self.opts.cpu == CpuZ80)) {
+            if supported
+                && (standalone
+                    || verify
+                    || (cfg!(test) && matches!(self.opts.cpu, CpuZ80 | Cpu6502)))
+            {
                 Some(crate::messages::phase("ir_lower", || {
                     super::ir::lower(self, &ast_tree)
                 })?)
@@ -682,6 +686,17 @@ impl Assembler {
                 crate::messages::phase("ir_layout", || {
                     program.module.layout(1_000_000).map_err(|e| {
                         let message = match e.error {
+                            gazm_ir::Error::SectionOverflow(id) => format!(
+                                "Section '{}' overflowed",
+                                program.section_name(id).unwrap_or("<unknown>")
+                            ),
+                            gazm_ir::Error::InvalidByteRange => {
+                                "incbin range outside file".to_string()
+                            }
+                            gazm_ir::Error::UndocumentedOpcode => {
+                                "Undocumented opcode. Set allow-undocumented = true to enable it"
+                                    .to_string()
+                            }
                             gazm_ir::Error::OutsideLoop => {
                                 "break or continue outside a loop".to_string()
                             }
@@ -805,32 +820,29 @@ impl Assembler {
     ) -> GResult<std::ops::Range<usize>> {
         let data_len = asm.get_file_size(&file_name)?;
 
-        let mut r = 0..data_len;
-
         // `.incbin "file"` (whole file) or `.incbin "file", offset, size`.
         let mut children = node.children();
-        match (children.next(), children.next()) {
-            (Some(offset), Some(size)) => {
-                let offset = asm.eval_node(offset, current_scope_id)?;
-                let size = asm.eval_node(size, current_scope_id)?;
-                let offset_usize = offset as usize;
-                let size_usize = size as usize;
-                let last = (offset_usize + size_usize) - 1;
-
-                if !(r.contains(&offset_usize) && r.contains(&last)) {
-                    let msg = format!(
-                        "Trying to grab {offset:04X} {size:04X} from file size {data_len:X}"
-                    );
-                    return Err(asm.make_user_error(msg, node, true).into());
-                };
-
-                r.start = offset_usize;
-                r.end = offset_usize + size_usize;
-            }
-            _ => {}
+        if let (Some(offset), Some(size)) = (children.next(), children.next()) {
+            let offset = asm.eval_node(offset, current_scope_id)?;
+            let size = asm.eval_node(size, current_scope_id)?;
+            // Check the half-open range directly. Computing the last
+            // byte underflows on an empty include and can wrap on bad input.
+            let range = usize::try_from(offset)
+                .ok()
+                .zip(usize::try_from(size).ok())
+                .and_then(|(start, len)| start.checked_add(len).map(|end| start..end))
+                .filter(|range| range.end <= data_len);
+            return range.ok_or_else(|| {
+                asm.make_user_error(
+                    format!("Trying to grab {offset:04X} {size:04X} from file size {data_len:X}"),
+                    node,
+                    true,
+                )
+                .into()
+            });
         }
 
-        Ok(r)
+        Ok(0..data_len)
     }
 
     pub fn get_binary(&self) -> &Binary {

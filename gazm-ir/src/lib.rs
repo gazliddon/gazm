@@ -74,6 +74,8 @@ pub enum Error {
     SectionOverflow(u32),
     Depth,
     InvalidInstruction,
+    UndocumentedOpcode,
+    InvalidByteRange,
     InvalidExpression,
     Arithmetic(ArithmeticError),
     SizeMismatch,
@@ -126,6 +128,13 @@ impl Context<'_> {
             }
         }
         walk(self.frames, self.frame, &mut visit);
+    }
+
+    fn slice<'b>(&self, bytes: &'b [u8], offset: Value, count: Value) -> Result<&'b [u8], Error> {
+        let start = usize::try_from(self.resolve(offset)?).map_err(|_| Error::InvalidByteRange)?;
+        let len = usize::try_from(self.resolve(count)?).map_err(|_| Error::InvalidByteRange)?;
+        let end = start.checked_add(len).ok_or(Error::InvalidByteRange)?;
+        bytes.get(start..end).ok_or(Error::InvalidByteRange)
     }
 
     pub fn resolve(&self, value: Value) -> Result<i64, Error> {
@@ -204,6 +213,12 @@ pub enum Op<S, I> {
     Define(Label, Value),
     Instruction(I),
     Bytes(Arc<[u8]>),
+    /// A binary include with bounds evaluated in the active visit.
+    Slice {
+        bytes: Arc<[u8]>,
+        offset: Value,
+        count: Value,
+    },
     Data(Format, Box<[Value]>),
     Reserve {
         count: Value,
@@ -537,6 +552,11 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                     }
                 }
                 Op::Bytes(data) => data.len(),
+                Op::Slice {
+                    bytes,
+                    offset,
+                    count,
+                } => ctx.slice(bytes, *offset, *count).map_err(fail)?.len(),
                 Op::Data(fmt, values) => fmt
                     .width()
                     .checked_mul(values.len())
@@ -646,6 +666,11 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
             out.clear();
             let bytes = match &visit.stmt.op {
                 Op::Bytes(bytes) => bytes.as_ref(),
+                Op::Slice {
+                    bytes,
+                    offset,
+                    count,
+                } => ctx.slice(bytes, *offset, *count).map_err(&mut fail)?,
                 Op::Instruction(ins) => {
                     let selected = visit.replacement.map_or(ins, |i| &self.replacements[i]);
                     selected.encode(&ctx, &mut out).map_err(&mut fail)?;

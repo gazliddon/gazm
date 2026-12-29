@@ -2,6 +2,7 @@
 //! The verifier can consult the old plan, but IR layout and encoding cannot.
 use super::{Assembler, AssemblyPlan};
 use crate::{
+    cpu6502::ir::Mos6502,
     cpu6800::{
         frontend::{AddrModeParseType as Mode6800, NodeKind6800},
         ir::M6800,
@@ -18,6 +19,7 @@ use std::collections::HashMap;
 
 pub(super) enum Target {
     Z80(Z80),
+    Mos6502(Mos6502),
     M6800(M6800),
     M6809(M6809),
 }
@@ -26,6 +28,7 @@ impl Instruction for Target {
     fn select(&self, ctx: &Context<'_>, state: &mut Self::State) -> Result<Option<Self>, Error> {
         match self {
             Self::Z80(_) => Ok(None),
+            Self::Mos6502(i) => Ok(i.select(ctx, &mut ())?.map(Self::Mos6502)),
             Self::M6800(i) => Ok(i.select(ctx, &mut ())?.map(Self::M6800)),
             Self::M6809(i) => Ok(i.select(ctx, state)?.map(Self::M6809)),
         }
@@ -33,6 +36,7 @@ impl Instruction for Target {
     fn size(&self) -> usize {
         match self {
             Self::Z80(i) => i.size(),
+            Self::Mos6502(i) => i.size(),
             Self::M6800(i) => i.size(),
             Self::M6809(i) => i.size(),
         }
@@ -40,6 +44,7 @@ impl Instruction for Target {
     fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Self::Z80(i) => i.encode(ctx, out),
+            Self::Mos6502(i) => i.encode(ctx, out),
             Self::M6800(i) => i.encode(ctx, out),
             Self::M6809(i) => i.encode(ctx, out),
         }
@@ -70,8 +75,16 @@ pub(super) struct Lowered {
     sections: HashMap<String, u32>,
 }
 
+impl Lowered {
+    pub(super) fn section_name(&self, id: u32) -> Option<&str> {
+        self.sections
+            .iter()
+            .find_map(|(name, &key)| (key == id).then_some(name.as_str()))
+    }
+}
+
 struct Lower<'a> {
-    asm: &'a Assembler,
+    asm: &'a mut Assembler,
     tree: &'a Ast,
     slots: Vec<u32>,
     symbols: Vec<SymbolScopeId>,
@@ -350,6 +363,14 @@ impl Lower<'_> {
                     },
                 }
             }
+            TargetSpecific(CpuSpecific::Cpu6502(op)) => {
+                let arg = node.first_child().map(|n| self.value(n)).transpose()?;
+                Op::Instruction(Target::Mos6502(Mos6502::new(
+                    *op,
+                    arg,
+                    self.asm.opts.allow_undocumented,
+                )))
+            }
             TargetSpecific(CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, mode))) => {
                 let arg = node.first_child().map(|n| self.value(n)).transpose()?;
                 let ins = M6800::new(*id, matches!(mode, Mode6800::Extended(true)), arg)
@@ -379,6 +400,19 @@ impl Lower<'_> {
                     _ => return Err("unexpected 6809 operand".into()),
                 };
                 Op::Instruction(Target::M6809(ins))
+            }
+            IncBin(path) => {
+                let (_, data) = self.asm.read_binary_file(path).map_err(|e| e.to_string())?;
+                let bytes = data.into();
+                let mut args = node.children();
+                match (args.next(), args.next()) {
+                    (Some(offset), Some(count)) => Op::Slice {
+                        bytes,
+                        offset: self.value(offset)?,
+                        count: self.value(count)?,
+                    },
+                    _ => Op::Bytes(bytes),
+                }
             }
             LiteralBytes(bytes) => Op::Bytes(bytes.clone()),
             EmitString(text) => Op::Bytes(text.as_bytes().into()),
@@ -419,7 +453,8 @@ impl Lower<'_> {
     }
 }
 
-pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Lowered, String> {
+pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> {
+    let scope = asm.get_symbols().get_root_scope_id();
     let mut lower = Lower {
         asm,
         tree,
@@ -427,7 +462,7 @@ pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Lowered, String> {
         symbols: Vec::new(),
         actions: Vec::new(),
         active: Vec::new(),
-        scope: asm.get_symbols().get_root_scope_id(),
+        scope,
         labels: HashMap::new(),
         sections: HashMap::new(),
         module: Module::default(),

@@ -17,6 +17,7 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
         format!("    org $1000\n{body}\n    writebin \"out.bin\",$1000,*-$1000\n"),
     )
     .unwrap();
+    fs::write(dir.join("data.bin"), [1, 2, 3, 4]).unwrap();
     let mut previous = None;
     for mode in ["GAZM_VERIFY_IR", "GAZM_IR_ONLY"] {
         let times = format!("{mode}.jsonl");
@@ -30,7 +31,8 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
             .unwrap();
         assert!(
             result.status.success(),
-            "{}",
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
         assert_eq!(fs::read(dir.join("out.bin")).unwrap(), expected);
@@ -230,8 +232,15 @@ fn control_flow_uses_live_pc_and_exits_only_the_nearest_loop() {
 fn standalone_errors_do_not_fall_back_or_write_an_image() {
     let dir = std::env::temp_dir().join(format!("gazm-ir-{}-errors", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("data.bin"), [1, 2, 3, 4]).unwrap();
     for (cpu, body, message) in [
-        ("Cpu6502", "nop", "IR-only mode does not support"),
+        ("Cpu6502", "lax $20", "allow-undocumented"),
+        (
+            "Cpu6502",
+            "incbin \"data.bin\",3,2",
+            "incbin range outside file",
+        ),
+        ("Cpu68000", "nop", "IR-only mode does not support"),
         ("Cpu6809", "assert 0, \"bad count\"", "bad count"),
         (
             "Cpu6809",
@@ -241,7 +250,7 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
         (
             "Cpu6809",
             "section tiny, start=$1000, size=1\n    fcb 1,2",
-            "SectionOverflow",
+            "Section 'tiny' overflowed",
         ),
         ("Cpu6809", "put $10000\n    fcb 1", "physical: $10000"),
         ("Cpu6809", "break", "outside a loop"),
@@ -296,5 +305,42 @@ fn relocated_writes_are_checked_before_overwrite_and_section_resume_resets_put()
     org $1003
 "#,
         &[0x11, 0x12, 0x44],
+    );
+}
+
+#[test]
+fn mos6502_wraps_relative_branches_at_the_address_boundary() {
+    verify(
+        "Cpu6502",
+        "wrap",
+        r#"
+    org $fffe
+    put $1000
+    bne $0001
+    org $1002
+"#,
+        &[0xd0, 1],
+    );
+}
+
+#[test]
+fn mos6502_selects_width_per_visit_and_includes_binary_slices() {
+    verify(
+        "Cpu6502",
+        "slices",
+        r#"
+    repeat 2,i {
+        lda $ff+i,x
+        incbin "data.bin",i,2
+    }
+    lda >$20
+    lda later
+later: rts
+    incbin "data.bin",0,0
+    incbin "data.bin"
+"#,
+        &[
+            0xb5, 0xff, 1, 2, 0xbd, 0, 1, 2, 3, 0xad, 0x20, 0, 0xad, 0x0f, 0x10, 0x60, 1, 2, 3, 4,
+        ],
     );
 }

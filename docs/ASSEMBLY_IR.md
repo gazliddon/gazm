@@ -94,12 +94,14 @@ cmp maincpu.bin rebuilt.bin
 
 With neither variable set the CLI uses the existing assembler. The two
 switches are mutually exclusive. The feature also enables differential
-checking in Z80 unit tests.
+checking in Z80 and 6502 unit tests.
 
 - `GAZM_VERIFY_IR=1` lowers and lays out the IR before the existing sizer
   binds addresses. The existing compiler writes the files. The verifier
-  compares emitting source handles, logical PCs, final memory bytes and the
-  final PC. This assumes flat memory without overlapping writes. Look for
+  records each write before a later statement can overwrite it. It checks
+  source handles, logical PCs, physical destinations, byte counts and
+  contents in order, then section ranges and the final PC and offset. This
+  extra write trace exists only during verification. Look for
   `ir_lower`, `ir_layout` and `ir_verify` alongside `sizing` and `emission`.
 - `GAZM_IR_ONLY=1` bypasses the existing sizer, AssemblyPlan and compiler.
   Look for `ir_lower`, `ir_layout` and `ir_emission` on every target.
@@ -108,7 +110,7 @@ checking in Z80 unit tests.
   uses source handles for diagnostics and mappings and shares Gazm's
   binary writer and output queue. The IR library itself has no AST dependency.
 
-The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809 and
+The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809, [NMOS 6502](../gazm/src/cpu6502/ir.rs) and
 [6800](../gazm/src/cpu6800/ir.rs), including both Stargate targets.
 It handles integer operands, resolved equates, labels, sections, origins,
 byte and word data, strings, reservations, macros and indexed repeats.
@@ -124,8 +126,34 @@ as `put`, `exec`, `writebin`, reference checks, messages and assertions.
 Frame bindings supply debugger symbols. [Driver tests](../gazm/tests/ir.rs)
 compare independently specified output bytes, decoded symbols, execution
 addresses, instruction boundaries and the phases run by each mode.
-Unsupported statements can still fail lowering. Full diagnostic and
-physical address parity remain open.
+A relocated instruction test resolves the same source line by logical
+and physical address, overwrites a later byte and resumes a section.
+Both paths still describe sections using logical ranges in the metadata
+header. Individual source mappings carry the physical addresses.
+
+## 6502 and binary includes
+
+The 6502 encoder selects zero page when the operand is known to fit during
+layout. Forward references retain their absolute form. Branch displacements
+wrap at the 16-bit PC boundary. Undocumented instructions require the
+target setting `allow-undocumented = true`. Round-trip tests exercise all
+256 opcode values. The 65C02 remains outside the IR path.
+
+Lowering reads the entire file for `incbin`, including for a partial
+include. A slice evaluates its offset and count in the current loop or
+macro frame and checks the half-open range. File contents must be
+available at lowering time, even in a conditional arm that layout skips.
+A future per-file IR cache would need to track those inputs or defer
+loading them. The current `--ast-cache` stores parsed trees.
+
+In a disposable copy of the Dropzone project run
+
+```sh
+GAZM_VERIFY_IR=1 "$gazm_bin" build
+cmp expected.bin rebuilt.bin
+GAZM_IR_ONLY=1 "$gazm_bin" build --timings only.jsonl
+cmp expected.bin rebuilt.bin
+```
 
 ## Initial fixed-width measurement
 
@@ -189,13 +217,32 @@ names and values matched for all 3,975 main and 321 sound symbols. The
 12,591 main and 699 sound instruction boundaries matched by address,
 length, file ID and line.
 
+## Release comparison after adding the 6502
+
+Same methodology as the standalone comparison above. Each Dropzone
+run also checked all 46,816 bytes against the reference.
+
+| Project | Default | IR only | Both paths |
+| --- | ---: | ---: | ---: |
+| Dropzone | 5.866 | 6.187 | 6.720 |
+| Stargate | 9.213 | 9.648 | 11.028 |
+| Pac-Man single | 4.573 | 4.652 | 4.929 |
+| Pac-Man modular | 4.338 | 4.487 | 4.751 |
+| Dropzone cached | 5.677 | 5.914 | 6.589 |
+| Stargate cached | 8.157 | 8.612 | 9.891 |
+| Pac-Man single cached | 3.960 | 4.066 | 4.350 |
+| Pac-Man modular cached | 3.927 | 4.005 | 4.323 |
+
+Dropzone took 0.663 ms to lower, 0.126 ms to lay out and 0.272 ms to
+emit in a separate 24-run sample. A build with metadata enabled matched
+2,139 scoped symbols and 9,086 instruction boundaries.
+
 ## Next milestones
 
-- Verify physical offsets, section bounds, overlapping writes and errors.
-  Preserve the include and macro call chain alongside source locations.
-- Exercise the 6502 backend against Dropzone, then expand CPU and directive
-  coverage before changing defaults. Measure lowering separately as the
-  largest remaining IR stage.
+- Expand CPU coverage to 68000 and JRISC and validate against T2K.
+- Preserve include and macro call chains for diagnostics. Exercise
+  additional directives and failure paths before changing defaults.
+- Profile lowering, including binary input and expression allocation.
 
 ### Later work on speed diagnostics
 
