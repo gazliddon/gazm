@@ -247,7 +247,7 @@ impl<'a> Sizer<'a> {
                 // whole layout is known. The body statements are separate
                 // plan entries that follow.
                 self.emit(id);
-                asm.eval_macro_args_node(*scope_id, id, self.tree);
+                asm.eval_macro_args(current_scope_id, node);
 
                 self.scopes.push(*scope_id);
 
@@ -1028,6 +1028,20 @@ CONT:       nop
             assemble_bytes("repeat_indexed_width", src, 0x1000, 8),
             vec![0xa6, 0x84, 0xa6, 0x88, 16, 0xa6, 0x88, 32]
         );
+    }
+
+    #[test]
+    fn macro_inside_repeat_rebinds_parameters() {
+        let src = r#"
+            macro emit_index(value) {
+                fcb value
+            }
+            org $1000
+            repeat 3, i {
+                emit_index(i)
+            }
+        "#;
+        assert_eq!(assemble_bytes("macro_in_repeat", src, 0x1000, 3), [0, 1, 2]);
     }
 
     #[test]

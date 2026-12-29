@@ -3,7 +3,6 @@
 use crate::{
     error::GResult,
     frontend::AstNodeKind::*,
-    gazmsymbols::SymbolInfo,
     semantic::{eval, Ast, AstNodeId, AstNodeRef, EvalError, EvalErrorEnum},
 };
 
@@ -18,54 +17,30 @@ impl Assembler {
         caller_id: AstNodeId,
         tree: &Ast,
     ) -> bool {
-        let node = tree.as_ref().get(caller_id).unwrap();
-        self.eval_macro_args(scope_id, node)
+        tree.as_ref()
+            .get(caller_id)
+            .is_some_and(|node| self.eval_macro_args(scope_id, node))
     }
 
     pub fn eval_macro_args(&mut self, eval_scope_id: u64, caller_node: AstNodeRef) -> bool {
-        if let MacroCallProcessed {
+        let MacroCallProcessed {
             params_vec_of_id, ..
         } = &caller_node.value().item
-        {
-            let mut args_evaled = 0;
-            let num_of_args = params_vec_of_id.len();
-            // Set the scope to this macros scope
-            let it = params_vec_of_id.iter().zip(caller_node.children());
-
-            // Lazy evaluation of parameters
-            it.for_each(|(symbol_id, arg_value)| {
-                let reader = self.asm_out.symbols.get_reader(eval_scope_id);
-                let si = reader.get_symbol_info_from_id(*symbol_id);
-
-                match &si {
-                    // Already evaluated
-                    Ok(SymbolInfo { value: Some(_), .. }) => {
-                        args_evaled += 1;
-                    }
-
-                    // Symbol exists but has no value
-                    Ok(SymbolInfo { value: None, .. }) => {
-                        // Try and evaluate the node
-                        if let Ok(value) = self.try_eval_node(arg_value, eval_scope_id) {
-                            // Success, add the symbol!
-                            self.get_symbols_mut()
-                                .set_symbol_for_id(*symbol_id, value)
-                                .expect("Unexpected failure to add macro param symbol");
-                            args_evaled += 1;
-                        }
-                    }
-
-                    // Has not been evaluated
-                    Err(..) => {
-                        panic!();
-                    }
+        else {
+            return false;
+        };
+        // A call site may be visited repeatedly with a new loop index or PC.
+        // Rebind on every visit, including replay after forward labels resolve.
+        // Even if one argument is unresolved, bind the rest for sizing.
+        let mut resolved = 0;
+        for (&id, arg) in params_vec_of_id.iter().zip(caller_node.children()) {
+            if let Ok(value) = self.try_eval_node(arg, eval_scope_id) {
+                if self.get_symbols_mut().set_value_for_id(id, value).is_ok() {
+                    resolved += 1;
                 }
-            });
-
-            num_of_args == args_evaled
-        } else {
-            panic!()
+            }
         }
+        resolved == params_vec_of_id.len()
     }
 
     pub fn get_node_children(&self, node: AstNodeRef) -> Vec<AstNodeId> {
