@@ -5,6 +5,7 @@ mod bytesizes;
 mod compile;
 mod edit;
 mod evaluator;
+pub mod facts;
 mod ir;
 
 pub(crate) fn supports_file_ir(cpu: crate::cpukind::CpuKind) -> bool {

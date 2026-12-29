@@ -144,3 +144,18 @@ The frontend parses each file into an immutable indexed tree. The semantic layer
 
 More detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Contributor and AI-agent workflow guidance is in [AGENTS.md](AGENTS.md).
 Current priorities, repository boundaries, and Stargate validation steps are in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
+
+### Expression functions, binary inputs and mixed-CPU builds
+
+Use `fn spr_row(sprite, row) = sprite + row * 3` for a calculation that returns
+a number during assembly. A `;;;` comment above the declaration appears in
+editor help and `gazm explain spr_row --json`. Use `filesize("gpu.bin")` to
+query the current byte count. A consuming target can declare
+`depends-on = ["gpu"]` in its `[[targets]]` table. Build once before checking
+a clean project that reads generated binaries. Checks never write them.
+
+Run `gazm explain functions`, `gazm explain filesize` or
+`gazm explain depends-on` for tested examples. Use `gazm docs build --out manual`
+for an offline HTML reference, Markdown manual and versioned JSON catalogue.
+This export contains built-in topics only. Detailed opcode pages currently
+cover the 6809 and 6800. Other CPU selections identify the coverage gap.

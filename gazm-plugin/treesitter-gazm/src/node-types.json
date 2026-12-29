@@ -552,6 +552,10 @@
           "named": true
         },
         {
+          "type": "function_definition",
+          "named": true
+        },
+        {
           "type": "grabmem",
           "named": true
         },
@@ -885,6 +889,10 @@
         },
         {
           "type": "scoped_label",
+          "named": true
+        },
+        {
+          "type": "string_literal",
           "named": true
         },
         {
@@ -1676,6 +1684,92 @@
     }
   },
   {
+    "type": "function_definition",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "label",
+            "named": true
+          },
+          {
+            "type": "local_label",
+            "named": true
+          },
+          {
+            "type": "scoped_label",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "bin_num",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "call_expression",
+          "named": true
+        },
+        {
+          "type": "dec_num",
+          "named": true
+        },
+        {
+          "type": "float_num",
+          "named": true
+        },
+        {
+          "type": "hex_num",
+          "named": true
+        },
+        {
+          "type": "label",
+          "named": true
+        },
+        {
+          "type": "local_label",
+          "named": true
+        },
+        {
+          "type": "macro_args",
+          "named": true
+        },
+        {
+          "type": "madmac_string",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "pc_expr",
+          "named": true
+        },
+        {
+          "type": "scoped_label",
+          "named": true
+        },
+        {
+          "type": "unary_expression",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "global_scoped_id",
     "named": true,
     "fields": {},
@@ -2031,7 +2125,19 @@
         "required": true,
         "types": [
           {
+            "type": "label",
+            "named": true
+          },
+          {
+            "type": "local_label",
+            "named": true
+          },
+          {
             "type": "madmac_string",
+            "named": true
+          },
+          {
+            "type": "scoped_label",
             "named": true
           },
           {
@@ -2576,6 +2682,10 @@
           "named": true
         },
         {
+          "type": "string_literal",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         }
@@ -2667,6 +2777,10 @@
         },
         {
           "type": "for_statement",
+          "named": true
+        },
+        {
+          "type": "function_definition",
           "named": true
         },
         {
@@ -3849,6 +3963,10 @@
           "named": true
         },
         {
+          "type": "function_definition",
+          "named": true
+        },
+        {
           "type": "grabmem",
           "named": true
         },
@@ -4284,6 +4402,10 @@
         },
         {
           "type": "for_statement",
+          "named": true
+        },
+        {
+          "type": "function_definition",
           "named": true
         },
         {
@@ -5160,6 +5282,10 @@
   {
     "type": "float_num",
     "named": true
+  },
+  {
+    "type": "fn",
+    "named": false
   },
   {
     "type": "for_keyword",

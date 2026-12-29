@@ -336,6 +336,9 @@ pub enum TokenKind {
     #[token("^")]
     Caret,
 
+    #[token("~")]
+    Tilde,
+
     #[token("#")]
     Hash,
 

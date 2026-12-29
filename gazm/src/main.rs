@@ -1,5 +1,6 @@
 // The rich diagnostic error kind is large by design; see lib.rs.
 #![allow(clippy::result_large_err)]
+mod dependencies;
 mod scaffold;
 
 use gazm::{
@@ -341,6 +342,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if let Some(args) = matches.subcommand_matches("docs") {
+        gazm::cli::agent::manual::build(args)?;
+        return Ok(());
+    }
     if let Some(args) = matches.subcommand_matches("new") {
         scaffold::run(args)?;
         return Ok(());
@@ -389,7 +394,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let started = std::time::Instant::now();
-    let results = run_targets(opts);
+    let results = if matches!(
+        opts.first().map(|o| &o.build_type),
+        Some(BuildType::Build | BuildType::Check)
+    ) && opts.iter().any(|o| !o.depends_on.is_empty())
+    {
+        dependencies::run(opts)?
+    } else {
+        run_targets(opts)
+    };
 
     let mut failed = false;
     let mut timing_rows = Vec::new();

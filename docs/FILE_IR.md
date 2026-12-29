@@ -144,3 +144,9 @@ and a 5,000-statement source crossing multiple chunk boundaries.
   cache reads also mattered. Source order still determines the result.
 - Measure cold, unchanged and edited builds separately. A high hit count
   alone tells little about latency when the one miss is the largest input.
+
+## Follow-up
+
+Evaluate a build fingerprint and optional host-specific namespace for
+accidental cross-machine cache reuse. Consider authenticated cache entries
+separately for deliberate tampering. Keep ordinary cache files project-local.

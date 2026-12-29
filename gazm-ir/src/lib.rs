@@ -117,7 +117,7 @@ pub trait Instruction: Sized {
 // call-site PC let forward arguments resolve later in their original scope.
 enum Bindings<'a> {
     Index(u32, i64),
-    Args(&'a [(u32, Value)]),
+    Args(&'a [(u32, Value)], usize),
 }
 struct Frame<'a> {
     parent: Option<usize>,
@@ -135,6 +135,16 @@ pub struct Context<'a> {
     labels: &'a [Option<i64>],
 }
 impl Context<'_> {
+    /// Active call sites, innermost first. Iterating does not allocate.
+    pub fn call_sites(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.frame, |&i| self.frames[i].parent).filter_map(|i| {
+            match self.frames[i].bindings {
+                Bindings::Args(_, site) => Some(site),
+                _ => None,
+            }
+        })
+    }
+
     /// Active loop bindings in lexical order, outermost first.
     pub fn for_each_index(&self, mut visit: impl FnMut(u32, i64)) {
         fn walk(frames: &[Frame<'_>], link: Option<usize>, visit: &mut impl FnMut(u32, i64)) {
@@ -166,7 +176,7 @@ impl Context<'_> {
                     let f = &self.frames[i];
                     match f.bindings {
                         Bindings::Index(key, n) if key == slot => return Ok(n),
-                        Bindings::Args(args) => {
+                        Bindings::Args(args, _) => {
                             if let Some((_, arg)) = args.iter().find(|(key, _)| *key == slot) {
                                 return Self {
                                     pc: f.pc,
@@ -258,6 +268,8 @@ pub enum Op<S, I> {
         width: usize,
     },
     Call {
+        /// Producer-defined expansion ID for optional source provenance.
+        site: usize,
         args: Box<[(u32, Value)]>,
         body: Block<S, I>,
     },
@@ -523,14 +535,14 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 }
                 Op::Fail(msg) => return Err(fail(Error::Encoding(msg.to_string()))),
                 Op::Action(_) | Op::Marker => 0,
-                Op::Call { args, body } => {
+                Op::Call { args, body, site } => {
                     if depth >= 64 {
                         return Err(fail(Error::Depth));
                     }
                     self.frames.push(Frame {
                         parent: frame,
                         pc,
-                        bindings: Bindings::Args(args),
+                        bindings: Bindings::Args(args, *site),
                     });
                     match self.walk(body, budget, depth + 1, Some(self.frames.len() - 1), state)? {
                         Flow::Next => continue,
@@ -646,7 +658,7 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
         for frame in &self.frames {
             match frame.bindings {
                 Bindings::Index(slot, n) => visit(slot, n),
-                Bindings::Args(args) => {
+                Bindings::Args(args, _) => {
                     let caller = Context {
                         frames: &self.frames,
                         frame: frame.parent,

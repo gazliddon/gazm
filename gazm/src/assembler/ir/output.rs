@@ -194,6 +194,20 @@ pub(in crate::assembler) fn emit(
                 .make_user_error("IR output address differs from layout", node, true)
                 .into());
         }
+        if let Some(facts) = &mut asm.asm_out.source_facts {
+            if ctx.next_pc > ctx.pc && (data.is_some() || matches!(stmt.op, Op::Copy { .. })) {
+                let (logical, physical) = asm.asm_out.binary.range_to_write_address(ctx.pc);
+                let mut macros: Vec<_> = ctx.call_sites().collect();
+                macros.reverse();
+                facts.writes.push(crate::assembler::facts::EmittedRange {
+                    logical,
+                    physical,
+                    origin: facts.origin(node),
+                    macros,
+                    instruction: matches!(stmt.op, Op::Instruction(_)),
+                });
+            }
+        }
         if !asm.opts.skip_source_map {
             asm.add_source_mapping(&node.value().pos, ctx.pc, kind);
         }

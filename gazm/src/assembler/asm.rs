@@ -73,6 +73,7 @@ pub struct AsmOut {
     /// is gone.
     pub struct_sizes: std::collections::HashMap<u64, usize>,
     pub ast: Option<Ast>,
+    pub source_facts: Option<Box<super::facts::SourceFacts>>,
     /// Used for mapping labesl to source position
     pub lookup: Option<LabelUsageAndDefintions>,
 }
@@ -530,7 +531,7 @@ impl Assembler {
         Ok(assembler)
     }
 
-    fn new_for_assembly(opts: Opts) -> Result<Self, String> {
+    pub(super) fn new_for_assembly(opts: Opts) -> Result<Self, String> {
         let mut asm = Self::new(opts)?;
         // Keep collecting diagnostics after a mismatch unless strict reference
         // checking was requested. This applies on both first and later builds.
@@ -635,7 +636,7 @@ impl Assembler {
         }
     }
 
-    fn assemble_project(&mut self) -> GResult<()> {
+    pub(super) fn assemble_project(&mut self) -> GResult<()> {
         let mode = super::ir::Mode::select(self.opts.cpu)?;
         if self.opts.uses_file_ir()
             && (mode != super::ir::Mode::Ir
@@ -662,6 +663,9 @@ impl Assembler {
                     docs,
                 )
             }));
+        }
+        if let Some(facts) = &mut self.asm_out.source_facts {
+            facts.collect(&ast_tree);
         }
         self.asm_out.ast = Some(ast_tree);
         Ok(())

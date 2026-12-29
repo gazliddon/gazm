@@ -68,6 +68,10 @@ pub struct ExprId {
 pub enum Term {
     Float(f64),
     Call(crate::Builtin),
+    /// Arguments already on the operand stack become read-only locals.
+    Enter(usize),
+    Parameter(usize),
+    Return,
     Push(Value),
     Negate,
     Binary(BinaryOp),
@@ -79,10 +83,19 @@ impl Expressions {
     pub fn store(&mut self, terms: &[Term]) -> Result<Value, Error> {
         // Disallow expression references in a postfix stream. Flattening
         // keeps evaluation iterative and prevents cycles between programs.
-        let mut depth = 0;
+        let mut depth = 0usize;
+        let mut frames = Vec::new();
         for term in terms {
             match term {
                 Term::Push(Value::Expr(_)) => return Err(Error::InvalidExpression),
+                Term::Enter(n) if depth >= *n => {
+                    frames.push((depth - *n, *n));
+                    depth = 0;
+                }
+                Term::Parameter(i) if frames.last().is_some_and(|(_, n)| i < n) => depth += 1,
+                Term::Return if depth == 1 => {
+                    depth = frames.pop().ok_or(Error::InvalidExpression)?.0 + 1;
+                }
                 Term::Push(_) | Term::Float(_) => depth += 1usize,
                 Term::Call(f) if depth >= f.arity() => depth = depth - f.arity() + 1,
                 Term::Binary(_) if depth >= 2 => depth -= 1,
@@ -90,7 +103,7 @@ impl Expressions {
                 _ => return Err(Error::InvalidExpression),
             }
         }
-        if depth != 1 {
+        if depth != 1 || !frames.is_empty() {
             return Err(Error::InvalidExpression);
         }
         if let [Term::Push(value)] = terms {
@@ -110,11 +123,25 @@ impl Expressions {
             .ok_or(Error::InvalidExpression)?;
         use crate::Number::{Float, Int};
         let mut stack = Vec::new();
+        let mut frames = Vec::new();
         for &term in terms {
             let n = match term {
                 Term::Push(Value::Expr(_)) => return Err(Error::InvalidExpression),
                 Term::Push(v) => Int(ctx.resolve(v)?),
                 Term::Float(f) => Float(f),
+                Term::Enter(n) => {
+                    frames.push(stack.len().checked_sub(n).ok_or(Error::InvalidExpression)?);
+                    continue;
+                }
+                Term::Parameter(i) => {
+                    let base = frames.last().ok_or(Error::InvalidExpression)?;
+                    *stack.get(base + i).ok_or(Error::InvalidExpression)?
+                }
+                Term::Return => {
+                    let value = stack.pop().ok_or(Error::InvalidExpression)?;
+                    stack.truncate(frames.pop().ok_or(Error::InvalidExpression)?);
+                    value
+                }
                 Term::Call(f) => {
                     let start = stack
                         .len()

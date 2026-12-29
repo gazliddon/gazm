@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gazm reference</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f9faf6;color:#1d3438;font:17px/1.55 system-ui}aside{width:19rem;background:#142c32;color:#e5eee8;position:fixed;inset:0 auto 0 0;display:flex;flex-direction:column;padding:1.6rem}b{font-size:1.45rem}small{color:#96cabb;font:13px monospace;margin:6px 0 18px}input,select{font:inherit;padding:.45rem;width:100%;margin-bottom:.6rem;border:0;border-radius:4px}nav{overflow:auto}a{display:block;padding:.24rem .48rem;text-decoration:none;color:inherit;font-family:monospace}a:hover,a.active{background:#a7edcb;color:#103d34}main{margin-left:19rem;padding:4vw 6vw;max-width:73rem}h2{font-size:1.9rem;line-height:1.2}pre,code{font-family:ui-monospace,monospace}pre{background:#173238;color:#ccf6dd;padding:1.2rem;border-radius:6px;overflow:auto}code{background:#e2eee8;padding:2px 4px}td,th{border-bottom:1px solid #ccd6cd;text-align:left;padding:.4rem 1rem .4rem 0}footer{margin-top:2rem;border-top:1px solid #ccd6cd;padding-top:1rem;color:#156651}@media(max-width:760px){aside{position:static;width:auto;height:18rem}main{margin:0}}
+</style>
+<aside><b>Gazm reference</b><small></small><select aria-label="CPU"></select><input type="search" placeholder="Find a topic…" aria-label="Search"><nav></nav></aside>
+<main><article></article><footer></footer></main>
+<script type="application/json" id="data">GAZM_CATALOGUE</script>
+<script>
+const get=s=>document.querySelector(s), db=JSON.parse(get('#data').textContent), cpu=get('select'), search=get('input')
+function add(parent,tag,text=''){const node=document.createElement(tag);node.textContent=text;parent.append(node);return node}
+get('small').textContent='v'+db.version+' / '+db.revision
+for(const name of new Set(db.topics.map(t=>t.cpu)))add(cpu,'option',name)
+function link(parent,t){const a=add(parent,'a',t.topic);a.href='#'+t.id;if(t.id===location.hash.slice(1))a.className='active'}
+function list(){
+ const nav=get('nav');nav.replaceChildren()
+ const rows=db.topics.filter(t=>t.cpu===cpu.value&&(t.topic+' '+t.markdown).toLowerCase().includes(search.value.toLowerCase()))
+ for(const kind of ['guide','opcode','diagnostic']){
+  const group=rows.filter(t=>t.kind===kind)
+  if(group.length)add(nav,'h4',kind.toUpperCase()+'S')
+  for(const t of group)link(nav,t)
+ }
+ if(!rows.length)add(nav,'p','No matching topics')
+}
+function render(){
+ const t=db.topics.find(t=>t.id===location.hash.slice(1))||db.topics.find(t=>t.id==='6502/functions')
+ cpu.value=t.cpu;list()
+ const article=get('article'),footer=get('footer')
+ article.replaceChildren();footer.replaceChildren()
+ let block=null,table=null
+ for(const line of t.markdown.split('\n')){
+  if(line.startsWith('```')){block=block?null:add(article,'pre');continue}
+  if(block){block.textContent+=line+'\n';continue}
+  if(line.startsWith('|')){
+   if(/^\|[ :|-]+$/.test(line))continue
+   const tag=table?'td':'th';table=table||add(article,'table')
+   const tr=add(table,'tr')
+   for(const cell of line.split('|').slice(1,-1))add(tr,tag,cell.replaceAll('`','').trim())
+   continue
+  }
+  table=null;if(!line.trim())continue
+  const h=line.match(/^(#{1,4}) /),node=add(article,h?'h'+h[1].length:'p')
+  line.slice(h?h[0].length:0).split('`').forEach((v,i)=>i%2?add(node,'code',v):node.append(v))
+ }
+ for(const id of t.related)link(footer,db.topics.find(x=>x.id===id))
+ window.scrollTo(0,0)
+}
+cpu.onchange=()=>{search.value='';location.hash=cpu.value+'/syntax'}
+search.oninput=list;window.onhashchange=render;render()
+</script></html>

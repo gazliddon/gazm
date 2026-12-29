@@ -26,6 +26,28 @@ pub enum CpuKind {
 }
 
 impl CpuKind {
+    pub const ALL: [Self; 7] = [
+        Self::Cpu6809,
+        Self::Cpu6800,
+        Self::Cpu6502,
+        Self::Cpu65c02,
+        Self::CpuZ80,
+        Self::Cpu68000,
+        Self::CpuJagrisc,
+    ];
+    pub fn name(self) -> &'static str {
+        use crate::cpukind::CpuKind::*;
+        match self {
+            Cpu6800 => "6800",
+            Cpu6809 => "6809",
+            Cpu6502 => "6502",
+            Cpu65c02 => "65c02",
+            CpuZ80 => "z80",
+            Cpu68000 => "68000",
+            CpuJagrisc => "jrisc",
+        }
+    }
+
     pub fn endianness(self) -> Endianness {
         use Endianness::*;
         match self {

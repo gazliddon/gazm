@@ -236,8 +236,8 @@ impl<'a> Compiler<'a> {
                 asm.compile_node(node, node_kind.clone(), current_scope_id)?;
             }
 
-            AssignmentFromPc(..) | Assignment(..) | Comment(..) | StructDef(..) | MacroDef(..)
-            | MacroCall(..) | Import => (),
+            AssignmentFromPc(..) | Assignment(..) | Comment(..) | StructDef(..) | Function(..)
+            | MacroDef(..) | MacroCall(..) | Import => (),
 
             _ => {
                 panic!("Can't compile {:?}", kind);
@@ -484,6 +484,7 @@ pub(crate) fn compiler_handles(kind: &AstNodeKindDiscriminants) -> bool {
             | Assignment
             | Comment
             | StructDef
+            | Function
             | MacroDef
             | MacroCall
             | Import

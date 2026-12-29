@@ -81,3 +81,16 @@ bindings now use `ThinVec`.
 
 The persistent check worker remains an experiment. This release proposal
 does not install a background process or add a server command.
+
+## Assembly expressions and generated inputs
+
+- Define single-expression functions with `fn name(parameters) = expression`.
+  Calls support lexical constants, nested calls, loop indices and forward
+  labels. Function declarations and calls are available to the editor.
+- Use `filesize("path")` and quoted macro arguments for binary packing.
+  The unary operator `~` complements an integer.
+- Declare `depends-on` on consumers in multi-target builds. The scheduler
+  validates the graph and waits for successful producer writes. Checks
+  still consume the current files on disk.
+- Run `gazm docs build` to export the built-in reference offline. The
+  example tests check emitted bytes against independent expectations.

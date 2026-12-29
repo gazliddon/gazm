@@ -128,6 +128,7 @@ pub struct Opts {
 
     #[serde(skip)]
     pub target_name: Option<String>,
+    pub depends_on: Vec<String>,
 }
 
 impl Opts {
@@ -179,6 +180,7 @@ impl Default for Opts {
             bin_references: Default::default(),
             lsp_config: Default::default(),
             target_name: Default::default(),
+            depends_on: Vec::new(),
             no_async: false,
             skip_lookup: false,
             skip_source_map: false,

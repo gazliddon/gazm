@@ -192,6 +192,9 @@ fn trace_arg() -> Arg {
 }
 
 pub fn parse_command_line() -> ArgMatches {
+    command().get_matches()
+}
+pub(super) fn command() -> Command {
     use super::styling::{get_banner, get_styles};
 
     Command::new(clap::crate_name!())
@@ -370,5 +373,5 @@ pub fn parse_command_line() -> ArgMatches {
                         .num_args(1),
                 ),
         )
-        .get_matches()
+        .subcommand(agent::manual::command())
 }

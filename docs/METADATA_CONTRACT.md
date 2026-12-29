@@ -269,3 +269,46 @@ Design notes:
   (the `gazm-metadata` library) never open the container.
 
    on it and consumes it in the debugger.
+
+## Live source facts for the workbench
+
+Use the Rust API when the workbench needs source-level context beyond a
+saved image. This is an opt-in, in-memory interface. The saved metadata
+format and the gazm-metadata reader are unchanged.
+
+```rust
+let asm = gazm::assembler::Assembler::assemble_with_facts(opts)?;
+if let Some(facts) = asm.asm_out.source_facts.as_deref() {
+    for site in &facts.symbols {
+        let symbol = asm.get_symbols().get_symbol_info_from_id(site.id)?;
+        let info = asm.get_source_info(&site.origin.position)?;
+        println!("{:?} {:?} {} {:?} {}:{}",
+            facts.target, site.role, symbol.scoped_name(), symbol.value,
+            info.file().display(), site.origin.position.line() + 1);
+    }
+}
+```
+
+- Assemble one target at a time with its resolved options. The caller owns
+  build order and input availability. The API emits no project files.
+  Use the normal IR backend and a successful assembly. This entry point
+  keeps the full source tree and bypasses file-IR compaction.
+- Keep the target, CPU and project identity alongside every result. The
+  numeric symbol and file IDs are local to this assembly. Persist qualified
+  names and resolved file paths with their positions across builds.
+  A label, assignment and reference have different `SymbolRole` values.
+  A matching numeric value is insufficient to identify an entry point.
+- Positions have zero-based line and column and a half-open byte range in
+  the assembler's source snapshot. An origin's include sites run from
+  outermost to innermost. Macro references identify their expansion where
+  available. Look up the expansion's call, declaration and scope in
+  `facts.expansions`. Preprocessor-generated spans refer to the expanded
+  snapshot where the frontend has no original mapping.
+- `facts.writes` records emitted data and instructions in visit order with
+  half-open logical and physical ranges. Repeats and overwrites retain
+  separate entries. A reservation emits no bytes. Follow each write's
+  `macros` indices in outermost-first order. Use the output chunks in
+  `asm.asm_out.bin_to_write_chunks` to relate memory ranges to files.
+- These facts describe source and assembly. Classify register effects,
+  memory reads and writes, dispatch targets and runtime reachability in
+  the workbench. A symbol reference alone does not establish any of them.

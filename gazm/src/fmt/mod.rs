@@ -145,6 +145,14 @@ pub fn format_text(source: &str) -> String {
 
 fn format_line(line: &str, amode: Option<AddrModeParseType>, depth: usize) -> (String, usize) {
     let trimmed = line.trim();
+    if trimmed
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("fn"))
+        && trimmed.contains('=')
+    {
+        return (trimmed.to_owned(), depth);
+    }
     if trimmed.is_empty()
         || trimmed.starts_with(';')
         || trimmed.starts_with("//")

@@ -38,6 +38,10 @@
 ;; Structs & Macros
 (elem_type) @type.builtin
 
+(function_definition "fn" @keyword)
+(function_definition name: (label) @function)
+(function_definition (macro_args (label) @variable.parameter))
+
 ;; Compile-time function calls
 (call_expression function: (label) @function.call)
 (call_expression function: (scoped_label) @function.call)

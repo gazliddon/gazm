@@ -176,6 +176,25 @@ impl Lower<'_> {
     ) -> Result<(), String> {
         use AstNodeKind::*;
         let term = match &node.value().item {
+            Parameter(index) => Term::Parameter(*index),
+            Invoke(def) => {
+                // Bind once, even if the body uses a parameter several times.
+                // Keep pathological nested expansion bounded.
+                if terms.len() > 1_000_000 {
+                    return Err("Function expression is too large".into());
+                }
+                let body = node
+                    .tree()
+                    .get(*def)
+                    .and_then(|n| n.first_child())
+                    .ok_or("Missing function expression")?;
+                for arg in node.children() {
+                    self.terms(arg, terms)?;
+                }
+                terms.push(Term::Enter(node.children().count()));
+                self.terms(body, terms)?;
+                Term::Return
+            }
             Call(name) if name == "sizeof" => Term::Push(Value::Constant(
                 self.asm
                     .eval_node(node, self.scope)
@@ -547,7 +566,14 @@ impl Lower<'_> {
                     _ => Op::Reserve { count, width: 1 },
                 }
             }
-            MacroDef(..) => Op::Marker,
+            MacroDef(..) | Function(..) => Op::Marker,
+            SharedOp(id) => {
+                return self.lower(
+                    node.tree()
+                        .get(*id)
+                        .ok_or("Missing shared macro operation")?,
+                )
+            }
             MacroCallProcessed {
                 scope_id,
                 macro_id,
@@ -572,11 +598,23 @@ impl Lower<'_> {
                 self.symbols.extend(params_vec_of_id.iter().copied());
                 self.slots.extend(first as u32..self.symbols.len() as u32);
                 let definition = self.tree.tree.get(*macro_id).ok_or("missing macro body")?;
+                let site = if let Some(facts) = &mut self.asm.asm_out.source_facts {
+                    let site = facts.expansions.len();
+                    facts.collect_macro(definition, *scope_id, &self.asm.asm_out.symbols, site);
+                    facts.expansions.push(super::facts::Expansion {
+                        call: facts.origin(node),
+                        declaration: facts.origin(definition),
+                        scope_id: *scope_id,
+                    });
+                    site
+                } else {
+                    0
+                };
                 let body = self.block(definition.children())?;
                 self.slots.truncate(base);
                 self.scope = caller;
                 self.active.pop();
-                Op::Call { args, body }
+                Op::Call { args, body, site }
             }
             Break => Op::Break,
             Continue => Op::Continue,

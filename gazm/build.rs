@@ -16,6 +16,26 @@ macro_rules! p {
 
 pub fn main() -> Result<()> {
     use helpentry::*;
+    println!("cargo:rerun-if-env-changed=GAZM_REVISION");
+    if let Ok(rev) = env::var("GAZM_REVISION") {
+        println!("cargo:rustc-env=GAZM_REVISION={rev}");
+    } else if let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            println!(
+                "cargo:rustc-env=GAZM_REVISION={}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            );
+            println!("cargo:rerun-if-changed=../.git/HEAD");
+            if let Ok(head) = std::fs::read_to_string("../.git/HEAD") {
+                if let Some(reference) = head.trim().strip_prefix("ref: ") {
+                    println!("cargo:rerun-if-changed=../.git/{reference}");
+                }
+            }
+        }
+    }
     let out_dir = env::var("OUT_DIR").context("Trying to get OUTDIR var")?;
     println!("cargo:rerun-if-changed=assets/help");
     println!("cargo:rerun-if-changed=assets/examples");

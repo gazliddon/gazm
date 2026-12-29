@@ -23,7 +23,7 @@ pub(crate) fn get_quoted_string(input: TSpan) -> PResult<String> {
     Ok((rest, text.into()))
 }
 
-fn get_file_name(input: TSpan) -> PResult<PathBuf> {
+pub(super) fn get_file_name(input: TSpan) -> PResult<PathBuf> {
     let (rest, matched) =
         alt((TokenKind::QuotedString, TokenKind::SingleQuotedString)).parse(input)?;
     let txt = get_text(matched);
@@ -210,9 +210,15 @@ impl GazmParser {
     }
 
     pub(crate) fn parse_incbin(input: TSpan) -> PResult<NodeId> {
-        let (rest, (sp, (file, extra_args))) =
-            ms(preceded(CommandKind::IncBin, Self::incbin_args))(input)?;
-        let node = from_item_children_tspan(AstNodeKind::IncBin(file), &extra_args, sp);
+        let file = alt((
+            unraveler::map(get_file_name, AstNodeKind::IncBin),
+            unraveler::map(get_label_string, AstNodeKind::BinaryParameter),
+        ));
+        let (rest, (sp, (kind, extra_args))) = ms(preceded(
+            CommandKind::IncBin,
+            tuple((file, many0(preceded(Comma, parse_expr)))),
+        ))(input)?;
+        let node = from_item_children_tspan(kind, &extra_args, sp);
         Ok((rest, node))
     }
 

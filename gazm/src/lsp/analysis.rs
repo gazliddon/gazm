@@ -24,6 +24,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub(crate) struct ProjectAnalysis {
     definitions: HashMap<String, Value>,
+    pub(super) functions: std::collections::BTreeMap<String, (String, Vec<String>)>,
     pub(super) docs: HashMap<String, String>,
     occurrences: HashMap<String, Vec<(PathBuf, grl_sources::Position)>>,
     diagnostics: Vec<(PathBuf, Value)>,
@@ -185,6 +186,47 @@ impl ProjectAnalysis {
             }
         }
 
+        if let Some(ast) = assembler.asm_out.ast.as_ref() {
+            for node in ast.descendants() {
+                let pos = node.value().pos;
+                let name = match &node.value().item {
+                    AstNodeKind::Function(_, params) => {
+                        let Some((name, signature, page)) =
+                            crate::help::function_page(&assembler, node)
+                        else {
+                            continue;
+                        };
+                        let Some(file) = source_file_for(&assembler, pos.src()) else {
+                            continue;
+                        };
+                        let (line, col) = pos.line_col();
+                        result.definitions.insert(name.clone(),json!({
+                            "uri":format!("file://{}",file.display()),
+                            "range":{"start":{"line":line,"character":col},"end":{"line":line,"character":col+name.len()}}
+                        }));
+                        result
+                            .functions
+                            .insert(name.clone(), (signature, params.to_vec()));
+                        result.docs.insert(name.clone(), page);
+                        name
+                    }
+                    AstNodeKind::Invoke(def) => {
+                        let AstNodeKind::Function(name, _) = &node.tree().value(*def).item else {
+                            continue;
+                        };
+                        name.clone()
+                    }
+                    _ => continue,
+                };
+                if let Some(file) = source_file_for(&assembler, pos.src()) {
+                    result
+                        .occurrences
+                        .entry(name)
+                        .or_default()
+                        .push((file, pos));
+                }
+            }
+        }
         (result, Some(assembler))
     }
 

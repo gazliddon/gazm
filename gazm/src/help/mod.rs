@@ -62,6 +62,47 @@ pub(crate) fn opcode_help(cpu: CpuKind, name: &str) -> Option<String> {
     Some(md)
 }
 
+/// Read contiguous Gazm doc comments from the original source. The parser
+/// skips comments, so this also works without adding nodes to the hot path.
+pub(crate) fn definition_doc(
+    asm: &crate::assembler::Assembler,
+    pos: &grl_sources::Position,
+) -> Option<String> {
+    let grl_sources::AsmSource::FileId(id) = pos.src() else {
+        return None;
+    };
+    let file = asm.sources().get_source_file_from_id(id).ok()?;
+    let mut lines = Vec::new();
+    for i in (0..pos.line()).rev() {
+        let Some(text) = file.get_line(i)?.trim_start().strip_prefix(";;;") else {
+            break;
+        };
+        lines.push(text.trim());
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(lines.join("\n"))
+}
+
+/// The CLI and editor share the signature and the same source documentation.
+pub(crate) fn function_page(
+    asm: &crate::assembler::Assembler,
+    node: crate::semantic::AstNodeRef<'_>,
+) -> Option<(String, String, String)> {
+    let crate::frontend::AstNodeKind::Function(name, params) = &node.value().item else {
+        return None;
+    };
+    let signature = format!("fn {name}({})", params.join(", "));
+    let docs = definition_doc(asm, &node.value().pos).unwrap_or_default();
+    Some((
+        name.clone(),
+        signature.clone(),
+        format!("## `{signature}`\n\n{docs}"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,28 +154,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Read contiguous Gazm doc comments from the original source. The parser
-/// skips comments, so this also works without adding nodes to the hot path.
-pub(crate) fn definition_doc(
-    asm: &crate::assembler::Assembler,
-    pos: &grl_sources::Position,
-) -> Option<String> {
-    let grl_sources::AsmSource::FileId(id) = pos.src() else {
-        return None;
-    };
-    let file = asm.sources().get_source_file_from_id(id).ok()?;
-    let mut lines = Vec::new();
-    for i in (0..pos.line()).rev() {
-        let Some(text) = file.get_line(i)?.trim_start().strip_prefix(";;;") else {
-            break;
-        };
-        lines.push(text.trim());
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    lines.reverse();
-    Some(lines.join("\n"))
 }

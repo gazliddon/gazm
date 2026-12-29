@@ -102,7 +102,7 @@ module.exports = grammar({
         ),
 
         incbin: $ => seq(choice(asRegex('incbin'), asRegex('.incbin')),
-            field('file', choice($.string_literal, $.madmac_string)),
+            field('file', choice($.string_literal, $.madmac_string, $._identifier)),
             optional($._incbinargs)
         ),
 
@@ -342,6 +342,7 @@ module.exports = grammar({
 
 
         _line: $ => seq(choice(
+                $.function_definition,
                 $.equate,
                 $.macro,
                 $._macro_label,
@@ -434,14 +435,14 @@ module.exports = grammar({
         call_expression: $ => seq(
             field('function', $._identifier),
             '(',
-            commaSep($._expression),
+            commaSep(choice($._expression, $.string_literal)),
             ')',
         ),
 
         _line_break: $ => /\n|\r\n/,
 
 
-        macro: $ => seq($._identifier, '(', commaSep($._expression), ')'),
+        macro: $ => seq($._identifier, choice($.string_literal, seq('(', commaSep(choice($._expression, $.string_literal)), ')'))),
 
         reg_list_mnemonics: $ => arrayToRegex(['psh', 'exg']),
         _regsets: $ => seq(alias($.regset_mnemonics, $.mnemonic), $.reg_set),
@@ -474,6 +475,7 @@ module.exports = grammar({
         direct_page: $ => seq('>', $._expression),
 
         // equate
+        function_definition: $ => seq('fn', field('name', $._identifier), $.macro_args, '=', $._expression),
         equate: $ => seq($._identifier, optional(':'), asRegex('equ'), $._expression),
 
         // MadMac `NAME REGEQU rN` — equate a name to a JRISC register.

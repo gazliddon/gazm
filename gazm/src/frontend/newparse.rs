@@ -309,6 +309,14 @@ impl GazmParser {
             return Ok((rest, Self::assign_label(node, input, None)?));
         }
 
+        // Keep fn: and fn equ ... valid as ordinary symbol definitions.
+        if input
+            .first()
+            .is_some_and(|t| t.extra.get_text().eq_ignore_ascii_case("fn"))
+            && matches!(input.at(2).map(|t| t.kind), Some(OpenBracket))
+        {
+            return Self::parse_function(input);
+        }
         let (rest, x) = get_identifier(input)?;
 
         match x {
@@ -346,6 +354,14 @@ impl GazmParser {
         };
 
         match rest_after_label.first().map(|token| token.kind) {
+            Some(QuotedString | SingleQuotedString) => {
+                let (_, name) = get_label_string(input)?;
+                let (tail, arg) = Self::macro_argument(rest_after_label)?;
+                Ok((
+                    tail,
+                    from_item_children_tspan(AstNodeKind::MacroCall(name), &[arg], input),
+                ))
+            }
             Some(OpenBracket) => Self::parse_macro_call(input),
             _ if keyword("equ")(rest_after_label).is_ok() => Self::parse_equate(input),
             _ if keyword("regequ")(rest_after_label).is_ok() => {

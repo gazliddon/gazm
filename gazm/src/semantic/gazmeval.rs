@@ -93,6 +93,7 @@ fn eval_internal(
     symbols: &SymbolTreeReader,
     struct_sizes: &std::collections::HashMap<u64, usize>,
     n: AstNodeRef,
+    params: &[Value],
 ) -> Result<Value, EvalError> {
     use AstNodeKind::*;
 
@@ -106,7 +107,22 @@ fn eval_internal(
     };
 
     let rez = match i {
-        PostFixExpr => eval_postfix(symbols, struct_sizes, n)?,
+        Parameter(index) => *params
+            .get(*index)
+            .ok_or_else(|| EvalError::new(EvalErrorEnum::UnableToEvaluate, n))?,
+        Invoke(def) => {
+            let body = n
+                .tree()
+                .get(*def)
+                .and_then(|d| d.first_child())
+                .ok_or_else(|| EvalError::new(EvalErrorEnum::UnableToEvaluate, n))?;
+            let mut values = SmallVec::<[Value; 4]>::new();
+            for arg in n.children() {
+                values.push(eval_internal(symbols, struct_sizes, arg, params)?);
+            }
+            eval_internal(symbols, struct_sizes, body, &values)?
+        }
+        PostFixExpr => eval_postfix(symbols, struct_sizes, n, params)?,
 
         Label(LabelDefinition::Scoped(id)) => symbols
             .get_symbol_info_from_id(*id)
@@ -124,7 +140,7 @@ fn eval_internal(
             let mut c = n.children();
             let ops = c.next().unwrap();
             let num = c.next().unwrap();
-            let r = eval_internal(symbols, struct_sizes, num)?;
+            let r = eval_internal(symbols, struct_sizes, num, params)?;
 
             match (&ops.value().item, r) {
                 (Sub, Value::Int(num)) => Value::Int(-num),
@@ -174,7 +190,7 @@ fn eval_internal(
                 })?;
                 let mut values = SmallVec::<[Value; 2]>::new();
                 for arg in args {
-                    values.push(eval_internal(symbols, struct_sizes, arg)?);
+                    values.push(eval_internal(symbols, struct_sizes, arg, params)?);
                 }
                 function
                     .apply(&values)
@@ -195,6 +211,7 @@ fn eval_postfix(
     symbols: &SymbolTreeReader,
     struct_sizes: &std::collections::HashMap<u64, usize>,
     n: AstNodeRef,
+    params: &[Value],
 ) -> Result<Value, EvalError> {
     // Three live values cover Stargate and the table benchmark. SmallVec
     // spills for deeper expressions, so this is not a language limit.
@@ -202,7 +219,7 @@ fn eval_postfix(
     let mut terms = n.children();
     while let Some(term) = terms.next() {
         let Some((_, op)) = term.value().item.binary_operator() else {
-            stack.push(eval_internal(symbols, struct_sizes, term)?);
+            stack.push(eval_internal(symbols, struct_sizes, term, params)?);
             continue;
         };
         let underflow = || EvalError::new(EvalErrorEnum::CantPopTop, term);
@@ -221,7 +238,7 @@ fn eval_postfix(
                 // Preserve the priority of e.g. an unresolved forward reference.
                 for remaining in terms {
                     if !remaining.value().item.is_op() {
-                        eval_internal(symbols, struct_sizes, remaining)?;
+                        eval_internal(symbols, struct_sizes, remaining, params)?;
                     }
                 }
                 return Err(EvalError::new(error, term));
@@ -239,7 +256,7 @@ pub fn eval(
     n: AstNodeRef,
 ) -> Result<i64, EvalError> {
     let evaluate = || {
-        let ret = eval_internal(symbols, struct_sizes, n)?;
+        let ret = eval_internal(symbols, struct_sizes, n, &[])?;
         match ret {
             Value::Int(n) => Ok(n),
             Value::Float(_) => Err(EvalError::new(EvalErrorEnum::FloatResult, n)),

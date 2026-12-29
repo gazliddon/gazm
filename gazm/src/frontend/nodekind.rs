@@ -203,6 +203,11 @@ pub enum AstNodeKind {
         index: u32,
         folded: u32,
     },
+    Function(String, ThinVec<String>),
+    PathArgument(PathBuf),
+    FileSize(PathBuf),
+    FileSizeParameter(String),
+    BinaryParameter(String),
     // Keep non-parser variants last. Bincode uses ordinal tags and
     // serde omits skipped variants when decoding.
     #[serde(skip)]
@@ -211,6 +216,12 @@ pub enum AstNodeKind {
         macro_id: AstNodeId,
         params_vec_of_id: ThinVec<SymbolScopeId>,
     },
+    #[serde(skip)]
+    SharedOp(AstNodeId),
+    #[serde(skip)]
+    Invoke(AstNodeId),
+    #[serde(skip)]
+    Parameter(usize),
     #[serde(skip)]
     SetPc(usize),
     #[serde(skip)]

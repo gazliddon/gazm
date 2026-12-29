@@ -39,19 +39,6 @@ struct AnalysisJob {
     target_index: usize,
 }
 
-fn format_cpu(cpu: crate::cpukind::CpuKind) -> &'static str {
-    use crate::cpukind::CpuKind::*;
-    match cpu {
-        Cpu6800 => "6800",
-        Cpu6809 => "6809",
-        Cpu6502 => "6502",
-        Cpu65c02 => "65c02",
-        CpuZ80 => "z80",
-        Cpu68000 => "68000",
-        CpuJagrisc => "jrisc",
-    }
-}
-
 fn target_for_document(uri: &str, opts: &[Opts], file_targets: &HashMap<PathBuf, usize>) -> usize {
     let path = uri_to_path(uri);
     let canonical = path.canonicalize().unwrap_or(path);
@@ -82,7 +69,7 @@ fn publish_target(writer: &mut impl Write, uri: &str, opts: &Opts) -> Result<(),
         "params": {
             "uri": uri,
             "target": opts.target_name,
-            "cpu": format_cpu(opts.cpu)
+            "cpu": opts.cpu.name()
         }
     });
     write_message(writer, &notification).map_err(|e| e.to_string())
@@ -238,6 +225,8 @@ fn run_server(
                         "capabilities": {
                             "textDocumentSync": 1,
                             "hoverProvider": true,
+                            "completionProvider":{"resolveProvider":false},
+                            "signatureHelpProvider":{"triggerCharacters":["(",","]},
                             "documentSymbolProvider": true,
                             "definitionProvider": true,
                             "referencesProvider": true,
@@ -255,7 +244,7 @@ fn run_server(
                         "serverInfo": {
                             "name": "gazm",
                             "version": env!("CARGO_PKG_VERSION"),
-                            "cpu": format_cpu(fallback_opts.cpu)
+                            "cpu": fallback_opts.cpu.name()
                         }
                     }),
                 )),
@@ -377,6 +366,27 @@ fn run_server(
                         })
                         .unwrap_or_default();
                     Some(success(id, Value::Array(result)))
+                }
+                "textDocument/completion" => {
+                    let a = analysis.read().unwrap_or_else(|e| e.into_inner());
+                    let entries = a
+                        .functions
+                        .iter()
+                        .map(|(name, (signature, _))| {
+                            json!({
+                                "label":name,"kind":3,"detail":signature,
+                                "documentation":{"kind":"markdown","value":a.docs.get(name)}
+                            })
+                        })
+                        .collect();
+                    Some(success(id, Value::Array(entries)))
+                }
+                "textDocument/signatureHelp" => {
+                    let a = analysis.read().unwrap_or_else(|e| e.into_inner());
+                    Some(success(
+                        id,
+                        signature_help(&message, &documents, &a).unwrap_or(Value::Null),
+                    ))
                 }
                 "textDocument/hover" => {
                     let analysis_guard = analysis.read().unwrap_or_else(|e| e.into_inner());
@@ -665,6 +675,42 @@ fn opcode_hover(source: &str, column: usize, opts: &Opts) -> Option<String> {
     crate::help::opcode_help(opts.cpu, token.extra.get_text())
 }
 
+fn signature_help(
+    message: &Value,
+    documents: &HashMap<String, String>,
+    analysis: &ProjectAnalysis,
+) -> Option<Value> {
+    let text = documents.get(&document_uri(message)?)?;
+    let pos = &message["params"]["position"];
+    let source = text.lines().nth(pos["line"].as_u64()? as usize)?;
+    let prefix = source.get(..pos["character"].as_u64()? as usize)?;
+    let mut depth = 0;
+    let mut active = 0;
+    // Only commas belonging to the innermost open call advance its parameter.
+    for (index, ch) in prefix.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            ',' if depth == 0 => active += 1,
+            '(' => {
+                let before = prefix[..index].trim_end();
+                let name = word_at(before, before.len())?;
+                let (label, params) = analysis.functions.get(name)?;
+                let parameters = params
+                    .iter()
+                    .map(|p| json!({"label":p}))
+                    .collect::<Vec<_>>();
+                return Some(
+                    json!({"signatures":[{"label":label,"parameters":parameters}],
+                    "activeSignature":0,"activeParameter":active}),
+                );
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn hover_result(
     message: &Value,
     documents: &HashMap<String, String>,
@@ -705,6 +751,9 @@ fn hover_result(
     let Some(word) = word else {
         return Value::Null;
     };
+    if analysis.functions.contains_key(word) {
+        return json!({"contents":{"kind":"markdown","value":analysis.docs.get(word)}});
+    }
     let mut value = format!("`{word}` — Gazm label");
     if let Some(doc) = analysis.docs.get(word) {
         value.push_str("\n\n");
@@ -1053,6 +1102,39 @@ mod tests {
         assert_eq!(message["id"], 1);
     }
 
+    #[test]
+    fn expression_function_editor_help() {
+        let dir = std::env::temp_dir().join(format!("fn-help-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("main.gazm");
+        std::fs::write(&path, "").unwrap();
+        let uri = format!("file://{}", path.display());
+        let opts = Opts {
+            project_file: path,
+            assemble_dir: Some(dir.clone()),
+            ..Opts::default()
+        };
+        let docs = HashMap::from([(
+            uri.clone(),
+            ";;; Add two values.\nfn sum(lhs, rhs) = lhs + rhs\n    lda #sum(1,2)\n".to_string(),
+        )]);
+        let (a, _) = ProjectAnalysis::build(&docs, &opts, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut request =
+            json!({"params":{"textDocument":{"uri":uri},"position":{"line":2,"character":10}}});
+        let hover = hover_result(&request, &docs, &a, &opts);
+        assert!(
+            hover.to_string().contains("Add two values."),
+            "{hover} {a:?}"
+        );
+        assert_eq!(a.definition("sum").unwrap()["range"]["start"]["line"], 1);
+        request["params"]["position"]["character"] = json!(15);
+        assert_eq!(
+            signature_help(&request, &docs, &a).unwrap()["activeParameter"],
+            1
+        );
+    }
     #[test]
     fn publishes_diagnostics_for_open_document() {
         let messages = [

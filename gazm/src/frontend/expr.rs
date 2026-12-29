@@ -28,6 +28,16 @@ impl GazmParser {
 
     pub fn parse_term(input: TSpan) -> PResult<NodeId> {
         match input.first().map(|token| token.kind) {
+            Some(Tilde) => {
+                let (rest, (sp, (_, value))) = ms(pair(Tilde, Self::parse_non_unary_term))(input)?;
+                // Use the existing integer XOR operator for a bitwise complement.
+                let mask = from_item_tspan(AstNodeKind::Num(-1, super::ParsedFrom::Expression), sp);
+                let xor = from_item_tspan(AstNodeKind::BitXor, sp);
+                Ok((
+                    rest,
+                    from_item_children_tspan(AstNodeKind::PostFixExpr, &[value, mask, xor], sp),
+                ))
+            }
             Some(Minus | GreaterThan) => Self::parse_unary_term(input),
             _ => Self::parse_non_unary_term(input),
         }
@@ -53,9 +63,17 @@ impl GazmParser {
     fn parse_call(input: TSpan) -> PResult<NodeId> {
         let (rest, sp) = TokenKind::Identifier.parse(input)?;
 
-        let (rest, (csp, args)) = ms(parse_bracketed(Self::parse_expr_list0))(rest)?;
+        if super::get_str(&sp).eq_ignore_ascii_case("filesize") {
+            let file = alt((
+                unraveler::map(super::commands::get_file_name, AstNodeKind::FileSize),
+                unraveler::map(super::get_label_string, AstNodeKind::FileSizeParameter),
+            ));
+            let (rest, (span, kind)) = ms(parse_bracketed(file))(rest)?;
+            return Ok((rest, from_item_tspan(kind, span)));
+        }
+        let (rest, args) = parse_bracketed(Self::parse_expr_list0)(rest)?;
         let name = super::get_text(sp);
-        let node = from_item_children_tspan(AstNodeKind::Call(name), &args, csp);
+        let node = from_item_children_tspan(AstNodeKind::Call(name), &args, sp);
         Ok((rest, node))
     }
 

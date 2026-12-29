@@ -1,0 +1,45 @@
+==================
+Expression functions and binary inputs
+==================
+fn spr_row(sprite, row) = sprite + row * 3
+sta spr_row(base, 15)
+fdb filesize("data.bin")
+incbin filename,0,filesize(filename) & ~3
+gpu_program "llama.bin"
+
+---
+
+(source_file
+  (function_definition
+    (label)
+    (macro_args
+      (label)
+      (label))
+    (binary_expression
+      (label)
+      (binary_expression
+        (label)
+        (dec_num))))
+  (opcode
+    (mnemonic)
+    (operand
+      (call_expression
+        (label)
+        (label)
+        (dec_num))))
+  (fdb
+    (call_expression
+      (label)
+      (string_literal)))
+  (incbin
+    (label)
+    (dec_num)
+    (binary_expression
+      (call_expression
+        (label)
+        (label))
+      (unary_expression
+        (dec_num))))
+  (macro
+    (label)
+    (string_literal)))

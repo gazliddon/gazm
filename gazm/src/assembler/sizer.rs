@@ -709,7 +709,7 @@ impl<'a> Sizer<'a> {
             // recorded in the plan so the compiler processes them in order
             // and the source map is unchanged.
             WriteBin(..) | IncBinRef(..) | Assignment(..) | Comment(..) | StructDef(..)
-            | MacroDef(..) | MacroCall(..) | Import | Exec => {
+            | Function(..) | MacroDef(..) | MacroCall(..) | Import | Exec => {
                 self.emit(id);
             }
 
@@ -827,6 +827,7 @@ pub(crate) fn sizer_emits(kind: &AstNodeKindDiscriminants) -> bool {
             | Assignment
             | Comment
             | StructDef
+            | Function
             | MacroDef
             | MacroCall
             | Import

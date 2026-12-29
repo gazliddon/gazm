@@ -2,18 +2,8 @@ use super::*;
 use crate::{cpukind::CpuKind, help};
 use std::collections::BTreeMap;
 
-pub fn run(args: &ArgMatches) -> Result<bool> {
-    let cpu = match args.get_one::<String>("cpu").map(String::as_str) {
-        Some("6800") => CpuKind::Cpu6800,
-        Some(_) => CpuKind::Cpu6809,
-        None if Path::new("gazm.toml").exists() || args.contains_id("target") => project(args)?.cpu,
-        None => CpuKind::Cpu6809,
-    };
-    let family = match cpu {
-        CpuKind::Cpu6809 => "6809".to_owned(),
-        CpuKind::Cpu6800 => "6800".to_owned(),
-        _ => format!("{cpu:?}"),
-    };
+pub(super) fn catalogue(cpu: CpuKind) -> BTreeMap<String, String> {
+    let family = cpu.name();
     let mut pages = BTreeMap::new();
     for &(id, code) in help::ERRORS {
         pages.insert(id.to_owned(), code.help().to_owned());
@@ -39,6 +29,48 @@ pub fn run(args: &ArgMatches) -> Result<bool> {
             include_str!("../../../assets/guides/indexed.md").into(),
         );
     }
+    if !matches!(cpu, CpuKind::Cpu6809 | CpuKind::Cpu6800) {
+        pages.remove("testing");
+        let addressing=match cpu {
+            CpuKind::Cpu6502=>"Use # for immediate values. Use < for zero page or > for absolute addressing. See `gazm explain functions` for a complete example.",
+            CpuKind::Cpu68000=>"With MADMAC compatibility enabled, dc.l emits big-endian longwords. See `gazm explain filesize` for a packing example.",
+            CpuKind::CpuJagrisc=>"Select CpuJagrisc and use register names r0 through r31. See `gazm explain depends-on` for a mixed-CPU project.",
+            CpuKind::CpuZ80=>"Use LD for transfers and parentheses for indirect operands.",
+            _=>"Check backend availability before building."
+        };
+        pages.insert("syntax".into(),format!("## Gazm source for {family}\n\n{addressing}\n\nDetailed opcode pages are unavailable for this CPU."));
+    }
+    for (id, body) in [
+        (
+            "functions",
+            include_str!("../../../assets/guides/functions.md"),
+        ),
+        (
+            "filesize",
+            include_str!("../../../assets/guides/filesize.md"),
+        ),
+        (
+            "depends-on",
+            include_str!("../../../assets/guides/depends-on.md"),
+        ),
+    ] {
+        pages.insert(id.into(), body.into());
+    }
+    pages
+}
+
+pub fn run(args: &ArgMatches) -> Result<bool> {
+    let cpu = match args.get_one::<String>("cpu") {
+        Some(name) => CpuKind::ALL
+            .into_iter()
+            .find(|c| c.name() == name)
+            .context("Unknown CPU")?,
+        None if Path::new("gazm.toml").exists() || args.contains_id("target") => project(args)?.cpu,
+        None => CpuKind::Cpu6809,
+    };
+    let family = cpu.name();
+    let mut pages = catalogue(cpu);
+    let mut signatures = BTreeMap::new();
     if Path::new("gazm.toml").exists() {
         for path in glob::glob("docs/*.md")? {
             let path = path?;
@@ -60,6 +92,18 @@ pub fn run(args: &ArgMatches) -> Result<bool> {
     {
         // A broken project must not hide the built-in diagnostic guides.
         if let Ok(asm) = project(args).and_then(super::suite::assemble) {
+            if let Some(ast) = asm.asm_out.ast.as_ref() {
+                for (name, signature, page) in ast
+                    .descendants()
+                    .filter_map(|n| help::function_page(&asm, n))
+                {
+                    let key = name.to_ascii_lowercase();
+                    pages.entry(key.clone()).or_insert_with(|| {
+                        signatures.insert(key, signature);
+                        page
+                    });
+                }
+            }
             if let Some(lookup) = &asm.asm_out.lookup {
                 for (name, pos) in lookup.definitions() {
                     let doc = help::definition_doc(&asm, &pos);
@@ -97,7 +141,7 @@ pub fn run(args: &ArgMatches) -> Result<bool> {
         if json {
             println!(
                 "{}",
-                json!({"ok":true,"cpu":family,"topic":id,"markdown":page})
+                json!({"ok":true,"cpu":family,"topic":id,"markdown":page,"signature":signatures.get(&id)})
             );
         } else {
             println!("{}", page.trim());

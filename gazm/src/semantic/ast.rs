@@ -1,4 +1,5 @@
 #![forbid(unused_imports)]
+mod functions;
 use grl_eval::GetPriority;
 use grl_sources::Position;
 use std::collections::{HashMap, VecDeque};
@@ -107,7 +108,7 @@ impl Ast {
     // contiguous file contents in insertion order. Tree links retain source order.
     fn resolve_includes(
         &mut self,
-        ctx: &Assembler,
+        ctx: &mut Assembler,
         mut pending: VecDeque<AstNodeId>,
     ) -> GResult<()> {
         while let Some(id) = pending.pop_front() {
@@ -145,6 +146,11 @@ impl Ast {
 
             let root = self.tree.attach_file(&tokens.tree);
             pending.extend(tokens.includes.iter().map(|id| id.in_instance(root)));
+            if let Some(facts) = &mut ctx.asm_out.source_facts {
+                if let Some(site) = self.tree.get(id) {
+                    facts.attach(root, site);
+                }
+            }
             self.replace_node(id, root);
         }
         Ok(())
@@ -247,6 +253,7 @@ impl<T> AsMut<AstTree<T>> for Ast<T> {
 /// scopes are created, but must be excluded from top-level symbol processing.
 #[derive(Default)]
 struct Definitions {
+    functions: Vec<(AstNodeId, Option<AstNodeId>)>,
     scopes: Vec<AstNodeId>,
     macros: Vec<AstNodeId>,
     has_locals: bool,
@@ -347,7 +354,8 @@ impl<'a> AstCtx<'a> {
                 &tokens.tree,
                 ctx.token_store.project_nodes,
             ));
-            tree.resolve_includes(ctx, tokens.includes.iter().copied().collect())?;
+            let pending = tokens.includes.iter().copied().collect();
+            tree.resolve_includes(ctx, pending)?;
             Ok::<_, GazmErrorKind>(tree)
         })?;
         Self::process_tree(tree, ctx)
@@ -375,6 +383,9 @@ impl<'a> AstCtx<'a> {
         status("Semantic analysis", |_| {
             let defs = crate::messages::phase("collect_definitions", || self.collect_definitions());
             crate::messages::phase("create_scopes", || self.create_scopes(&defs.scopes))?;
+            if !defs.functions.is_empty() {
+                self.bind_functions(&defs.functions)?;
+            }
             // Estimate the slots needed for resolved symbols and macro calls.
             // Local renaming reuses the same slots during scoping.
             self.ast_tree.tree.reserve_replacements(
@@ -501,6 +512,15 @@ impl<'a> AstCtx<'a> {
                     }
                 }
                 AstNodeKind::Scope(_) => defs.scopes.push(node.id()),
+                AstNodeKind::Function(..) | AstNodeKind::FileSize(_) => defs
+                    .functions
+                    .push((node.id(), defs.scopes.last().copied())),
+                AstNodeKind::Call(name)
+                    if name != "sizeof" && gazm_ir::Builtin::lookup(name).is_none() =>
+                {
+                    defs.functions
+                        .push((node.id(), defs.scopes.last().copied()))
+                }
                 AstNodeKind::MacroDef(..) => {
                     defs.macros.push(node.id());
                     // Still collect scopes, docs and locals inside macro bodies.
@@ -557,12 +577,18 @@ impl<'a> AstCtx<'a> {
 
             // Detach all of the MacroDef nodes
             for &id in detached {
+                if let Some(facts) = &mut self.ctx.asm_out.source_facts {
+                    if let Some(node) = self.ast_tree.tree.get(id) {
+                        facts.inherit(id, node);
+                    }
+                }
                 self.get_tree_mut().detach(id);
             }
 
             struct MacroInfo {
                 id: AstNodeId,
                 params: ThinVec<String>,
+                has_paths: bool,
                 loop_indexes: ThinVec<String>,
             }
 
@@ -585,6 +611,12 @@ impl<'a> AstCtx<'a> {
                 mdefs.insert(
                     name.clone(),
                     MacroInfo {
+                        has_paths: body.descendants().any(|node| {
+                            matches!(
+                                node.value().item,
+                                AstNodeKind::BinaryParameter(_) | AstNodeKind::FileSizeParameter(_)
+                            )
+                        }),
                         id,
                         params: params.clone(),
                         loop_indexes,
@@ -638,8 +670,22 @@ impl<'a> AstCtx<'a> {
             // Create new nodes to replace the current macro call nodes
             for (definition, scope_id, caller_node_id, pos) in mcalls {
                 let caller_scope = ScopeTracker::new(scope_id);
-                let params_vec_of_id: Result<ThinVec<_>, _> = definition
-                    .params
+                let specialized;
+                let (macro_id, params) = if definition.has_paths
+                    || self
+                        .get_tree()
+                        .get(caller_node_id)
+                        .unwrap()
+                        .children()
+                        .any(|n| matches!(n.value().item, AstNodeKind::PathArgument(_)))
+                {
+                    specialized =
+                        self.specialize_paths(definition.id, caller_node_id, &definition.params)?;
+                    (specialized.0, specialized.1.as_slice())
+                } else {
+                    (definition.id, definition.params.as_slice())
+                };
+                let params_vec_of_id: Result<ThinVec<_>, _> = params
                     .iter()
                     .map(|p| self.create_symbol(p, caller_node_id, &caller_scope))
                     .collect();
@@ -653,7 +699,7 @@ impl<'a> AstCtx<'a> {
                 }
 
                 let item = MacroCallProcessed {
-                    macro_id: definition.id,
+                    macro_id,
                     scope_id,
                     params_vec_of_id: params_vec_of_id?,
                 };

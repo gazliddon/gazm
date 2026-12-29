@@ -2,6 +2,7 @@ mod case;
 mod cpu;
 mod explain;
 mod machine;
+pub mod manual;
 mod suite;
 
 use super::TomlConfig;
@@ -36,7 +37,7 @@ pub fn explain_command() -> Command {
             .arg(
                 Arg::new("cpu")
                     .long("cpu")
-                    .value_parser(["6809", "6800"])
+                    .value_parser(crate::cpukind::CpuKind::ALL.map(crate::cpukind::CpuKind::name))
                     .conflicts_with("target"),
             ),
     )
