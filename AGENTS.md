@@ -16,6 +16,10 @@ This repository is a Rust workspace for **Gazm**, a Motorola 6800/6809 assembly 
 
 Read `README.md` for user-facing usage and `docs/ARCHITECTURE.md` for the data flow.
 
+For work on user-defined expression functions or manual generation, see [expression functions, the tested 6502 fixture and manual exports](docs/EXPRESSION_FUNCTIONS_AND_MANUAL.md).
+
+For mixed-CPU builds, see the [T2K packing example for filesize() and target dependencies](docs/T2K_BUILD_DEPENDENCIES.md).
+
 ## Safe workflow for agents
 
 1. Inspect `git status --short` before editing. Existing changes belong to the user; do not reset, discard, or reformat them.
