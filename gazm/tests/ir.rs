@@ -52,6 +52,15 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
             .iter()
             .map(|b| (b.addr, b.len, b.file_id, b.line))
             .collect::<Vec<_>>();
+        if name == "relocate" {
+            let source = &target.source_map;
+            let logical = source.location_at(0x2000).unwrap();
+            let physical = source.location_at_physical(0x1001).unwrap();
+            assert_eq!(
+                (logical.file_id, logical.line),
+                (physical.file_id, physical.line)
+            );
+        }
         let metadata = (symbols, boundaries, target.source_map.exec_addr());
         if let Some(expected) = previous.replace(metadata.clone()) {
             assert_eq!(metadata, expected);
@@ -229,6 +238,12 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
             "while 1 { continue }",
             "while exceeded 65536 iterations",
         ),
+        (
+            "Cpu6809",
+            "section tiny, start=$1000, size=1\n    fcb 1,2",
+            "SectionOverflow",
+        ),
+        ("Cpu6809", "put $10000\n    fcb 1", "physical: $10000"),
         ("Cpu6809", "break", "outside a loop"),
     ] {
         fs::write(
@@ -260,4 +275,26 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
         assert!(!dir.join("out.bin").exists());
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn relocated_writes_are_checked_before_overwrite_and_section_resume_resets_put() {
+    verify(
+        "Cpu6809",
+        "relocate",
+        r#"
+    section home, start=$1000, size=3
+    section remote, start=$2000
+    put $1001
+    nop
+    fcb $33
+    org $2100
+    put $1002
+    fcb $44
+    section home
+    fcb $11
+    org $1003
+"#,
+        &[0x11, 0x12, 0x44],
+    );
 }

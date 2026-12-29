@@ -12,6 +12,12 @@ use crate::{
 use gazm_ir::{Context, Layout, Op, Value};
 use grl_sources::ItemType;
 
+pub(super) fn put_offset(ctx: &Context<'_>, arg: Value) -> Result<isize, String> {
+    let dest = ctx.resolve(arg).map_err(|e| format!("IR put: {e:?}"))?;
+    let addr = usize::try_from(dest).map_err(|_| "invalid put address")?;
+    isize::try_from(addr as i128 - ctx.pc as i128).map_err(|_| "put offset overflow".to_string())
+}
+
 fn action(
     asm: &mut Assembler,
     node: AstNodeRef,
@@ -24,9 +30,8 @@ fn action(
     match action {
         Action::Exec(arg) => asm.asm_out.exec_addr = Some(address(*arg)?),
         Action::Put(arg) => {
-            let dest = address(*arg)?;
             asm.get_binary_mut()
-                .set_write_offset(dest as isize - ctx.pc as isize);
+                .set_write_offset(put_offset(ctx, *arg)?);
         }
         Action::Write(path, start, count) => {
             let start = address(*start)?;

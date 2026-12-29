@@ -442,55 +442,5 @@ pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Lowered, String> {
     })
 }
 
-pub(super) fn verify(
-    layout: &gazm_ir::Layout<AstNodeId, Target>,
-    asm: &Assembler,
-    tree: &Ast,
-    plan: &AssemblyPlan,
-) -> Result<(), String> {
-    use AstNodeKind::*;
-    let mut mismatch = None;
-    let mut expected = plan.iter().filter_map(|(entry, fixup)| {
-        let kind = fixup.unwrap_or(&tree.tree.get(entry.node_id)?.value().item);
-        matches!(
-            kind,
-            TargetSpecific(_) | LiteralBytes(_) | EmitBytes(_) | EmitWords(_) | EmitString(_)
-        )
-        .then_some((entry.node_id, entry.pc))
-    });
-    let binary = asm.get_binary();
-    layout
-        .emit(|id, pc, bytes| {
-            let previous = expected.next();
-            if previous != Some((id, pc)) {
-                mismatch = Some(format!(
-                    "expected {previous:?}, IR selected {id:?} at ${pc:04X}"
-                ));
-                return Err(Error::SizeMismatch);
-            }
-            if let Some((offset, byte)) = bytes
-                .iter()
-                .enumerate()
-                .find(|(i, b)| binary.data.get(pc + i) != Some(*b))
-            {
-                let addr = pc + offset;
-                mismatch = Some(format!(
-                    "at ${addr:04X} IR emitted ${byte:02X}, original byte {:?}",
-                    binary.data.get(addr)
-                ));
-                return Err(Error::SizeMismatch);
-            }
-            Ok(())
-        })
-        .map_err(|e| {
-            format!(
-                "IR verification at {:?}: {}",
-                tree.tree.get(e.source).map(|n| n.value().pos),
-                mismatch.unwrap_or_else(|| format!("{:?}", e.error))
-            )
-        })?;
-    if expected.next().is_some() || layout.end_pc() != binary.get_write_address() {
-        return Err("IR and legacy layout have different lengths".into());
-    }
-    Ok(())
-}
+mod verify;
+pub(super) use verify::verify;

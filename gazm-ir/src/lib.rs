@@ -275,6 +275,19 @@ struct Section {
     end: usize,
     limit: Option<usize>,
 }
+impl Section {
+    fn advance_to(&mut self, id: u32, pc: usize) -> Result<(), Error> {
+        if self
+            .limit
+            .is_some_and(|n| pc.saturating_sub(self.start) > n)
+        {
+            return Err(Error::SectionOverflow(id));
+        }
+        self.end = pc;
+        Ok(())
+    }
+}
+
 pub struct Layout<'a, S, I> {
     frames: Vec<Frame<'a>>,
     replacements: Vec<I>,
@@ -392,6 +405,12 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                         usize::try_from(ctx.resolve(v).map_err(fail)?)
                             .map_err(|_| fail(Error::Overflow))
                     };
+                    // A section switch saves even a PC changed by a bare origin.
+                    if let Some(previous) = self.section {
+                        if let Some(section) = self.counters.get_mut(&previous) {
+                            section.advance_to(previous, pc).map_err(fail)?;
+                        }
+                    }
                     if let Some(v) = start {
                         let start = address(*v)?;
                         self.counters.insert(
@@ -403,16 +422,22 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                             },
                         );
                     }
+                    // First use of an implicit section inherits the current
+                    // address and put offset. Resuming one resets the offset.
+                    if !self.counters.contains_key(id) {
+                        self.counters.insert(
+                            *id,
+                            Section {
+                                start: pc,
+                                end: pc,
+                                limit: None,
+                            },
+                        );
+                        self.section = Some(*id);
+                        continue;
+                    }
                     self.section = Some(*id);
-                    self.end = self
-                        .counters
-                        .entry(*id)
-                        .or_insert(Section {
-                            start: pc,
-                            end: pc,
-                            limit: None,
-                        })
-                        .end;
+                    self.end = self.counters[id].end;
                     self.visits.push(Visit {
                         frame,
                         replacement,
@@ -525,15 +550,9 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 }
             };
             self.end = pc.checked_add(size).ok_or_else(|| fail(Error::Overflow))?;
-            if let Some(id) = self.section {
+            if let Some(id) = self.section.filter(|_| size != 0) {
                 if let Some(section) = self.counters.get_mut(&id) {
-                    section.end = self.end;
-                    if section
-                        .limit
-                        .is_some_and(|n| self.end.saturating_sub(section.start) > n)
-                    {
-                        return Err(fail(Error::SectionOverflow(id)));
-                    }
+                    section.advance_to(id, self.end).map_err(fail)?;
                 }
             }
             self.visits.push(Visit {

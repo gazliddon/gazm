@@ -723,15 +723,13 @@ impl Assembler {
             if self.asm_out.errors.has_errors() {
                 return Err(GazmErrorKind::Diagnostics(self.asm_out.errors.clone()));
             }
+            #[cfg(feature = "ir-verify")]
+            if let (Some(ir), Some(layout)) = (&ir, &ir_layout) {
+                return super::ir::verify(ir, layout, self, &ast_tree, &plan);
+            }
             crate::messages::phase("emission", || {
                 super::compile::compile(self, &ast_tree, &plan)
             })?;
-            #[cfg(feature = "ir-verify")]
-            if let Some(layout) = &ir_layout {
-                crate::messages::phase("ir_verify", || {
-                    super::ir::verify(layout, self, &ast_tree, &plan)
-                })?;
-            }
             Ok::<(), GazmErrorKind>(())
         })?;
 
