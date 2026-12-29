@@ -644,18 +644,35 @@ impl Assembler {
     fn assemble_tokens(&mut self, file: &Path) -> GResult<()> {
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, file)?;
 
+        let standalone =
+            std::env::var_os("GAZM_IR_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        #[cfg(not(feature = "ir-verify"))]
+        if standalone {
+            return Err("GAZM_IR_ONLY requires the ir-verify build feature"
+                .to_string()
+                .into());
+        }
         #[cfg(feature = "ir-verify")]
-        let ir = if matches!(
-            self.opts.cpu,
-            crate::cpukind::CpuKind::CpuZ80 | crate::cpukind::CpuKind::Cpu6809
-        ) && ((cfg!(test) && self.opts.cpu == crate::cpukind::CpuKind::CpuZ80)
-            || std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1")))
-        {
-            Some(crate::messages::phase("ir_lower", || {
-                super::ir::lower(self, &ast_tree)
-            })?)
-        } else {
-            None
+        let ir = {
+            use crate::cpukind::CpuKind::*;
+            let verify =
+                std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1"));
+            if standalone && verify {
+                return Err("choose either GAZM_IR_ONLY or GAZM_VERIFY_IR"
+                    .to_string()
+                    .into());
+            }
+            let supported = matches!(self.opts.cpu, CpuZ80 | Cpu6809 | Cpu6800);
+            if standalone && !supported {
+                return Err(format!("IR-only mode does not support {:?}", self.opts.cpu).into());
+            }
+            if supported && (standalone || verify || (cfg!(test) && self.opts.cpu == CpuZ80)) {
+                Some(crate::messages::phase("ir_lower", || {
+                    super::ir::lower(self, &ast_tree)
+                })?)
+            } else {
+                None
+            }
         };
 
         #[cfg(feature = "ir-verify")]
@@ -663,14 +680,41 @@ impl Assembler {
             .as_ref()
             .map(|program| {
                 crate::messages::phase("ir_layout", || {
-                    program
-                        .layout(1_000_000)
-                        .map_err(|e| format!("IR layout: {e:?}"))
+                    program.module.layout(1_000_000).map_err(|e| {
+                        let message = match e.error {
+                            gazm_ir::Error::OutsideLoop => {
+                                "break or continue outside a loop".to_string()
+                            }
+                            gazm_ir::Error::WhileLimit => {
+                                "while exceeded 65536 iterations".to_string()
+                            }
+                            gazm_ir::Error::Budget => {
+                                "IR layout exceeded its work budget".to_string()
+                            }
+                            other => format!("IR layout: {other:?}"),
+                        };
+                        match ast_tree.tree.get(e.source) {
+                            Some(node) => {
+                                GazmErrorKind::from(self.make_user_error(message, node, true))
+                            }
+                            None => GazmErrorKind::from(message),
+                        }
+                    })
                 })
             })
             .transpose()?;
 
         status("Compiling", |_| {
+            #[cfg(feature = "ir-verify")]
+            if standalone {
+                let (Some(ir), Some(layout)) = (&ir, &ir_layout) else {
+                    return Err(GazmErrorKind::from("IR layout missing".to_string()));
+                };
+                crate::messages::record_plan_entries(layout.visits());
+                return crate::messages::phase("ir_emission", || {
+                    super::ir::emit(self, &ast_tree, ir, layout)
+                });
+            }
             let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;
             crate::messages::record_plan_entries(plan.entries().len());
             // Non-fatal diagnostics raised during sizing (e.g. a failed

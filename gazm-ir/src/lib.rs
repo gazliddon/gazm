@@ -69,6 +69,9 @@ pub enum Error {
     Range(Format, i64),
     Overflow,
     Budget,
+    WhileLimit,
+    OutsideLoop,
+    SectionOverflow(u32),
     Depth,
     InvalidInstruction,
     InvalidExpression,
@@ -111,6 +114,20 @@ pub struct Context<'a> {
     labels: &'a [Option<i64>],
 }
 impl Context<'_> {
+    /// Active loop bindings in lexical order, outermost first.
+    pub fn for_each_index(&self, mut visit: impl FnMut(u32, i64)) {
+        fn walk(frames: &[Frame<'_>], link: Option<usize>, visit: &mut impl FnMut(u32, i64)) {
+            if let Some(i) = link {
+                let frame = &frames[i];
+                walk(frames, frame.parent, visit);
+                if let Bindings::Index(slot, n) = frame.bindings {
+                    visit(slot, n);
+                }
+            }
+        }
+        walk(self.frames, self.frame, &mut visit);
+    }
+
     pub fn resolve(&self, value: Value) -> Result<i64, Error> {
         let n = match value {
             Value::Constant(n) => return Ok(n),
@@ -155,11 +172,33 @@ pub struct Statement<S, I> {
     pub source: S,
     pub op: Op<S, I>,
 }
+pub type Block<S, I> = Box<[Statement<S, I>]>;
 pub enum Op<S, I> {
+    /// Producer-specific directive. The sink receives its context in source order.
+    Action(usize),
+    Marker,
+    If {
+        condition: Value,
+        yes: Block<S, I>,
+        no: Block<S, I>,
+    },
+    While {
+        condition: Value,
+        body: Block<S, I>,
+    },
+    For {
+        start: Value,
+        end: Value,
+        index: Option<u32>,
+        body: Block<S, I>,
+    },
+    Break,
+    Continue,
     Origin(Value),
     Section {
         id: u32,
         start: Option<Value>,
+        limit: Option<Value>,
     },
     Label(Label),
     Define(Label, Value),
@@ -172,12 +211,12 @@ pub enum Op<S, I> {
     },
     Call {
         args: Box<[(u32, Value)]>,
-        body: Box<[Statement<S, I>]>,
+        body: Block<S, I>,
     },
     Repeat {
         count: Value,
         index: Option<u32>,
-        body: Box<[Statement<S, I>]>,
+        body: Block<S, I>,
     },
 }
 
@@ -226,6 +265,16 @@ struct Visit<'a, S, I> {
     pc: usize,
     end: usize,
 }
+enum Flow<S> {
+    Next,
+    Break(S),
+    Continue(S),
+}
+struct Section {
+    start: usize,
+    end: usize,
+    limit: Option<usize>,
+}
 pub struct Layout<'a, S, I> {
     frames: Vec<Frame<'a>>,
     replacements: Vec<I>,
@@ -234,7 +283,7 @@ pub struct Layout<'a, S, I> {
     visits: Vec<Visit<'a, S, I>>,
     end: usize,
     section: Option<u32>,
-    counters: std::collections::HashMap<u32, usize>,
+    counters: std::collections::HashMap<u32, Section>,
 }
 
 impl<S: Copy, I: Instruction> Program<S, I> {
@@ -250,7 +299,15 @@ impl<S: Copy, I: Instruction> Program<S, I> {
             section: None,
             counters: Default::default(),
         };
-        layout.walk(&self.body, &mut budget, 0, None, &mut I::State::default())?;
+        match layout.walk(&self.body, &mut budget, 0, None, &mut I::State::default())? {
+            Flow::Next => {}
+            Flow::Break(source) | Flow::Continue(source) => {
+                return Err(Failure {
+                    source,
+                    error: Error::OutsideLoop,
+                })
+            }
+        }
         Ok(layout)
     }
 }
@@ -263,8 +320,14 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
         depth: usize,
         frame: Option<usize>,
         state: &mut I::State,
-    ) -> Result<(), Failure<S>> {
+    ) -> Result<Flow<S>, Failure<S>> {
         for stmt in body {
+            if depth > 64 {
+                return Err(Failure {
+                    source: stmt.source,
+                    error: Error::Depth,
+                });
+            }
             let fail = |error| Failure {
                 source: stmt.source,
                 error,
@@ -281,20 +344,94 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
             };
             let mut replacement = None;
             let size = match &stmt.op {
-                Op::Section { id, start } => {
-                    if let Some(prev) = self.section.replace(*id) {
-                        self.counters.insert(prev, pc);
-                    }
-                    self.end = match start {
-                        Some(v) => usize::try_from(ctx.resolve(*v).map_err(fail)?)
-                            .map_err(|_| fail(Error::Overflow))?,
-                        None => self.counters.get(id).copied().unwrap_or(pc),
+                Op::Break => return Ok(Flow::Break(stmt.source)),
+                Op::Continue => return Ok(Flow::Continue(stmt.source)),
+                Op::If { condition, yes, no } => {
+                    let selected = if ctx.resolve(*condition).map_err(fail)? != 0 {
+                        yes
+                    } else {
+                        no
                     };
+                    match self.walk(selected, budget, depth + 1, frame, state)? {
+                        Flow::Next => continue,
+                        flow => return Ok(flow),
+                    }
+                }
+                Op::While { condition, body } => {
+                    let mut iterations = 0;
+                    loop {
+                        // Rebuild the context after each body. The PC, labels
+                        // and frame arena may all have changed.
+                        let test = Context {
+                            pc: self.end,
+                            next_pc: self.end,
+                            labels: &self.labels,
+                            frames: &self.frames,
+                            frame,
+                            expressions: self.expressions,
+                        };
+                        if test.resolve(*condition).map_err(fail)? == 0 {
+                            break;
+                        }
+                        if iterations == 65_536 {
+                            return Err(fail(Error::WhileLimit));
+                        }
+                        iterations += 1;
+                        *budget = budget.checked_sub(1).ok_or_else(|| fail(Error::Budget))?;
+                        if matches!(
+                            self.walk(body, budget, depth + 1, frame, state)?,
+                            Flow::Break(_)
+                        ) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Op::Section { id, start, limit } => {
+                    let address = |v| {
+                        usize::try_from(ctx.resolve(v).map_err(fail)?)
+                            .map_err(|_| fail(Error::Overflow))
+                    };
+                    if let Some(v) = start {
+                        let start = address(*v)?;
+                        self.counters.insert(
+                            *id,
+                            Section {
+                                start,
+                                end: start,
+                                limit: limit.map(address).transpose()?,
+                            },
+                        );
+                    }
+                    self.section = Some(*id);
+                    self.end = self
+                        .counters
+                        .entry(*id)
+                        .or_insert(Section {
+                            start: pc,
+                            end: pc,
+                            limit: None,
+                        })
+                        .end;
+                    self.visits.push(Visit {
+                        frame,
+                        replacement,
+                        stmt,
+                        pc: self.end,
+                        end: self.end,
+                    });
                     continue;
                 }
                 Op::Origin(addr) => {
                     self.end = usize::try_from(ctx.resolve(*addr).map_err(fail)?)
                         .map_err(|_| fail(Error::Overflow))?;
+                    self.visits.push(Visit {
+                        frame,
+                        replacement,
+                        stmt,
+                        pc: self.end,
+                        end: self.end,
+                    });
                     continue;
                 }
                 Op::Label(id) | Op::Define(id, _) => {
@@ -309,8 +446,9 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                     if slot.replace(address).is_some() {
                         return Err(fail(Error::Duplicate(*id)));
                     }
-                    continue;
+                    0
                 }
+                Op::Action(_) | Op::Marker => 0,
                 Op::Call { args, body } => {
                     if depth >= 64 {
                         return Err(fail(Error::Depth));
@@ -320,33 +458,46 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                         pc,
                         bindings: Bindings::Args(args),
                     });
-                    self.walk(body, budget, depth + 1, Some(self.frames.len() - 1), state)?;
-                    continue;
+                    match self.walk(body, budget, depth + 1, Some(self.frames.len() - 1), state)? {
+                        Flow::Next => continue,
+                        flow => return Ok(flow),
+                    }
                 }
-                Op::Repeat { count, index, body } => {
-                    let n = ctx.resolve(*count).map_err(fail)?;
-                    if n <= 0 || body.is_empty() {
+                Op::Repeat {
+                    count: end,
+                    index,
+                    body,
+                }
+                | Op::For {
+                    end, index, body, ..
+                } => {
+                    let start = match &stmt.op {
+                        Op::For { start, .. } => ctx.resolve(*start).map_err(fail)?,
+                        _ => 0,
+                    };
+                    let end = ctx.resolve(*end).map_err(fail)?;
+                    if body.is_empty() {
                         continue;
                     }
-                    if depth >= 64 {
-                        return Err(fail(Error::Depth));
-                    }
-                    let count = usize::try_from(n).map_err(|_| fail(Error::Budget))?;
-                    if count > *budget / body.len() {
-                        return Err(fail(Error::Budget));
-                    }
-                    for i in 0..count {
+                    // Charge actual visits. An early break may make even a
+                    // huge range cheap. Never preallocate by the trip count.
+                    for i in start..end {
                         let link = if let Some(slot) = index {
                             self.frames.push(Frame {
                                 parent: frame,
                                 pc: self.end,
-                                bindings: Bindings::Index(*slot, i as i64),
+                                bindings: Bindings::Index(*slot, i),
                             });
                             Some(self.frames.len() - 1)
                         } else {
                             frame
                         };
-                        self.walk(body, budget, depth + 1, link, state)?;
+                        if matches!(
+                            self.walk(body, budget, depth + 1, link, state)?,
+                            Flow::Break(_)
+                        ) {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -368,14 +519,23 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 Op::Reserve { count, width } => {
                     let count = usize::try_from(ctx.resolve(*count).map_err(fail)?)
                         .map_err(|_| fail(Error::Overflow))?;
-                    self.end = count
+                    count
                         .checked_mul(*width)
-                        .and_then(|bytes| pc.checked_add(bytes))
-                        .ok_or_else(|| fail(Error::Overflow))?;
-                    continue;
+                        .ok_or_else(|| fail(Error::Overflow))?
                 }
             };
             self.end = pc.checked_add(size).ok_or_else(|| fail(Error::Overflow))?;
+            if let Some(id) = self.section {
+                if let Some(section) = self.counters.get_mut(&id) {
+                    section.end = self.end;
+                    if section
+                        .limit
+                        .is_some_and(|n| self.end.saturating_sub(section.start) > n)
+                    {
+                        return Err(fail(Error::SectionOverflow(id)));
+                    }
+                }
+            }
             self.visits.push(Visit {
                 frame,
                 replacement,
@@ -384,9 +544,41 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 end: self.end,
             });
         }
+        Ok(Flow::Next)
+    }
+
+    /// Publish frame bindings in execution order, including empty bodies.
+    /// Resolve arguments at the call site after forward labels are known.
+    pub fn for_each_binding(&self, mut visit: impl FnMut(u32, i64)) -> Result<(), Error> {
+        for frame in &self.frames {
+            match frame.bindings {
+                Bindings::Index(slot, n) => visit(slot, n),
+                Bindings::Args(args) => {
+                    let caller = Context {
+                        frames: &self.frames,
+                        frame: frame.parent,
+                        pc: frame.pc,
+                        next_pc: frame.pc,
+                        expressions: self.expressions,
+                        labels: &self.labels,
+                    };
+                    for &(slot, arg) in args {
+                        visit(slot, caller.resolve(arg)?);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
+    pub fn label_value(&self, label: Label) -> Option<i64> {
+        self.labels.get(label.0 as usize).copied().flatten()
+    }
+    pub fn section_range(&self, id: u32) -> Option<std::ops::Range<usize>> {
+        self.counters
+            .get(&id)
+            .map(|section| section.start..section.end)
+    }
     pub fn end_pc(&self) -> usize {
         self.end
     }
@@ -399,10 +591,31 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
         &self,
         mut write: impl FnMut(S, usize, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Failure<S>> {
+        self.replay(
+            |e| e,
+            |stmt, ctx, data| {
+                if let Some(bytes) = data {
+                    write(stmt.source, ctx.pc, bytes).map_err(|error| Failure {
+                        source: stmt.source,
+                        error,
+                    })?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Replay also reports non-byte operations, preserving host directives,
+    /// reservations and source markers in exact layout order.
+    pub fn replay<E>(
+        &self,
+        mut on_error: impl FnMut(Failure<S>) -> E,
+        mut sink: impl FnMut(&Statement<S, I>, &Context<'_>, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut out = Vec::new();
         for visit in &self.visits {
             let source = visit.stmt.source;
-            let fail = |error| Failure { source, error };
+            let mut fail = |error| on_error(Failure { source, error });
             let ctx = Context {
                 frames: &self.frames,
                 frame: visit.frame,
@@ -416,22 +629,29 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 Op::Bytes(bytes) => bytes.as_ref(),
                 Op::Instruction(ins) => {
                     let selected = visit.replacement.map_or(ins, |i| &self.replacements[i]);
-                    selected.encode(&ctx, &mut out).map_err(fail)?;
+                    selected.encode(&ctx, &mut out).map_err(&mut fail)?;
                     &out[..]
                 }
                 Op::Data(fmt, values) => {
                     for &value in values {
-                        fmt.encode(ctx.resolve(value).map_err(fail)?, ctx.next_pc, &mut out)
-                            .map_err(fail)?;
+                        fmt.encode(
+                            ctx.resolve(value).map_err(&mut fail)?,
+                            ctx.next_pc,
+                            &mut out,
+                        )
+                        .map_err(&mut fail)?;
                     }
                     &out[..]
                 }
-                _ => return Err(fail(Error::InvalidInstruction)),
+                _ => {
+                    sink(visit.stmt, &ctx, None)?;
+                    continue;
+                }
             };
             if bytes.len() != visit.end - visit.pc {
                 return Err(fail(Error::SizeMismatch));
             }
-            write(source, visit.pc, bytes).map_err(fail)?;
+            sink(visit.stmt, &ctx, Some(bytes))?;
         }
         Ok(())
     }

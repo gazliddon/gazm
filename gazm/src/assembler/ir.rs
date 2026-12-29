@@ -1,7 +1,11 @@
-//! Differential assembly path. Lower before the normal sizer binds any addresses.
+//! Standalone and differential assembly paths. Lower before the normal sizer binds any addresses.
 //! The verifier can consult the old plan, but IR layout and encoding cannot.
 use super::{Assembler, AssemblyPlan};
 use crate::{
+    cpu6800::{
+        frontend::{AddrModeParseType as Mode6800, NodeKind6800},
+        ir::M6800,
+    },
     cpu6809::{frontend::NodeKind6809, ir::M6809},
     cpu_z80::{frontend::NodeKindZ80, ir::Z80},
     frontend::{AstNodeKind, CpuSpecific, LabelDefinition},
@@ -14,6 +18,7 @@ use std::collections::HashMap;
 
 pub(super) enum Target {
     Z80(Z80),
+    M6800(M6800),
     M6809(M6809),
 }
 impl Instruction for Target {
@@ -21,28 +26,56 @@ impl Instruction for Target {
     fn select(&self, ctx: &Context<'_>, state: &mut Self::State) -> Result<Option<Self>, Error> {
         match self {
             Self::Z80(_) => Ok(None),
+            Self::M6800(i) => Ok(i.select(ctx, &mut ())?.map(Self::M6800)),
             Self::M6809(i) => Ok(i.select(ctx, state)?.map(Self::M6809)),
         }
     }
     fn size(&self) -> usize {
         match self {
             Self::Z80(i) => i.size(),
+            Self::M6800(i) => i.size(),
             Self::M6809(i) => i.size(),
         }
     }
     fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Self::Z80(i) => i.encode(ctx, out),
+            Self::M6800(i) => i.encode(ctx, out),
             Self::M6809(i) => i.encode(ctx, out),
         }
     }
 }
 type Module = Program<AstNodeId, Target>;
+use crate::frontend::MsgPart;
+use std::path::PathBuf;
+mod output;
+pub(super) use output::emit;
+
+enum Action {
+    Write(PathBuf, Value, Value),
+    Reference(PathBuf, Value, Option<Value>),
+    Exec(Value),
+    Put(Value),
+    Message {
+        condition: Option<Value>,
+        parts: Vec<MsgPart>,
+        values: Vec<Value>,
+    },
+}
+pub(super) struct Lowered {
+    pub(super) module: Module,
+    symbols: Vec<SymbolScopeId>,
+    actions: Vec<Action>,
+    labels: HashMap<SymbolScopeId, Label>,
+    sections: HashMap<String, u32>,
+}
 
 struct Lower<'a> {
     asm: &'a Assembler,
     tree: &'a Ast,
-    slots: Vec<SymbolScopeId>,
+    slots: Vec<u32>,
+    symbols: Vec<SymbolScopeId>,
+    actions: Vec<Action>,
     active: Vec<AstNodeId>,
     scope: u64,
     labels: HashMap<SymbolScopeId, Label>,
@@ -104,8 +137,13 @@ impl Lower<'_> {
                     }
                 }
                 .map_err(|e| format!("{e:?}"))?;
-                if let Some(slot) = self.slots.iter().rposition(|id| *id == symbol.symbol_id) {
-                    terms.push(Term::Push(Value::Binding(slot as u32)));
+                if let Some(slot) = self
+                    .slots
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.symbols[i as usize] == symbol.symbol_id)
+                {
+                    terms.push(Term::Push(Value::Binding(*slot)));
                     return Ok(());
                 }
                 Term::Push(match symbol.value {
@@ -124,25 +162,80 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn action(&mut self, action: Action) -> Op<AstNodeId, Target> {
+        let id = self.actions.len();
+        self.actions.push(action);
+        Op::Action(id)
+    }
+    fn block<'n>(
+        &mut self,
+        children: impl Iterator<Item = AstNodeRef<'n>>,
+    ) -> Result<gazm_ir::Block<AstNodeId, Target>, String> {
+        let start = self.module.body.len();
+        for child in children {
+            self.lower(child)?;
+        }
+        Ok(self.module.body.split_off(start).into_boxed_slice())
+    }
     fn lower(&mut self, node: AstNodeRef) -> Result<(), String> {
         use AstNodeKind::*;
         let op = match &node.value().item {
             TokenizedFile(..) | Block => {
+                self.module.push(node.id(), Op::Marker);
                 for child in node.children() {
                     self.lower(child)?;
                 }
                 return Ok(());
             }
-            Assert(_) | Log(_) | Exec | Import | StructDef(_) | IncBinRef(_) => return Ok(()),
+            Assert(parts) | Log(parts) => {
+                let mut children = node.children();
+                let condition = if matches!(node.value().item, Assert(_)) {
+                    Some(self.value(children.next().ok_or("missing condition")?)?)
+                } else {
+                    None
+                };
+                let values = children
+                    .map(|n| self.value(n))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.action(Action::Message {
+                    condition,
+                    parts: parts.to_vec(),
+                    values,
+                })
+            }
+            WriteBin(path) | IncBinRef(path) => {
+                let mut children = node.children();
+                let start = self.value(children.next().ok_or("missing address")?)?;
+                let count = children.next().map(|n| self.value(n)).transpose()?;
+                if matches!(node.value().item, WriteBin(_)) {
+                    self.action(Action::Write(
+                        path.clone(),
+                        start,
+                        count.ok_or("missing byte count")?,
+                    ))
+                } else {
+                    self.action(Action::Reference(path.clone(), start, count))
+                }
+            }
+            Exec | Put => {
+                let value = self.value(node.first_child().ok_or("missing address")?)?;
+                self.action(if matches!(node.value().item, Exec) {
+                    Action::Exec(value)
+                } else {
+                    Action::Put(value)
+                })
+            }
+            Import | StructDef(_) => Op::Marker,
             Section(name) => {
                 let next = self.sections.len() as u32;
                 let id = *self.sections.entry(name.clone()).or_insert(next);
                 let start = node.first_child().map(|n| self.value(n)).transpose()?;
-                Op::Section { id, start }
+                let limit = node.children().nth(1).map(|n| self.value(n)).transpose()?;
+                Op::Section { id, start, limit }
             }
             ScopeId(id) => {
                 self.scope = *id;
-                return Ok(());
+                Op::Marker
             }
             AssignmentFromPc(LabelDefinition::Scoped(id)) => {
                 let label = self.label(*id)?;
@@ -161,7 +254,7 @@ impl Lower<'_> {
                     _ => Op::Reserve { count, width: 1 },
                 }
             }
-            MacroDef(..) => return Ok(()),
+            MacroDef(..) => Op::Marker,
             MacroCallProcessed {
                 scope_id,
                 macro_id,
@@ -171,10 +264,11 @@ impl Lower<'_> {
                     return Err("recursive or too deeply nested IR macro".into());
                 }
                 let base = self.slots.len();
+                let first = self.symbols.len();
                 let args = node
                     .children()
                     .enumerate()
-                    .map(|(i, child)| Ok(((base + i) as u32, self.value(child)?)))
+                    .map(|(i, child)| Ok(((first + i) as u32, self.value(child)?)))
                     .collect::<Result<Box<[_]>, String>>()?;
                 if args.len() != params_vec_of_id.len() {
                     return Err("macro arity mismatch".into());
@@ -182,39 +276,85 @@ impl Lower<'_> {
                 let caller = self.scope;
                 self.active.push(*macro_id);
                 self.scope = *scope_id;
-                self.slots.extend(params_vec_of_id.iter().copied());
-                let start = self.module.body.len();
+                self.symbols.extend(params_vec_of_id.iter().copied());
+                self.slots.extend(first as u32..self.symbols.len() as u32);
                 let definition = self.tree.tree.get(*macro_id).ok_or("missing macro body")?;
-                for child in definition.children() {
-                    self.lower(child)?;
-                }
+                let body = self.block(definition.children())?;
                 self.slots.truncate(base);
                 self.scope = caller;
                 self.active.pop();
-                Op::Call {
-                    args,
-                    body: self.module.body.split_off(start).into_boxed_slice(),
+                Op::Call { args, body }
+            }
+            Break => Op::Break,
+            Continue => Op::Continue,
+            If => {
+                let mut children = node.children();
+                let condition = self.value(children.next().ok_or("missing if condition")?)?;
+                let mut alternative = None;
+                let yes = self.block(children.take_while(|child| {
+                    if matches!(child.value().item, Else) {
+                        alternative = Some(*child);
+                        false
+                    } else {
+                        true
+                    }
+                }))?;
+                let no = if let Some(other) = alternative {
+                    self.block(other.children())?
+                } else {
+                    Box::default()
+                };
+                Op::If { condition, yes, no }
+            }
+            While => {
+                let mut children = node.children();
+                let condition = self.value(children.next().ok_or("missing while condition")?)?;
+                Op::While {
+                    condition,
+                    body: self.block(children)?,
                 }
             }
-            Repeat { index } => {
+            Repeat { .. } | For { .. } => {
                 let mut children = node.children();
-                let count = self.value(children.next().ok_or("missing repeat count")?)?;
-                let start = self.module.body.len();
+                let (start, name) = match &node.value().item {
+                    For { index } => (
+                        Some(self.value(children.next().ok_or("missing range start")?)?),
+                        Some(index.as_str()),
+                    ),
+                    Repeat { index } => (None, index.as_deref()),
+                    _ => unreachable!(),
+                };
+                let end = self.value(children.next().ok_or("missing loop bound")?)?;
                 let base = self.slots.len();
-                let index = index.as_deref().and_then(|name| {
+                let index = name.and_then(|name| {
                     let reader = self.asm.get_symbols().get_reader(self.scope);
                     let id = reader.get_symbol_info(name).ok()?.symbol_id;
-                    self.slots.push(id);
-                    Some(base as u32)
+                    let slot = self.symbols.len() as u32;
+                    self.symbols.push(id);
+                    self.slots.push(slot);
+                    Some(slot)
                 });
-                if !matches!(count, Value::Constant(n) if n<=0) {
-                    for child in children {
-                        self.lower(child)?;
-                    }
-                }
+                let body = self.block(children)?;
                 self.slots.truncate(base);
-                let body = self.module.body.split_off(start).into_boxed_slice();
-                Op::Repeat { count, index, body }
+                match start {
+                    Some(start) => Op::For {
+                        start,
+                        end,
+                        index,
+                        body,
+                    },
+                    None => Op::Repeat {
+                        count: end,
+                        index,
+                        body,
+                    },
+                }
+            }
+            TargetSpecific(CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, mode))) => {
+                let arg = node.first_child().map(|n| self.value(n)).transpose()?;
+                let ins = M6800::new(*id, matches!(mode, Mode6800::Extended(true)), arg)
+                    .map_err(|e| format!("{e:?}"))?;
+                Op::Instruction(Target::M6800(ins))
             }
             TargetSpecific(CpuSpecific::Cpu6809(kind)) => {
                 let arg = || node.first_child().ok_or("missing operand");
@@ -266,9 +406,7 @@ impl Lower<'_> {
                     args,
                 }))
             }
-            // Equates were resolved by semantics. File writes stay with
-            // the normal driver so verification never writes a second ROM.
-            Assignment(_) | Comment(_) | Doc(_) | BlankLine | WriteBin(_) => return Ok(()),
+            Assignment(_) | Comment(_) | Doc(_) | BlankLine => Op::Marker,
             other => {
                 return Err(format!(
                     "unsupported IR statement at line {}: {other:?}",
@@ -281,11 +419,13 @@ impl Lower<'_> {
     }
 }
 
-pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Module, String> {
+pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Lowered, String> {
     let mut lower = Lower {
         asm,
         tree,
         slots: Vec::new(),
+        symbols: Vec::new(),
+        actions: Vec::new(),
         active: Vec::new(),
         scope: asm.get_symbols().get_root_scope_id(),
         labels: HashMap::new(),
@@ -293,7 +433,13 @@ pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Module, String> {
         module: Module::default(),
     };
     lower.lower(tree.tree.root())?;
-    Ok(lower.module)
+    Ok(Lowered {
+        module: lower.module,
+        symbols: lower.symbols,
+        actions: lower.actions,
+        sections: lower.sections,
+        labels: lower.labels,
+    })
 }
 
 pub(super) fn verify(

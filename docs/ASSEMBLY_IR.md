@@ -34,8 +34,9 @@ repeat. The API is experimental.
    rejects zero and signed overflow.
 4. Call `layout(budget)` to assign addresses. A repeat owns its body once.
    A visit stores a reference and its address range. Memory for visits grows
-   with emitted statements. The budget includes non-emitting statements.
-   The current nesting limit is 64 calls and repeats combined.
+   with visited statements. The budget charges statements and iterations
+   as they run, including non-emitting work. Nesting is limited to 64 levels.
+   A while loop also has a limit of 65,536 iterations.
 5. Call `Layout::emit` with a sink receiving the source handle, logical PC
    and bytes. The encoder resolves labels against this layout. Emission
    checks the byte count before handing a statement to the sink. Buffer
@@ -48,8 +49,8 @@ index or macro parameter. Each indexed iteration allocates one frame shared
 by all its statements. A macro body is lowered in the semantic scope of its
 call site. Arguments are stored as expressions in the caller's scope. When
 an argument references a forward label, emission can resolve it with the
-original caller PC and parent bindings. Slot numbers are lexical and can be
-reused after leaving a block. A repeated call reuses its lowered body.
+original caller PC and parent bindings. Gazm assigns each binding a slot for debugger
+export and tracks which slots are in scope. A repeated call reuses its lowered body.
 
 The production assembler also rebinds macro parameters on each visit.
 Previously a macro called inside an indexed repeat could retain the first
@@ -63,7 +64,7 @@ and uses the same indexed width rules as the production sizer. For example,
 vector. A forward address unknown at selection stays extended even if it
 later lands on the current direct page. This is a single layout pass.
 
-## Gazm verification
+## Running Gazm with the IR
 
 Build a separate test binary from the workspace root.
 
@@ -82,31 +83,49 @@ GAZM_VERIFY_IR=1 "$gazm_bin" build modular.toml --timings ir.jsonl
 cmp maincpu.bin rebuilt.bin
 ```
 
-The feature enables verification automatically in Gazm's Z80 unit tests.
-CLI verification requires both the feature and the environment variable.
-Check the timing log for `ir_lower`, `ir_layout` and `ir_verify` to confirm it ran.
-The CLI checks Z80 and 6809 targets. On Stargate it checks the 6809 main
-program while the 6800 sound target continues down the existing path.
-Run the same build command in a disposable Stargate checkout and compare
-all ROMs with the reference. See [driver tests](../gazm/tests/ir.rs) for
-small programs with independently specified bytes.
+To run the IR alone in the same directory, use a separate timing log.
 
-[Lowering](../gazm/src/assembler/ir.rs) runs before normal sizing, so forward
-labels cannot borrow their final addresses from the old plan. The
-[Z80 encoder](../gazm/src/cpu_z80/ir.rs) shares the ISA rows and register
-field definitions with the existing encoder. Layout has a one-million
-statement budget in the verifier. Each emitting visit must agree with
-the old source node, PC and final memory bytes. The final PC must agree too.
-The original compiler handles output files, metadata and diagnostics.
+```sh
+GAZM_IR_ONLY=1 "$gazm_bin" build --timings only.jsonl
+cmp maincpu.bin rebuilt.bin
+GAZM_IR_ONLY=1 "$gazm_bin" build modular.toml --timings only.jsonl
+cmp maincpu.bin rebuilt.bin
+```
 
-This comparison assumes flat memory without overlapping writes. It covers
-instructions, resolved equates, labels, integer operands, origins, sections,
-byte and word data, strings, reservations, indexed repeats and macro calls.
-The semantic layer provides symbol identities and struct sizes. The original
-assembler handles assertions, reference files, section bounds and output
-directives. No AST or plan is required by the IR encoder. Unsupported
-emitting statements fail verification. The comparison does not yet cover
-physical offsets, overlapping writes, metadata or diagnostic equivalence.
+With neither variable set the CLI uses the existing assembler. The two
+switches are mutually exclusive. The feature also enables differential
+checking in Z80 unit tests.
+
+- `GAZM_VERIFY_IR=1` lowers and lays out the IR before the existing sizer
+  binds addresses. The existing compiler writes the files. The verifier
+  compares emitting source handles, logical PCs, final memory bytes and the
+  final PC. This assumes flat memory without overlapping writes. Look for
+  `ir_lower`, `ir_layout` and `ir_verify` alongside `sizing` and `emission`.
+- `GAZM_IR_ONLY=1` bypasses the existing sizer, AssemblyPlan and compiler.
+  Look for `ir_lower`, `ir_layout` and `ir_emission` on every target.
+  It fails explicitly on an unsupported CPU or missing build feature.
+  The frontend still produces a semantic AST. The [output adapter](../gazm/src/assembler/ir/output.rs)
+  uses source handles for diagnostics and mappings and shares Gazm's
+  binary writer and output queue. The IR library itself has no AST dependency.
+
+The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809 and
+[6800](../gazm/src/cpu6800/ir.rs), including both Stargate targets.
+It handles integer operands, resolved equates, labels, sections, origins,
+byte and word data, strings, reservations, macros and indexed repeats.
+Layout selects one conditional arm, walks half-open ranges and retests
+while conditions at the current PC. Break and continue propagate through
+nested blocks to the nearest loop. Gazm gives each target a million units
+of layout work. A large range can break early without allocating its full
+iteration count. Both arms must be representable during lowering.
+
+`Layout::replay` includes non-byte visits, so the output adapter can
+restore section addresses, skip reservations and execute directives such
+as `put`, `exec`, `writebin`, reference checks, messages and assertions.
+Frame bindings supply debugger symbols. [Driver tests](../gazm/tests/ir.rs)
+compare independently specified output bytes, decoded symbols, execution
+addresses, instruction boundaries and the phases run by each mode.
+Unsupported statements can still fail lowering. Full diagnostic and
+physical address parity remain open.
 
 ## Initial fixed-width measurement
 
@@ -143,16 +162,40 @@ not a standalone IR build.
 A separate 24-run timing sample for Stargate measured 0.816 ms to lower,
 0.234 ms to lay out and 0.282 ms to encode and compare the main program.
 All 12 main ROMs and the sound ROM matched, including a separate warm-cache
-run. The sound target uses the existing 6800 path.
+run. That run still used the original 6800 backend for sound.
+
+## Standalone release comparison
+
+All modes used the same feature-enabled release executable and default
+Rayon settings. Each cell is the median elapsed time in milliseconds over
+60 shuffled fresh processes after five warmups per mode. Each run included
+file writes. The harness removed old outputs before timing and checked all
+13 Stargate ROMs or the 16,384-byte Pac-Man image afterwards. Cached rows
+use a warm `--ast-cache`. The other rows disable Gazm's disk cache.
+
+| Project | Default | IR only | Both paths |
+| --- | ---: | ---: | ---: |
+| Stargate | 9.005 | 9.430 | 10.622 |
+| Pac-Man single | 4.659 | 4.869 | 5.111 |
+| Pac-Man modular | 4.296 | 4.385 | 4.582 |
+| Stargate cached | 8.422 | 8.849 | 10.134 |
+| Pac-Man single cached | 3.811 | 3.889 | 4.112 |
+| Pac-Man modular cached | 3.890 | 4.012 | 4.271 |
+
+A separate 24-run sample measured 0.922 ms for lowering, 0.377 ms for
+layout and 0.772 ms for emission on Stargate's main target. Its default
+sizing and emission took 0.778 ms and 0.887 ms. Decoded scoped symbol
+names and values matched for all 3,975 main and 321 sound symbols. The
+12,591 main and 699 sound instruction boundaries matched by address,
+length, file ID and line.
 
 ## Next milestones
 
-- Compare source maps, physical offsets, section bounds and failed builds.
+- Verify physical offsets, section bounds, overlapping writes and errors.
   Preserve the include and macro call chain alongside source locations.
-- Add structured conditionals, range loops, while loops, break and continue.
-- Compare a standalone IR build with equivalent output work before switching
-  defaults. Consider relaxation with convergence checks separately from
-  compatibility mode.
+- Exercise the 6502 backend against Dropzone, then expand CPU and directive
+  coverage before changing defaults. Measure lowering separately as the
+  largest remaining IR stage.
 
 ### Later work on speed diagnostics
 

@@ -1,0 +1,185 @@
+//! Standalone IR output. Source handles supply positions and diagnostics.
+//! All byte values, addresses and directive operands come from the IR.
+use super::{Action, Lowered, Target};
+use crate::{
+    assembler::{AccessType, Assembler, BinRef},
+    error::{GResult, GazmErrorKind},
+    frontend::MsgPart,
+    sections::SectionDescriptor,
+    semantic::{Ast, AstNodeId, AstNodeRef},
+    status_mess,
+};
+use gazm_ir::{Context, Layout, Op, Value};
+use grl_sources::ItemType;
+
+fn action(
+    asm: &mut Assembler,
+    node: AstNodeRef,
+    ctx: &Context<'_>,
+    action: &Action,
+) -> GResult<()> {
+    let value = |arg: Value| ctx.resolve(arg).map_err(|e| format!("IR directive: {e:?}"));
+    let address =
+        |arg| usize::try_from(value(arg)?).map_err(|_| "negative address or count".to_string());
+    match action {
+        Action::Exec(arg) => asm.asm_out.exec_addr = Some(address(*arg)?),
+        Action::Put(arg) => {
+            let dest = address(*arg)?;
+            asm.get_binary_mut()
+                .set_write_offset(dest as isize - ctx.pc as isize);
+        }
+        Action::Write(path, start, count) => {
+            let start = address(*start)?;
+            let end = start
+                .checked_add(address(*count)?)
+                .filter(|&n| n <= asm.get_binary().data.len())
+                .ok_or_else(|| asm.make_user_error("writebin outside binary", node, true))?;
+            crate::messages::phase("rom_extract", || asm.add_bin_to_write(path, start..end))?;
+        }
+        Action::Reference(path, dest, count) => {
+            let (_, data) = asm.read_binary_file(path)?;
+            let dest = address(*dest)?;
+            let size = count.map(address).transpose()?.unwrap_or(data.len());
+            if size > data.len() || dest.checked_add(size).is_none() {
+                return Err(asm
+                    .make_user_error("invalid reference range", node, true)
+                    .into());
+            }
+            asm.get_binary_mut().add_bin_reference(
+                &BinRef {
+                    file: path.clone(),
+                    start: 0,
+                    size,
+                    dest,
+                },
+                &data,
+            );
+        }
+        Action::Message {
+            condition,
+            parts,
+            values,
+        } => {
+            if condition.map(value).transpose()?.is_some_and(|n| n != 0) {
+                return Ok(());
+            }
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    MsgPart::Text(t) => text.push_str(t),
+                    MsgPart::Value(i) => text.push_str(
+                        &value(
+                            *values
+                                .get(*i)
+                                .ok_or("missing message operand".to_string())?,
+                        )?
+                        .to_string(),
+                    ),
+                }
+            }
+            if condition.is_some() {
+                let suffix = if text.is_empty() {
+                    text
+                } else {
+                    format!(": {text}")
+                };
+                return Err(asm
+                    .make_user_error(format!("assertion failed{suffix}"), node, true)
+                    .into());
+            }
+            if !text.is_empty() {
+                status_mess!("{text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::assembler) fn emit(
+    asm: &mut Assembler,
+    tree: &Ast,
+    ir: &Lowered,
+    layout: &Layout<AstNodeId, Target>,
+) -> GResult<()> {
+    for (&symbol, &label) in &ir.labels {
+        if let Some(value) = layout.label_value(label) {
+            asm.set_symbol_value_internal(symbol, value as usize)?;
+        }
+    }
+    asm.asm_out.sections = ir
+        .sections
+        .iter()
+        .filter_map(|(name, &id)| {
+            let range = layout.section_range(id)?;
+            Some(SectionDescriptor::new(
+                name,
+                range.clone(),
+                range,
+                AccessType::ReadWrite,
+            ))
+        })
+        .collect();
+    if !asm.opts.skip_source_map {
+        asm.asm_out.source_map.reserve(layout.visits());
+    }
+    // Match the symbol snapshot exposed by the debugger. Layout binds every
+    // frame, then replay restores the indices of the last visited statement.
+    let mut values = vec![None; ir.symbols.len()];
+    let mut bind = |slot: u32, n| values[slot as usize] = Some(n);
+    layout
+        .for_each_binding(&mut bind)
+        .map_err(|e| format!("IR binding: {e:?}"))?;
+    layout.replay(
+        |e| {
+            GazmErrorKind::from(format!(
+                "IR encoding at {:?}: {:?}",
+                tree.tree.get(e.source).map(|n| n.value().pos),
+                e.error
+            ))
+        },
+        |stmt, ctx, data| {
+            let node = tree
+                .tree
+                .get(stmt.source)
+                .ok_or_else(|| "missing IR source".to_string())?;
+            ctx.for_each_index(&mut bind);
+            let mut kind = ItemType::Command;
+            match &stmt.op {
+                Op::Section { .. } | Op::Origin(_) => {
+                    asm.get_binary_mut().set_write_address(ctx.pc, 0)
+                }
+                Op::Reserve { .. } => asm.get_binary_mut().skip(ctx.next_pc - ctx.pc),
+                Op::Action(i) => {
+                    action(asm, node, ctx, &ir.actions[*i])?;
+                    if matches!(ir.actions[*i], Action::Message { .. }) {
+                        return Ok(());
+                    }
+                }
+                Op::Instruction(_) => kind = ItemType::OpCode,
+                _ => {}
+            }
+            if let Some(bytes) = data {
+                for &byte in bytes {
+                    asm.write_byte(byte, node)?;
+                }
+            }
+            if asm.get_binary().get_write_address() != ctx.next_pc {
+                return Err(asm
+                    .make_user_error("IR output address differs from layout", node, true)
+                    .into());
+            }
+            if !asm.opts.skip_source_map {
+                asm.add_source_mapping(&node.value().pos, ctx.pc, kind);
+            }
+            Ok(())
+        },
+    )?;
+    for (&symbol, value) in ir.symbols.iter().zip(values) {
+        if let Some(n) = value {
+            asm.get_symbols_mut()
+                .set_value_for_id(symbol, n)
+                .map_err(|e| format!("IR symbol: {e}"))?;
+        }
+    }
+    asm.set_pc_symbol_internal(layout.end_pc())
+}

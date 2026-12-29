@@ -1,5 +1,7 @@
 pub mod assembler;
 pub mod frontend;
+#[cfg(feature = "ir-verify")]
+pub(crate) mod ir;
 
 #[cfg(test)]
 mod tests {

@@ -9,7 +9,7 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("gazm.toml"),
-        format!("[[targets]]\nname='main'\nproject-file='main.asm'\ncpu='{cpu}'\n"),
+        format!("[[targets]]\nname='main'\nproject-file='main.asm'\ncpu='{cpu}'\nmetadata='main.meta'\n"),
     )
     .unwrap();
     fs::write(
@@ -17,22 +17,57 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
         format!("    org $1000\n{body}\n    writebin \"out.bin\",$1000,*-$1000\n"),
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_gazm"))
-        .current_dir(&dir)
-        .env("GAZM_VERIFY_IR", "1")
-        .args(["build", "--timings", "times.jsonl"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(fs::read(dir.join("out.bin")).unwrap(), expected);
-    let report: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.join("times.jsonl")).unwrap()).unwrap();
-    for phase in ["ir_lower", "ir_layout", "ir_verify"] {
-        assert!(report["phases_ms"][phase].is_number());
+    let mut previous = None;
+    for mode in ["GAZM_VERIFY_IR", "GAZM_IR_ONLY"] {
+        let times = format!("{mode}.jsonl");
+        let result = Command::new(env!("CARGO_BIN_EXE_gazm"))
+            .current_dir(&dir)
+            .env_remove("GAZM_VERIFY_IR")
+            .env_remove("GAZM_IR_ONLY")
+            .env(mode, "1")
+            .args(["build", "--timings", &times])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(dir.join("out.bin")).unwrap(), expected);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(&times)).unwrap()).unwrap();
+        fs::remove_file(dir.join("out.bin")).unwrap();
+        let target = gazm_metadata::Target::load_file(&dir.join("main.meta")).unwrap();
+        fs::remove_file(dir.join("main.meta")).unwrap();
+        let mut symbols = target
+            .symbols
+            .all()
+            .iter()
+            .map(|s| (s.scoped_name.clone(), s.value))
+            .collect::<Vec<_>>();
+        symbols.sort();
+        let boundaries = target
+            .source_map
+            .boundaries()
+            .iter()
+            .map(|b| (b.addr, b.len, b.file_id, b.line))
+            .collect::<Vec<_>>();
+        let metadata = (symbols, boundaries, target.source_map.exec_addr());
+        if let Some(expected) = previous.replace(metadata.clone()) {
+            assert_eq!(metadata, expected);
+        }
+        let standalone = mode == "GAZM_IR_ONLY";
+        for phase in ["sizing", "emission", "ir_verify"] {
+            assert_eq!(
+                report["phases_ms"][phase].is_number(),
+                !standalone,
+                "{report}"
+            );
+        }
+        assert_eq!(report["phases_ms"]["ir_emission"].is_number(), standalone);
+        for phase in ["ir_lower", "ir_layout"] {
+            assert!(report["phases_ms"][phase].is_number());
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -135,4 +170,94 @@ fn macro_reservations_read_the_index_and_sections_resume_at_their_own_pc() {
 "#,
         &[0, 0, 1, 0, 0, 2, 0xff],
     );
+}
+
+#[test]
+fn sound_cpu_selects_direct_and_forced_extended() {
+    verify(
+        "Cpu6800",
+        "sound",
+        "
+    ldaa #$12
+    staa $20
+    staa >$20
+    rts",
+        &[0x86, 0x12, 0x97, 0x20, 0xb7, 0, 0x20, 0x39],
+    );
+}
+
+#[test]
+fn control_flow_uses_live_pc_and_exits_only_the_nearest_loop() {
+    verify(
+        "Cpu6809",
+        "flow",
+        r#"
+    while * < $1003 {
+        fcb 0
+    }
+    for i in 1..5 {
+        if i == 2 {
+            continue
+            fcb $ff
+        } else if i == 3 {
+            fcb $aa
+        } else {
+            fcb i
+        }
+        repeat 3,j {
+            if j == 1 {
+                break
+                fcb $ff
+            }
+            fcb i+10
+        }
+    }
+"#,
+        &[0, 0, 0, 1, 11, 0xaa, 13, 4, 14],
+    );
+}
+
+#[test]
+fn standalone_errors_do_not_fall_back_or_write_an_image() {
+    let dir = std::env::temp_dir().join(format!("gazm-ir-{}-errors", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (cpu, body, message) in [
+        ("Cpu6502", "nop", "IR-only mode does not support"),
+        ("Cpu6809", "assert 0, \"bad count\"", "bad count"),
+        (
+            "Cpu6809",
+            "while 1 { continue }",
+            "while exceeded 65536 iterations",
+        ),
+        ("Cpu6809", "break", "outside a loop"),
+    ] {
+        fs::write(
+            dir.join("gazm.toml"),
+            format!("[[targets]]\nname='main'\nproject-file='main.asm'\ncpu='{cpu}'\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.asm"),
+            format!("    org $1000\n    {body}\n    writebin \"out.bin\",$1000,1\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_gazm"))
+            .current_dir(&dir)
+            .env_remove("GAZM_VERIFY_IR")
+            .env("GAZM_IR_ONLY", "1")
+            .arg("build")
+            .output()
+            .unwrap();
+        let error = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !result.status.success() && error.contains(message),
+            "{error}"
+        );
+        assert!(!dir.join("out.bin").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

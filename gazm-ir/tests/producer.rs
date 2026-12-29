@@ -71,7 +71,7 @@ fn expansion_and_address_overflow_are_bounded() {
     assert!(matches!(
         p.layout(100),
         Err(Failure {
-            source: 1,
+            source: 2,
             error: Error::Budget
         })
     ));
@@ -185,4 +185,44 @@ fn duplicate_label_and_encoder_size_drift_are_errors() {
             error: Error::SizeMismatch
         })
     );
+}
+
+#[test]
+fn control_flow_charges_only_executed_iterations() {
+    let mut p = Module::default();
+    p.push(
+        1,
+        Op::Repeat {
+            count: Value::Constant(i64::MAX),
+            index: None,
+            body: Box::new([Statement {
+                source: 2,
+                op: Op::Break,
+            }]),
+        },
+    );
+    assert_eq!(p.layout(4).unwrap().end_pc(), 0);
+    p.push(3, Op::Continue);
+    assert!(matches!(
+        p.layout(10),
+        Err(Failure {
+            source: 3,
+            error: Error::OutsideLoop
+        })
+    ));
+    p.body.clear();
+    p.push(
+        4,
+        Op::While {
+            condition: Value::Constant(1),
+            body: Box::default(),
+        },
+    );
+    assert!(matches!(
+        p.layout(10),
+        Err(Failure {
+            source: 4,
+            error: Error::Budget
+        })
+    ));
 }

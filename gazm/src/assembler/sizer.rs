@@ -229,6 +229,11 @@ impl<'a> Sizer<'a> {
     }
 
     fn size_node(&mut self, asm: &mut Assembler, id: AstNodeId) -> GResult<()> {
+        // Skip remaining siblings in nested blocks until the enclosing loop
+        // consumes the break or continue.
+        if self.loop_signal.is_some() {
+            return Ok(());
+        }
         use AstNodeKind::*;
 
         let node = self.get_node(id);
