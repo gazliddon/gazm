@@ -18,7 +18,9 @@ use gazm_ir::{Context, Error, Format, Instruction, Label, Op, Program, Term, Val
 use std::collections::HashMap;
 
 mod jaguar;
+mod labels;
 use jaguar::{Form, Jaguar};
+use labels::LabelIndex;
 
 pub(super) enum Target {
     Jaguar(Box<Jaguar>),
@@ -80,7 +82,7 @@ pub(super) struct Lowered {
     pub(super) module: Module,
     symbols: Vec<SymbolScopeId>,
     actions: Vec<Action>,
-    labels: HashMap<SymbolScopeId, Label>,
+    labels: LabelIndex,
     sections: HashMap<String, u32>,
 }
 
@@ -100,19 +102,16 @@ struct Lower<'a> {
     actions: Vec<Action>,
     active: Vec<AstNodeId>,
     scope: u64,
-    labels: HashMap<SymbolScopeId, Label>,
+    labels: LabelIndex,
     sections: HashMap<String, u32>,
     module: Module,
 }
 
 impl Lower<'_> {
     fn label(&mut self, id: SymbolScopeId) -> Result<Label, String> {
-        if let Some(&label) = self.labels.get(&id) {
-            return Ok(label);
-        }
-        let label = self.module.label().map_err(|e| format!("{e:?}"))?;
-        self.labels.insert(id, label);
-        Ok(label)
+        self.labels
+            .get_or_create(id, &mut self.module)
+            .map_err(|e| format!("{e:?}"))
     }
 
     fn label_operand(&mut self, def: &LabelDefinition) -> Result<Value, String> {
@@ -445,10 +444,10 @@ impl Lower<'_> {
                     )) => Form::Jrisc(ins.clone()),
                     _ => return Err("expected Jaguar instruction".into()),
                 };
-                let args = node
-                    .children()
-                    .map(|n| self.value(n))
-                    .collect::<Result<_, _>>()?;
+                let mut args = smallvec::SmallVec::new();
+                for child in node.children() {
+                    args.push(self.value(child)?);
+                }
                 Op::Instruction(Target::Jaguar(Box::new(Jaguar { form, args })))
             }
             TargetSpecific(CpuSpecific::Cpu6502(op)) => {
@@ -518,11 +517,11 @@ impl Lower<'_> {
                         self.value(node.first_child().ok_or("missing data operand")?)?,
                     )
                 } else {
-                    let values = node
-                        .children()
-                        .map(|child| self.value(child))
-                        .collect::<Result<Box<[_]>, _>>()?;
-                    Op::Data(format, values)
+                    let mut values = Vec::with_capacity(*n);
+                    for child in node.children() {
+                        values.push(self.value(child)?);
+                    }
+                    Op::Data(format, values.into_boxed_slice())
                 }
             }
             TargetSpecific(CpuSpecific::CpuZ80(NodeKindZ80::OpCode(id, operands))) => {
@@ -555,6 +554,7 @@ impl Lower<'_> {
 
 pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> {
     let scope = asm.get_symbols().get_root_scope_id();
+    let labels = LabelIndex::new(scope, asm.get_symbols().symbols().len());
     let mut lower = Lower {
         asm,
         tree,
@@ -563,7 +563,7 @@ pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> 
         actions: Vec::new(),
         active: Vec::new(),
         scope,
-        labels: HashMap::new(),
+        labels,
         sections: HashMap::new(),
         module: Module::default(),
     };

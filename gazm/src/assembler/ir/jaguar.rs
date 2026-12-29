@@ -54,11 +54,10 @@ impl Instruction for Jaguar {
         }
     }
     fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        let operands = self
-            .args
-            .iter()
-            .map(|&arg| ctx.resolve(arg))
-            .collect::<Result<SmallVec<[i64; 2]>, _>>()?;
+        let mut operands = SmallVec::<[i64; 2]>::new();
+        for &arg in &self.args {
+            operands.push(ctx.resolve(arg)?);
+        }
         let mut values = operands.into_iter();
         match &self.form {
             Form::M68k {

@@ -305,6 +305,37 @@ reservation alone accounted for about 0.08 ms of that lowering improvement.
 Jaguar instructions remain boxed to keep the common statement small.
 Inlining the whole instruction made little difference to elapsed time.
 
+### Shared lowering improvements
+
+The [label index](../gazm/src/assembler/ir/labels.rs) uses a vector for
+dense root-scope symbol IDs. Nested scopes and sparse IDs use the full
+scope and symbol pair as a hash key. The number of live symbols bounds
+the initial allocation even if an ID is very large. The T2K main target
+used the root scope for all 8,952 label lookups. Stargate used it for
+9,681 of 10,003. Data directives reserve the parsed element count before
+lowering their operands. The Jaguar adapter also fills its inline operand
+buffers directly during lowering and encoding.
+
+The following release comparison pairs the standalone IR at `91e6f1c`
+with the updated standalone IR. Times are local medians in milliseconds
+from 100 shuffled fresh builds after five warmups. The CLI used default
+Rayon settings with the disk cache off. Each run included writing fresh
+outputs and checked them outside the timing window. Lowering times are
+from a separate 40-run sample and refer to the main target, excluding
+concurrent GPU and sound targets.
+
+| Project | Lower before | Lower after | Build before | Build after |
+| --- | ---: | ---: | ---: | ---: |
+| T2K | 1.203 | 0.804 | 10.244 | 9.699 |
+| Stargate | 0.774 | 0.543 | 9.377 | 9.039 |
+| Dropzone | 0.643 | 0.485 | 6.283 | 6.072 |
+| Pac-Man single | 0.141 | 0.104 | 5.044 | 4.952 |
+| Pac-Man modular | 0.143 | 0.099 | 4.771 | 4.685 |
+
+T2K's updated standalone build had a 10.098 ms 90th percentile. The
+default assembler measured 9.029 ms median in the same run. The cartridge
+checks and all 12 targets' symbols and instruction boundaries still matched.
+
 ### Per-file IR cache feasibility
 
 The existing [disk cache](../gazm/src/frontend/disk_cache.rs) stores
@@ -324,7 +355,7 @@ macro definitions and binary inputs with the including file unchanged.
 
 ## Next milestones
 
-- Profile remaining lowering costs before committing to an IR cache.
+- Compare per-file rebinding and decode costs with the measured lowering times before committing to an IR cache.
 - Preserve include and macro call chains for diagnostics and broaden
   directive and failure coverage before changing defaults.
 

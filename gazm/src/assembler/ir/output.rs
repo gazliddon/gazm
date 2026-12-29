@@ -106,7 +106,7 @@ pub(in crate::assembler) fn emit(
     ir: &Lowered,
     layout: &Layout<AstNodeId, Target>,
 ) -> GResult<()> {
-    for (&symbol, &label) in &ir.labels {
+    for (symbol, label) in ir.labels.iter() {
         if let Some(value) = layout.label_value(label) {
             asm.set_symbol_value_internal(symbol, value as usize)?;
         }
