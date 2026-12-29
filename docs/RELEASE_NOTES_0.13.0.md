@@ -1,6 +1,6 @@
 # Gazm 0.13.0
 
-This release adds expression functions, dependency-aware builds and a project-local IR cache. The offline manual and source analysis API support editors and assembly tooling.
+This release adds expression functions, dependency-aware builds, a project-local IR cache and routine profiling for the 6809 and 6800. The offline manual and source analysis API support editors and assembly tooling.
 
 ## Migrating from 0.12.2
 
@@ -41,6 +41,14 @@ See [IR measurements](FILE_IR.md) and [T2K cache comparisons](T2K_AST_CACHE.md).
 - Run `gazm test` to execute isolated 6800 and 6809 routine tests. Seed
   pointers with `set word`, trace instructions, check memory writes and
   request JSON results. See the [test guide](../gazm/assets/guides/testing.md).
+- Run `gazm test draw --profile` to rank instructions by total cycles for
+  each matching test. Add `--json` for every executed address. Enforce a
+  budget with `assert cycles <= 640` after the call.
+- Set `profile-test = "draw"` under `[lsp]` in `gazm.toml` to run one
+  named routine test after successful editor assembly. Opcode hovers show
+  measured costs. Diagnostics flag failed tests and suggest addressing,
+  branch or register changes to check. Measurements apply to that input
+  in the isolated CPU emulator and exclude hardware contention.
 - Use `gazm test --machine` for frame-based scenarios with input, memory
   assertions and screenshots. Review the project's script before running it.
 - The Neovim plugin uses native LSP registration and URI helpers.

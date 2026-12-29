@@ -53,7 +53,7 @@ Edit opcode help in `gazm/assets/help/6800/<mnemonic>.md` or `gazm/assets/help/6
 
 From a project directory run `gazm explain --list`, `gazm explain --search register` or `gazm explain lda --cpu 6809`. Put `;;;` lines above labels to document routines for hover and `gazm explain`. Project guides live in `docs/*.md`. Multi-target projects default to the target named main. Use `--target` to select another.
 
-Run `gazm test` to assemble once and execute isolated 6809 or 6800 [test blocks](gazm/assets/guides/testing.md). Use `gazm test paddle --trace` for instruction costs or `gazm test --failed --json` for machine-readable failures. Only `--machine` runs the project's shell script. Review it before running it.
+Run `gazm test` to assemble once and execute isolated 6809 or 6800 [test blocks](gazm/assets/guides/testing.md). Use `gazm test paddle --profile` to rank instructions by total cycles, `gazm test paddle --trace` for execution order or `gazm test --failed --json` for machine-readable failures. Only `--machine` runs the project's shell script. Review it before running it.
 
 ## CLI quick start
 
