@@ -19,6 +19,7 @@ use crate::{
 // Columns are zero-based internally.  This places every opcode at visible
 // column 17, whether or not the line has a label.
 const OPCODE_COLUMN: usize = 16;
+const EQUATE_COLUMN: usize = 12;
 const COMMENT_COLUMN: usize = 50;
 
 /// Check whether two AST trees are semantically identical, ignoring source
@@ -165,16 +166,29 @@ fn format_line(line: &str, amode: Option<AddrModeParseType>, depth: usize) -> (S
     let leading_close = if code.starts_with('}') { 1 } else { 0 };
 
     let effective_depth = depth.saturating_sub(leading_close);
-    let base_indent = OPCODE_COLUMN + effective_depth * 4;
-
-    let (label, statement) = match code.split_once(':') {
-        Some((candidate, rest))
-            if !candidate.chars().any(char::is_whitespace) && !candidate.starts_with("::") =>
-        {
-            (Some(format!("{}:", candidate.trim())), rest.trim())
-        }
-        _ => (None, code),
+    // A bare "name equ expression" defines a symbol in the label field.
+    // Match the complete directive, leaving the spelling and expression intact.
+    let bare_equate = code
+        .split_once(char::is_whitespace)
+        .and_then(|(name, rest)| {
+            let statement = rest.trim_start();
+            let (directive, value) = statement.split_once(char::is_whitespace)?;
+            (directive.eq_ignore_ascii_case("equ")
+                && !value.trim().is_empty()
+                && !name.ends_with(':'))
+            .then_some((name, statement))
+        });
+    let (label, statement, column) = if let Some((name, statement)) = bare_equate {
+        (Some(name), statement, EQUATE_COLUMN)
+    } else if let Some((name, rest)) = code
+        .split_once(':')
+        .filter(|(name, _)| !name.chars().any(char::is_whitespace) && !name.is_empty())
+    {
+        (Some(&code[..=name.len()]), rest.trim(), OPCODE_COLUMN)
+    } else {
+        (None, code, OPCODE_COLUMN)
     };
+    let base_indent = column + effective_depth * 4;
     let mut fields = statement.splitn(2, char::is_whitespace);
     let mnemonic = fields.next().unwrap_or_default();
     let raw_operand = fields.next().unwrap_or_default().trim();
@@ -189,7 +203,7 @@ fn format_line(line: &str, amode: Option<AddrModeParseType>, depth: usize) -> (S
 
     let mut result = String::new();
     if let Some(label) = label {
-        result.push_str(&label);
+        result.push_str(label);
         if label.len() < base_indent {
             result.push_str(&" ".repeat(base_indent - label.len()));
         } else if mnemonic.eq_ignore_ascii_case("equ")
@@ -361,6 +375,24 @@ mod tests {
                 "AST mutated by formatter on input:\n{code}\nFormatted:\n{formatted}"
             );
         }
+    }
+
+    #[test]
+    fn aligns_bare_equates_without_indenting_the_name() {
+        let input = "\tgpurun equ $81a4f0\ngpuwait\tequ\t$81a50e\nfastvector equ $81a526\nCHANGE_VOLUME EQU\t$4064\n";
+        let expected = "gpurun      equ $81a4f0\ngpuwait     equ $81a50e\nfastvector  equ $81a526\nCHANGE_VOLUME EQU $4064\n";
+        assert_eq!(format_text(input), expected);
+        assert_eq!(format_text(expected), expected);
+    }
+
+    #[test]
+    fn preserves_equate_expressions_and_unrelated_operands() {
+        let result =
+            format_text("mask EqU flags::ready | $10 ; state\nlda equal\ndb \"x equ y\"\n");
+        assert!(result.starts_with("mask        EqU flags::ready | $10"));
+        assert_eq!(result.lines().next().unwrap().find(';'), Some(50));
+        assert!(result.ends_with("                lda equal\n                db \"x equ y\"\n"));
+        assert_eq!(format_text(&result), result);
     }
 
     #[test]
