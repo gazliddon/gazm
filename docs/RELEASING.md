@@ -4,13 +4,13 @@ How to cut a new gazm release and publish binaries for Windows, macOS, and
 Linux. The heavy lifting is automated by GitHub Actions; the only manual step
 you keep control of is actually publishing the GitHub release.
 
-## Proposed 0.13.0 preflight
+## 0.13.0 preflight
 
-- Review the [draft release notes](RELEASE_NOTES_0.13.0.md). The release
+- Review the [release notes](RELEASE_NOTES_0.13.0.md). The release
   workflow generates revision and verification details separately. Include
   the approved user-facing changes alongside those details when publishing.
 - Verify that the intended sibling crates revision is available to CI.
-  The local measurements used `ee8f6b8`. Rebuild and check all 13 Stargate
+  The local measurements used `bae8609`. Rebuild and check all 13 Stargate
   ROMs with the proposed release binary.
 - In the Stargate fixture at `b611933`, `requires-gazm` sits under `[vars]`.
   Move it before the first TOML table when preparing the fixture. Editing the

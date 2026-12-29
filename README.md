@@ -1,14 +1,16 @@
 # Gazm
 
-Gazm is a Rust-based assembler for Motorola 6800-family source, currently targeting 6809 and 6800 programs. It provides a reusable assembler library, a command-line interface, generated opcode/help documentation, and an editor plugin with Tree-sitter support.
+Gazm assembles 6809, 6800, 6502, Z80, 68000 and Jaguar RISC source. It includes a Rust library, a command-line assembler, offline reference material and a Neovim plugin.
 
-See the [draft 0.13.0 release notes](docs/RELEASE_NOTES_0.13.0.md) for changes since v0.12.2.
+See the [0.13.0 release notes](docs/RELEASE_NOTES_0.13.0.md) for changes since v0.12.2 and upgrade guidance.
 
 The project is a Cargo workspace:
 
 | Package | Purpose |
 | --- | --- |
 | `gazm` | Assembler library and `gazm` CLI |
+| `gazm-ir` | Assembly expressions, layout and emission |
+| `gazm-metadata` | Reader for debugger metadata |
 | `makehelp` | Build-time generator for embedded help text |
 | `gazm-plugin` | Neovim Lua integration and Tree-sitter grammar |
 

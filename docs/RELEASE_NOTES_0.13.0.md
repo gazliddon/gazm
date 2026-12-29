@@ -1,21 +1,26 @@
-# Gazm 0.13.0 — draft release notes
+# Gazm 0.13.0
 
-Proposed minor release after v0.12.2. The assembler currently reports 0.12.2.
+This release adds expression functions, dependency-aware builds and a project-local IR cache. The offline manual and source analysis API support editors and assembly tooling.
+
+## Migrating from 0.12.2
+
+- Add `.gazm/` to `.gitignore`. Builds and checks share `.gazm/ir-v1/` beside the configuration. Use `--no-cache` when cache contents are untrusted or when repeatedly editing a single large file. Delete the cache directory to start fresh.
+- Put `requires-gazm = "0.13.0"` above the first TOML table in projects that adopt the new syntax. Existing projects can keep their current minimum.
+- Rebuild the editor grammar for function highlighting and restart the language server. Run `gazm docs build --out manual` to export the reference matching the new executable.
+- Run `gazm build` before checking a project that needs generated inputs. Each consumer waits for its declared producers. A check reads existing files and leaves project outputs untouched.
 
 ## Faster assembly
 
 Gazm parses each file directly into an immutable indexed tree. Repeated
 includes share syntax while keeping their own scopes and edits. The parser
-emits postfix expressions, and sizing produces a plan that the binary writer
-can replay. Indexed scope searches and interned labels reduce repeated work.
+emits postfix expressions, and the assembly IR handles layout and emission on all six backends. Indexed scope searches and interned labels reduce repeated work.
 
 Checks and builds without metadata skip the address-to-source map. Data
 directives now produce one mapping per emission, fixing reversed logical
 and physical addresses in debugger lookups after `put`. Rebuild existing
 metadata bundles to pick up the correction.
 
-Multi-target checks and builds now start all targets before waiting for
-results. Diagnostics and timing rows stay in configuration order. Give
+Independent targets share the Rayon worker pool. Diagnostics and timing rows stay in configuration order. Give
 concurrent targets distinct output paths.
 
 Gazm now uses generated Z80 instruction tables for parsing, sizing and
@@ -23,22 +28,10 @@ emission. Repeated `EX AF,AF'` instructions assemble correctly. Indexed
 operands such as `LD A,(IX)` use a zero displacement, and `OUT0 (n),r`
 now accepts the register after the port.
 
-For trusted 6502, 6800, 6809, Z80, 68000 and JRISC projects, try the optional persistent cache.
-
-```sh
-gazm check --ast-cache -v
-gazm build --ast-cache -v
-```
-
-The first command populates `.gazm/ast-v1/`. The second can reuse the parsed
-files. Gazm still reads source contents, resolves includes and symbols, sizes
-instructions, emits bytes and checks references. Use `--no-cache` to skip both
-caches. See the [Stargate](CHECK_PERFORMANCE.md) and [T2K](T2K_AST_CACHE.md) results.
-
-By default, builds and checks share file IR in `.gazm/ir-v1/` beside the config.
-Set `GAZM_CACHE_DIR` to override the location. Use `--file-ir` to run the
-same lowering without persistence. See [file IR](FILE_IR.md) for trade-offs
-on warm and edited builds.
+Set `GAZM_CACHE_DIR` to an absolute path to override the IR cache root.
+Use `--file-ir` for in-memory file lowering. The older `--ast-cache` option
+selects the separate parsed-tree cache for trusted projects.
+See [IR measurements](FILE_IR.md) and [T2K cache comparisons](T2K_AST_CACHE.md).
 
 ## Write and test assembly
 
@@ -64,11 +57,11 @@ Stargate template also includes the Orbital Lights raster demo, cooperative
 tasks, object pools and colour cycling. The Robotron template includes an
 SC1 blitter library. List the built-in machines with `gazm new --list`.
 
-## Upgrading
+## Rust API changes
 
-Existing CLI projects can leave the disk cache disabled. For Rust consumers,
+For Rust consumers,
 review explicit `Opts` initialisers for the new `launch_dir`, `skip_lookup`,
-`skip_source_map` and `ast_cache` fields. The library still builds the editor index by default.
+`skip_source_map`, `ast_cache`, `file_ir`, `ir_cache` and `depends_on` fields. The library still builds the editor index by default.
 Code that worked directly with the previous tree representation should use
 the indexed AST API. Source builds need the matching sibling crates.
 
@@ -79,7 +72,7 @@ replacement kind. When the replacement is absent, read the original kind
 from the AST using `entry.node_id`. This replaces `PlanEntry::kind`. Loop
 bindings now use `ThinVec`.
 
-The persistent check worker remains an experiment. This release proposal
+The persistent check worker remains an experiment. This release
 does not install a background process or add a server command.
 
 ## Assembly expressions and generated inputs
@@ -94,3 +87,8 @@ does not install a background process or add a server command.
   still consume the current files on disk.
 - Run `gazm docs build` to export the built-in reference offline. The
   example tests check emitted bytes against independent expectations.
+
+Use `Assembler::assemble_with_facts(opts)` for scoped symbol sites, include
+and macro origins, and emitted byte ranges. See the [metadata contract](METADATA_CONTRACT.md).
+The saved metadata format is unchanged. The matching sibling crates revision
+used for local verification is `bae8609`.
