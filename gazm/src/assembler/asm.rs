@@ -645,9 +645,11 @@ impl Assembler {
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, file)?;
 
         #[cfg(feature = "ir-verify")]
-        let ir = if self.opts.cpu == crate::cpukind::CpuKind::CpuZ80
-            && (cfg!(test)
-                || std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1")))
+        let ir = if matches!(
+            self.opts.cpu,
+            crate::cpukind::CpuKind::CpuZ80 | crate::cpukind::CpuKind::Cpu6809
+        ) && ((cfg!(test) && self.opts.cpu == crate::cpukind::CpuKind::CpuZ80)
+            || std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1")))
         {
             Some(crate::messages::phase("ir_lower", || {
                 super::ir::lower(self, &ast_tree)

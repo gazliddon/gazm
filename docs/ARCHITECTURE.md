@@ -184,5 +184,5 @@ vector. Readers see the same two consecutive versioned envelopes.
 
 ## Experimental assembly IR
 
-See [Assembly IR](ASSEMBLY_IR.md) for the source-independent library, Z80
+See [Assembly IR](ASSEMBLY_IR.md) for the source-independent library, Z80 and 6809
 verification mode, measurements and remaining migration work.

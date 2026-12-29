@@ -9,6 +9,7 @@ pub(crate) struct Z80 {
 }
 
 impl Instruction for Z80 {
+    type State = ();
     fn size(&self) -> usize {
         ROWS[self.id.0].size
     }

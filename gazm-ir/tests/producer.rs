@@ -3,6 +3,7 @@ use gazm_ir::{Context, Error, Failure, Format, Instruction, Op, Program, Stateme
 
 struct Branch(Value);
 impl Instruction for Branch {
+    type State = ();
     fn size(&self) -> usize {
         2
     }
@@ -17,11 +18,12 @@ type Module = Program<u32, Branch>;
 fn forward_label_and_per_visit_pc() {
     let mut p = Module::default();
     let end = p.label().unwrap();
-    p.push(1, Op::Origin(0x100));
+    p.push(1, Op::Origin(Value::Constant(0x100)));
     p.push(
         2,
         Op::Repeat {
-            count: 2,
+            count: Value::Constant(2),
+            index: None,
             body: Box::new([Statement {
                 source: 3,
                 op: Op::Instruction(Branch(Value::Address(end))),
@@ -55,10 +57,14 @@ fn expansion_and_address_overflow_are_bounded() {
     p.push(
         1,
         Op::Repeat {
-            count: usize::MAX,
+            count: Value::Constant(i64::MAX),
+            index: None,
             body: Box::new([Statement {
                 source: 2,
-                op: Op::Reserve(0),
+                op: Op::Reserve {
+                    count: Value::Constant(0),
+                    width: 1,
+                },
             }]),
         },
     );
@@ -70,8 +76,14 @@ fn expansion_and_address_overflow_are_bounded() {
         })
     ));
     p.body.clear();
-    p.push(3, Op::Origin(usize::MAX));
-    p.push(4, Op::Reserve(1));
+    p.push(3, Op::Origin(Value::Constant(1)));
+    p.push(
+        4,
+        Op::Reserve {
+            count: Value::Constant(1),
+            width: usize::MAX,
+        },
+    );
     assert!(matches!(
         p.layout(100),
         Err(Failure {
@@ -117,9 +129,15 @@ fn postfix_uses_final_label_addresses_and_rejects_bad_stacks() {
     let distance = p
         .expression(&[Push(Value::Address(end)), Push(Value::Pc), Binary(Sub)])
         .unwrap();
-    p.push(1, Op::Origin(0x200));
+    p.push(1, Op::Origin(Value::Constant(0x200)));
     p.push(2, Op::Data(Format::WordBe, Box::new([distance])));
-    p.push(3, Op::Reserve(256));
+    p.push(
+        3,
+        Op::Reserve {
+            count: Value::Constant(256),
+            width: 1,
+        },
+    );
     p.push(4, Op::Label(end));
     let mut output = Vec::new();
     p.layout(4)
@@ -147,6 +165,7 @@ fn duplicate_label_and_encoder_size_drift_are_errors() {
     ));
     struct WrongSize;
     impl Instruction for WrongSize {
+        type State = ();
         fn size(&self) -> usize {
             2
         }

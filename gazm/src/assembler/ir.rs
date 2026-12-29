@@ -1,22 +1,52 @@
-//! Differential Z80 path. Lower before the normal sizer binds any addresses.
+//! Differential assembly path. Lower before the normal sizer binds any addresses.
 //! The verifier can consult the old plan, but IR layout and encoding cannot.
 use super::{Assembler, AssemblyPlan};
 use crate::{
+    cpu6809::{frontend::NodeKind6809, ir::M6809},
     cpu_z80::{frontend::NodeKindZ80, ir::Z80},
     frontend::{AstNodeKind, CpuSpecific, LabelDefinition},
     gazmsymbols::SymbolScopeId,
     semantic::{Ast, AstNodeId, AstNodeRef},
 };
 
-use gazm_ir::{Error, Format, Label, Op, Program, Term, Value};
+use gazm_ir::{Context, Error, Format, Instruction, Label, Op, Program, Term, Value};
 use std::collections::HashMap;
 
-type Module = Program<AstNodeId, Z80>;
+pub(super) enum Target {
+    Z80(Z80),
+    M6809(M6809),
+}
+impl Instruction for Target {
+    type State = Option<u8>;
+    fn select(&self, ctx: &Context<'_>, state: &mut Self::State) -> Result<Option<Self>, Error> {
+        match self {
+            Self::Z80(_) => Ok(None),
+            Self::M6809(i) => Ok(i.select(ctx, state)?.map(Self::M6809)),
+        }
+    }
+    fn size(&self) -> usize {
+        match self {
+            Self::Z80(i) => i.size(),
+            Self::M6809(i) => i.size(),
+        }
+    }
+    fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::Z80(i) => i.encode(ctx, out),
+            Self::M6809(i) => i.encode(ctx, out),
+        }
+    }
+}
+type Module = Program<AstNodeId, Target>;
 
 struct Lower<'a> {
     asm: &'a Assembler,
+    tree: &'a Ast,
+    slots: Vec<SymbolScopeId>,
+    active: Vec<AstNodeId>,
     scope: u64,
     labels: HashMap<SymbolScopeId, Label>,
+    sections: HashMap<String, u32>,
     module: Module,
 }
 
@@ -45,6 +75,11 @@ impl Lower<'_> {
         use AstNodeKind::*;
         let reader = self.asm.get_symbols().get_reader(self.scope);
         let term = match &node.value().item {
+            Call(name) if name == "sizeof" => Term::Push(Value::Constant(
+                self.asm
+                    .eval_node(node, self.scope)
+                    .map_err(|e| e.to_string())?,
+            )),
             Num(n, _) => Term::Push(Value::Constant(*n)),
             Pc => Term::Push(Value::Pc),
             PostFixExpr => {
@@ -69,6 +104,10 @@ impl Lower<'_> {
                     }
                 }
                 .map_err(|e| format!("{e:?}"))?;
+                if let Some(slot) = self.slots.iter().rposition(|id| *id == symbol.symbol_id) {
+                    terms.push(Term::Push(Value::Binding(slot as u32)));
+                    return Ok(());
+                }
                 Term::Push(match symbol.value {
                     Some(n) => Value::Constant(n),
                     None => Value::Address(self.label(symbol.symbol_id)?),
@@ -94,50 +133,120 @@ impl Lower<'_> {
                 }
                 return Ok(());
             }
+            Assert(_) | Log(_) | Exec | Import | StructDef(_) | IncBinRef(_) => return Ok(()),
+            Section(name) => {
+                let next = self.sections.len() as u32;
+                let id = *self.sections.entry(name.clone()).or_insert(next);
+                let start = node.first_child().map(|n| self.value(n)).transpose()?;
+                Op::Section { id, start }
+            }
             ScopeId(id) => {
                 self.scope = *id;
                 return Ok(());
             }
-            AssignmentFromPc(LabelDefinition::Scoped(id)) if node.first_child().is_none() => {
-                Op::Label(self.label(*id)?)
-            }
-            Org | ReserveBytes | ReserveWords | ReserveLongs => {
-                let n = self
-                    .asm
-                    .eval_first_arg(node, self.scope)
-                    .map_err(|e| e.to_string())?
-                    .0;
-                let n = usize::try_from(n).map_err(|_| "negative origin or reservation")?;
-                match node.value().item {
-                    Org => Op::Origin(n),
-                    ReserveWords => Op::Reserve(n.checked_mul(2).ok_or("reservation overflow")?),
-                    ReserveLongs => Op::Reserve(n.checked_mul(4).ok_or("reservation overflow")?),
-                    _ => Op::Reserve(n),
+            AssignmentFromPc(LabelDefinition::Scoped(id)) => {
+                let label = self.label(*id)?;
+                if let Some(expr) = node.first_child() {
+                    Op::Define(label, self.value(expr)?)
+                } else {
+                    Op::Label(label)
                 }
             }
-            Repeat { index: None } => {
-                let mut children = node.children();
-                let count = self
-                    .asm
-                    .eval_node(children.next().ok_or("missing repeat count")?, self.scope)
-                    .map_err(|e| e.to_string())?;
-                let count = usize::try_from(count).map_err(|_| "negative repeat count")?;
+            Org | ReserveBytes | ReserveWords | ReserveLongs => {
+                let count = self.value(node.first_child().ok_or("missing layout operand")?)?;
+                match node.value().item {
+                    Org => Op::Origin(count),
+                    ReserveWords => Op::Reserve { count, width: 2 },
+                    ReserveLongs => Op::Reserve { count, width: 4 },
+                    _ => Op::Reserve { count, width: 1 },
+                }
+            }
+            MacroDef(..) => return Ok(()),
+            MacroCallProcessed {
+                scope_id,
+                macro_id,
+                params_vec_of_id,
+            } => {
+                if self.active.len() >= 64 || self.active.contains(macro_id) {
+                    return Err("recursive or too deeply nested IR macro".into());
+                }
+                let base = self.slots.len();
+                let args = node
+                    .children()
+                    .enumerate()
+                    .map(|(i, child)| Ok(((base + i) as u32, self.value(child)?)))
+                    .collect::<Result<Box<[_]>, String>>()?;
+                if args.len() != params_vec_of_id.len() {
+                    return Err("macro arity mismatch".into());
+                }
+                let caller = self.scope;
+                self.active.push(*macro_id);
+                self.scope = *scope_id;
+                self.slots.extend(params_vec_of_id.iter().copied());
                 let start = self.module.body.len();
-                if count != 0 {
+                let definition = self.tree.tree.get(*macro_id).ok_or("missing macro body")?;
+                for child in definition.children() {
+                    self.lower(child)?;
+                }
+                self.slots.truncate(base);
+                self.scope = caller;
+                self.active.pop();
+                Op::Call {
+                    args,
+                    body: self.module.body.split_off(start).into_boxed_slice(),
+                }
+            }
+            Repeat { index } => {
+                let mut children = node.children();
+                let count = self.value(children.next().ok_or("missing repeat count")?)?;
+                let start = self.module.body.len();
+                let base = self.slots.len();
+                let index = index.as_deref().and_then(|name| {
+                    let reader = self.asm.get_symbols().get_reader(self.scope);
+                    let id = reader.get_symbol_info(name).ok()?.symbol_id;
+                    self.slots.push(id);
+                    Some(base as u32)
+                });
+                if !matches!(count, Value::Constant(n) if n<=0) {
                     for child in children {
                         self.lower(child)?;
                     }
                 }
+                self.slots.truncate(base);
                 let body = self.module.body.split_off(start).into_boxed_slice();
-                Op::Repeat { count, body }
+                Op::Repeat { count, index, body }
+            }
+            TargetSpecific(CpuSpecific::Cpu6809(kind)) => {
+                let arg = || node.first_child().ok_or("missing operand");
+                let ins = match kind {
+                    NodeKind6809::SetDp => M6809::SetDp(self.value(arg()?)?),
+                    NodeKind6809::OpCode(id, mode) => {
+                        let value = match node.first_child() {
+                            Some(child) => Some(match &child.value().item {
+                                TargetSpecific(CpuSpecific::Cpu6809(
+                                    NodeKind6809::RegisterSet(regs),
+                                )) => Value::Constant(crate::cpu6809::ir::mask(regs) as i64),
+                                _ => self.value(child)?,
+                            }),
+                            None => None,
+                        };
+                        M6809::Op {
+                            id: *id,
+                            mode: *mode,
+                            arg: value,
+                        }
+                    }
+                    _ => return Err("unexpected 6809 operand".into()),
+                };
+                Op::Instruction(Target::M6809(ins))
             }
             LiteralBytes(bytes) => Op::Bytes(bytes.clone()),
             EmitString(text) => Op::Bytes(text.as_bytes().into()),
             EmitBytes(_) | EmitWords(_) => {
-                let format = if matches!(node.value().item, EmitBytes(_)) {
-                    Format::Byte
-                } else {
-                    Format::WordLe
+                let format = match (&node.value().item, self.asm.opts.cpu.endianness()) {
+                    (EmitBytes(_), _) => Format::Byte,
+                    (_, crate::cpukind::Endianness::Big) => Format::WordBe,
+                    _ => Format::WordLe,
                 };
                 let values = node
                     .children()
@@ -151,11 +260,11 @@ impl Lower<'_> {
                     *args.get_mut(i).ok_or("too many instruction arguments")? =
                         Some(self.value(child)?);
                 }
-                Op::Instruction(Z80 {
+                Op::Instruction(Target::Z80(Z80 {
                     id: *id,
                     operands: *operands,
                     args,
-                })
+                }))
             }
             // Equates were resolved by semantics. File writes stay with
             // the normal driver so verification never writes a second ROM.
@@ -175,8 +284,12 @@ impl Lower<'_> {
 pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Module, String> {
     let mut lower = Lower {
         asm,
+        tree,
+        slots: Vec::new(),
+        active: Vec::new(),
         scope: asm.get_symbols().get_root_scope_id(),
         labels: HashMap::new(),
+        sections: HashMap::new(),
         module: Module::default(),
     };
     lower.lower(tree.tree.root())?;
@@ -184,12 +297,13 @@ pub(super) fn lower(asm: &Assembler, tree: &Ast) -> Result<Module, String> {
 }
 
 pub(super) fn verify(
-    layout: &gazm_ir::Layout<AstNodeId, Z80>,
+    layout: &gazm_ir::Layout<AstNodeId, Target>,
     asm: &Assembler,
     tree: &Ast,
     plan: &AssemblyPlan,
 ) -> Result<(), String> {
     use AstNodeKind::*;
+    let mut mismatch = None;
     let mut expected = plan.iter().filter_map(|(entry, fixup)| {
         let kind = fixup.unwrap_or(&tree.tree.get(entry.node_id)?.value().item);
         matches!(
@@ -201,18 +315,32 @@ pub(super) fn verify(
     let binary = asm.get_binary();
     layout
         .emit(|id, pc, bytes| {
-            if expected.next() != Some((id, pc))
-                || binary.data.get(pc..pc + bytes.len()) != Some(bytes)
+            let previous = expected.next();
+            if previous != Some((id, pc)) {
+                mismatch = Some(format!(
+                    "expected {previous:?}, IR selected {id:?} at ${pc:04X}"
+                ));
+                return Err(Error::SizeMismatch);
+            }
+            if let Some((offset, byte)) = bytes
+                .iter()
+                .enumerate()
+                .find(|(i, b)| binary.data.get(pc + i) != Some(*b))
             {
+                let addr = pc + offset;
+                mismatch = Some(format!(
+                    "at ${addr:04X} IR emitted ${byte:02X}, original byte {:?}",
+                    binary.data.get(addr)
+                ));
                 return Err(Error::SizeMismatch);
             }
             Ok(())
         })
         .map_err(|e| {
             format!(
-                "IR verification at {:?}: {:?}",
-                tree.tree.get(e.source).map(|n| n.value().pos.clone()),
-                e.error
+                "IR verification at {:?}: {}",
+                tree.tree.get(e.source).map(|n| n.value().pos),
+                mismatch.unwrap_or_else(|| format!("{:?}", e.error))
             )
         })?;
     if expected.next().is_some() || layout.end_pc() != binary.get_write_address() {
