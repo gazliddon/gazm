@@ -9,6 +9,7 @@ mod commands;
 mod directives;
 mod error;
 mod expr;
+pub(crate) mod file_ir;
 mod gazmunraveller;
 mod identifier;
 mod indexed_tree;

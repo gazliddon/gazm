@@ -6,6 +6,10 @@ mod compile;
 mod edit;
 mod evaluator;
 mod ir;
+
+pub(crate) fn supports_file_ir(cpu: crate::cpukind::CpuKind) -> bool {
+    matches!(ir::Mode::select(cpu), Ok(ir::Mode::Ir))
+}
 mod opcodes;
 mod plan;
 mod scopes;

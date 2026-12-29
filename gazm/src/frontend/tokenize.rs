@@ -91,7 +91,10 @@ impl TryInto<TokenizeResult> for TokenizeRequest {
 
 impl TokenizeRequest {
     pub fn to_result(mut self) -> TokenizeResult {
-        let (tree, errors) = self.tokenize();
+        let (mut tree, errors) = self.tokenize();
+        if self.opts.uses_file_ir() && tree.program.is_none() && !errors.has_errors() {
+            super::file_ir::lower(&mut tree, self.opts.cpu);
+        }
         self.finish(tree, errors)
     }
 
@@ -118,24 +121,29 @@ impl TokenizeRequest {
         }
     }
 
-    pub fn tokenize(&mut self) -> (AstTree, NewErrorCollector<FrontEndError>) {
-        use crate::frontend::{lex_for_parser, LexErrorKind};
-
+    /// Positions in a parsed or cached tree refer to the expanded input.
+    pub(super) fn expanded_source(&self) -> Option<String> {
         // The JRISC backend uses rmac-style text macros (`MACRO name` /
         // `ENDM` with `\1`..`\N` parameters and `\~label` local labels),
         // which no token-level grammar can express. Expand them on the
         // source text first; the lexer never sees a backslash.
         // Retain the original snapshot on the request for cache validation.
-        let mut source = &self.source_file;
-        let expanded_file;
-        if self.opts.cpu == crate::cpukind::CpuKind::CpuJagrisc {
-            let expanded =
-                crate::cpujrisc::preprocess::expand_jrisc_macros(source.get_entire_source());
-            if expanded != source.get_entire_source() {
-                expanded_file = SourceFile::new(&source.file, &expanded, source.file_id);
-                source = &expanded_file;
-            }
+        if self.opts.cpu != crate::cpukind::CpuKind::CpuJagrisc {
+            return None;
         }
+        let text = self.source_file.get_entire_source();
+        let expanded = crate::cpujrisc::preprocess::expand_jrisc_macros(text);
+        (expanded != text).then_some(expanded)
+    }
+
+    pub fn tokenize(&mut self) -> (AstTree, NewErrorCollector<FrontEndError>) {
+        use crate::frontend::{lex_for_parser, LexErrorKind};
+
+        let source = &self.source_file;
+        let expanded_file = self
+            .expanded_source()
+            .map(|expanded| SourceFile::new(&source.file, &expanded, source.file_id));
+        let source = expanded_file.as_ref().unwrap_or(source);
 
         let item = AstNodeKind::TokenizedFile(source.file.clone(), self.parent.clone());
         let mut errors: NewErrorCollector<FrontEndError> =
@@ -693,7 +701,7 @@ fn tokenize_project(
                 }
             };
             if hit {
-                crate::messages::record_ast_cache_hit();
+                crate::messages::record_disk_cache_hit(ctx.opts.ir_cache);
             }
             let request = &tokens.request;
             let site = request.opt_pos.unwrap_or_default();

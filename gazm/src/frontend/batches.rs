@@ -33,6 +33,14 @@ fn boundaries(tokens: &[Token], count: usize) -> Vec<usize> {
     cuts
 }
 
+fn finish_chunk(request: &TokenizeRequest, arena: ParseArena) -> AstTree {
+    let mut tree = arena.finish();
+    if request.opts.uses_file_ir() {
+        super::file_ir::lower(&mut tree, request.opts.cpu);
+    }
+    tree
+}
+
 fn parse_batch(
     request: &TokenizeRequest,
     source: &SourceFile,
@@ -55,7 +63,7 @@ fn parse_batch(
         arena.commit(node);
         span = rest;
     }
-    Some(arena.finish())
+    Some(finish_chunk(request, arena))
 }
 
 fn run_jobs<T: Send>(
@@ -197,7 +205,7 @@ fn stream_window(
         }
         commit_chunk(&inputs, &chunk, len)?;
     }
-    Some((arena.finish(), pos))
+    Some((finish_chunk(request, arena), pos))
 }
 
 pub(super) fn parse_streaming(
@@ -269,7 +277,7 @@ pub(super) fn parse_batches(
     Some(finish(parts?, item, tokens.last()?.extra.pos))
 }
 
-fn finish(parts: Vec<AstTree>, item: &AstNodeKind, pos: Position) -> AstTree {
+fn finish(mut parts: Vec<AstTree>, item: &AstNodeKind, pos: Position) -> AstTree {
     #[cfg(feature = "frontend-profile")]
     let started = std::time::Instant::now();
 
@@ -282,6 +290,9 @@ fn finish(parts: Vec<AstTree>, item: &AstNodeKind, pos: Position) -> AstTree {
         },
         size,
     );
+    if parts.first().is_some_and(|part| part.program.is_some()) {
+        tree.program = Some(Box::new(super::file_ir::merge(&mut parts)));
+    }
     for part in parts {
         tree.append_batch(part);
     }

@@ -98,6 +98,12 @@ pub struct Opts {
     /// Opt in to the project-local parsed file cache.
     #[serde(skip)]
     pub ast_cache: bool,
+    /// Experimental per-file instruction and expression lowering.
+    #[serde(skip)]
+    pub file_ir: bool,
+    /// Reuse file-local IR across invocations for trusted inputs.
+    #[serde(skip)]
+    pub ir_cache: bool,
     pub bin_references: Vec<BinReference>,
     pub cpu: crate::cpukind::CpuKind,
 
@@ -125,6 +131,10 @@ pub struct Opts {
 }
 
 impl Opts {
+    pub(crate) fn uses_file_ir(&self) -> bool {
+        self.file_ir || self.ir_cache
+    }
+
     /// Apply after selecting the CLI target. Library checks (including the
     /// debugger and agent tools) can still inspect both indexes by default.
     pub fn configure_batch(&mut self) {
@@ -173,6 +183,8 @@ impl Default for Opts {
             skip_lookup: false,
             skip_source_map: false,
             ast_cache: false,
+            file_ir: false,
+            ir_cache: false,
             verbose_errors: false,
             error_mismatches: false,
             build_type: BuildType::Build,

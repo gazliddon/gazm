@@ -524,6 +524,10 @@ impl<'a> AstCtx<'a> {
                 // Preserve the preorder number used in macro scope names after detachment.
                 defs.work.record(node, ordinal);
                 ordinal += 1;
+                // Macro scope names must be independent of operand compaction.
+                if let AstNodeKind::FileOp { folded, .. } = node.value().item {
+                    ordinal += folded as usize;
+                }
             }
         }
         for id in docs {

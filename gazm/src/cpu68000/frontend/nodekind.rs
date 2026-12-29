@@ -4,7 +4,7 @@ use crate::frontend::CpuSpecific;
 /// One parsed effective-address operand, MadMac style. Expression-bearing
 /// forms (displacements, absolutes, immediates, branch targets) carry the
 /// expression as a child node of the `OpCode` node, in operand order.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum Ea68000 {
     Dn(u8),
     An(u8),
@@ -55,7 +55,7 @@ pub type MovemList = Vec<(u8, u8, u8)>;
 /// The two parsed operands of an instruction, plus the chosen table row.
 /// Expression children are attached to the `OpCode` node in order: op1's
 /// expression (if any), then op2's.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone)]
 pub struct Instr68000 {
     pub op1: Option<Operand68000>,
     pub op2: Option<Operand68000>,
@@ -64,7 +64,7 @@ pub struct Instr68000 {
     pub short: bool,
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone)]
 pub enum Operand68000 {
     Ea(Ea68000),
     Movem(MovemList),
@@ -89,7 +89,7 @@ impl Operand68000 {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Default)]
 pub enum NodeKind68000 {
     #[default]
     Illegal,

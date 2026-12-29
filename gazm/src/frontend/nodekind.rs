@@ -17,10 +17,7 @@ pub enum CpuSpecific {
     Cpu6800(NodeKind6800),
     Cpu6502(crate::cpu6502::Op),
     CpuZ80(NodeKindZ80),
-    // Keep skipped variants last so bincode and Serde agree on variant indices.
-    #[serde(skip)]
     Cpu68000(crate::cpu68000::frontend::NodeKind68000),
-    #[serde(skip)]
     CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc),
 }
 
@@ -201,6 +198,11 @@ pub enum AstNodeKind {
     /// `log <message>` — print a message during assembly (sizing time).
     /// Children: the message's value expressions (see `MsgPart`).
     Log(Vec<MsgPart>),
+    /// File-local operation index and number of folded syntax nodes.
+    FileOp {
+        index: u32,
+        folded: u32,
+    },
     // Keep non-parser variants last. Bincode uses ordinal tags and
     // serde omits skipped variants when decoding.
     #[serde(skip)]

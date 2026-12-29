@@ -19,7 +19,7 @@ use unraveler::{alt, Collection, Parser};
 
 /// A register operand position: a literal `rN` or an expression child
 /// (REGEQU/EQU name) that must evaluate to 0..31.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum JriscReg {
     Lit(u8),
     Expr(usize),
@@ -27,7 +27,7 @@ pub enum JriscReg {
 
 /// A JRISC operand. Expression-bearing operands consume the instruction
 /// node's children in order; the index records the child slot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum JriscOperand {
     /// A literal `r0..r31` register — no expression child.
     RegLit(u8),
@@ -49,15 +49,56 @@ pub enum JriscOperand {
 }
 
 /// A parsed JRISC instruction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct JriscInsnAst {
+    #[serde(with = "opcode_row")]
     pub op: &'static JriscOp,
     pub op1: Option<JriscOperand>,
     pub op2: Option<JriscOperand>,
 }
 
+// GPU and DSP mnemonics can share an opcode. Store the unique table row
+// and recover the static reference from this executable's instruction set.
+mod opcode_row {
+    use crate::cpujrisc::isa::{JriscOp, OPS};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(op: &JriscOp, serializer: S) -> Result<S::Ok, S::Error> {
+        let row = OPS
+            .iter()
+            .position(|candidate| candidate == op)
+            .ok_or_else(|| serde::ser::Error::custom("unknown JRISC instruction"))?;
+        serializer.serialize_u32(row as u32)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<&'static JriscOp, D::Error> {
+        let row = u32::deserialize(deserializer)?;
+        OPS.get(row as usize)
+            .ok_or_else(|| serde::de::Error::custom("invalid JRISC instruction row"))
+    }
+    #[test]
+    fn cache_preserves_distinct_rows_with_shared_opcodes() {
+        use super::JriscInsnAst;
+        for op in OPS {
+            let instruction = JriscInsnAst {
+                op,
+                op1: None,
+                op2: None,
+            };
+            let bytes = bincode::serialize(&instruction).unwrap();
+            let decoded: JriscInsnAst = bincode::deserialize(&bytes).unwrap();
+            assert!(std::ptr::eq(decoded.op, op));
+        }
+        let mut invalid = [0; 6];
+        invalid[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(bincode::deserialize::<JriscInsnAst>(&invalid).is_err());
+    }
+}
+
 /// The JRISC node kinds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum NodeKindJrisc {
     OpCode(JriscInsnAst),
 }

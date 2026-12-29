@@ -11,3 +11,4 @@
 /tests/raster/snap/
 /tests/raster/sta/
 /tests/runtime/build/
+.gazm/

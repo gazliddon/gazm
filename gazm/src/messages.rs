@@ -36,6 +36,7 @@ pub struct TimingReport {
     pub source_files: usize,
     pub source_lines: usize,
     pub ast_cache_hits: usize,
+    pub ir_cache_hits: usize,
     pub token_cache_hits: usize,
     pub token_cache_misses: usize,
 }
@@ -127,10 +128,14 @@ pub fn record_parse_stats(source_files: usize, source_lines: usize) {
     });
 }
 
-pub fn record_ast_cache_hit() {
+pub fn record_disk_cache_hit(ir: bool) {
     CAPTURED_TIMING.with(|timing| {
         if let Some(report) = timing.borrow_mut().as_mut() {
-            report.ast_cache_hits += 1;
+            if ir {
+                report.ir_cache_hits += 1;
+            } else {
+                report.ast_cache_hits += 1;
+            }
         }
     });
 }

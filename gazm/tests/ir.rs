@@ -18,21 +18,40 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
     .unwrap();
     fs::write(dir.join("data.bin"), [1, 2, 3, 4]).unwrap();
     let mut previous = None;
-    for mode in ["GAZM_LEGACY", "GAZM_VERIFY_IR", "default"] {
+    for mode in [
+        "GAZM_LEGACY",
+        "GAZM_VERIFY_IR",
+        "uncached",
+        "file",
+        "cold",
+        "warm",
+        "explicit",
+    ] {
         let times = format!("{mode}.jsonl");
         let mut command = Command::new(env!("CARGO_BIN_EXE_gazm"));
         command
             .current_dir(&dir)
+            .env("GAZM_CACHE_DIR", dir.join("cache"))
             .env_remove("GAZM_LEGACY")
             .env_remove("GAZM_IR_ONLY")
             .env_remove("GAZM_VERIFY_IR");
-        if mode != "default" {
+        if mode.starts_with("GAZM_") {
             command.env(mode, "1");
         }
-        let result = command
-            .args(["build", "--timings", &times])
-            .output()
-            .unwrap();
+        command.arg("build");
+        match mode {
+            "file" => {
+                command.arg("--file-ir");
+            }
+            "uncached" => {
+                command.arg("--no-cache");
+            }
+            "explicit" => {
+                command.arg("--ir-cache");
+            }
+            _ => {}
+        }
+        let result = command.args(["--timings", &times]).output().unwrap();
         assert!(
             result.status.success(),
             "{}{}",
@@ -71,7 +90,15 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
         if let Some(expected) = previous.replace(metadata.clone()) {
             assert_eq!(metadata, expected);
         }
-        let standalone = mode == "default";
+        let standalone = !mode.starts_with("GAZM_");
+        assert_eq!(
+            report["ir_cache_hits"],
+            if matches!(mode, "warm" | "explicit") {
+                1
+            } else {
+                0
+            }
+        );
         assert_eq!(
             report["phases_ms"]["ir_verify"].is_number(),
             mode == "GAZM_VERIFY_IR"
@@ -289,6 +316,7 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
         }
         let result = command
             .current_dir(&dir)
+            .env("GAZM_CACHE_DIR", dir.join("cache"))
             .env_remove("GAZM_VERIFY_IR")
             .env_remove("GAZM_LEGACY")
             .arg("build")
@@ -437,4 +465,18 @@ fn skipped_binary_include_can_be_missing() {
         r#"    if 0 { incbin "absent.bin" } else { fcb 42 }"#,
         &[42],
     );
+}
+
+#[test]
+fn large_files_preserve_relocations_and_order_across_chunks() {
+    // Cross both the streaming threshold and multiple cache record blocks.
+    let mut program = String::from("begin: nop\n");
+    let mut bytes = vec![0x12];
+    for i in 0..5000 {
+        program.push_str(&format!("    fcb {i} & 255 ; chunk boundary test\n"));
+        bytes.push(i as u8);
+    }
+    program.push_str("    fdb begin\n");
+    bytes.extend([0x10, 0]);
+    verify("Cpu6809", "many-chunks", &program, &bytes);
 }

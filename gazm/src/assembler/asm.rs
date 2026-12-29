@@ -637,6 +637,18 @@ impl Assembler {
 
     fn assemble_project(&mut self) -> GResult<()> {
         let mode = super::ir::Mode::select(self.opts.cpu)?;
+        if self.opts.uses_file_ir()
+            && (mode != super::ir::Mode::Ir
+                || self.opts.ast_cache
+                || !self.opts.skip_lookup
+                || self.opts.ast_file.is_some())
+        {
+            return Err(
+                "File IR needs batch IR assembly without legacy verification or AST output"
+                    .to_string()
+                    .into(),
+            );
+        }
         self.tokenize_project()?;
         let file = self.get_project_file()?;
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, &file)?;

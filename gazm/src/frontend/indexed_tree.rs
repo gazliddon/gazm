@@ -68,6 +68,7 @@ pub struct IndexedTree<T> {
     links: Vec<Links>,
     slots: Vec<Slot>,
     instances: Vec<Instance<T>>,
+    pub(crate) program: Option<Box<super::file_ir::Program>>,
 }
 
 impl<T> IndexedTree<T> {
@@ -81,9 +82,20 @@ impl<T> IndexedTree<T> {
             links: Vec::with_capacity(nodes),
             slots: Vec::new(),
             instances: Vec::new(),
+            program: None,
         };
         tree.orphan(root);
         tree
+    }
+
+    pub(super) fn from_values(values: Vec<T>) -> Self {
+        Self {
+            links: vec![Links::default(); values.len()],
+            values,
+            slots: Vec::new(),
+            instances: Vec::new(),
+            program: None,
+        }
     }
 
     pub fn root(&self) -> NodeRef<'_, T> {
@@ -105,7 +117,8 @@ impl<T> IndexedTree<T> {
     /// Heap capacity of this tree's arenas, excluding nested payloads and
     /// shared file trees. The heap benchmark counts each cached file once.
     pub fn arena_bytes(&self) -> usize {
-        self.values.capacity() * std::mem::size_of::<T>()
+        self.program.as_ref().map_or(0, |p| p.arena_bytes())
+            + self.values.capacity() * std::mem::size_of::<T>()
             + self.links.capacity() * std::mem::size_of::<Links>()
             + self.slots.capacity() * std::mem::size_of::<Slot>()
             + self.instances.capacity() * std::mem::size_of::<Instance<T>>()
@@ -122,6 +135,7 @@ impl<T> IndexedTree<T> {
             links: Vec::with_capacity(nodes),
             slots: Vec::with_capacity(nodes),
             instances: Vec::new(),
+            program: None,
         };
         tree.attach_file(file);
         tree
@@ -150,6 +164,14 @@ impl<T> IndexedTree<T> {
         self.links
             .extend(file.links.iter().map(|links| links.shifted(base as u32)));
         NodeId::at(base)
+    }
+
+    #[inline(always)]
+    pub(crate) fn program_for(&self, id: NodeId) -> Option<&super::file_ir::Program> {
+        match self.slots.get(id.index()) {
+            Some(Slot::File(i)) => self.instances[*i as usize].file.program.as_deref(),
+            _ => self.program.as_deref(),
+        }
     }
 
     #[inline(always)]

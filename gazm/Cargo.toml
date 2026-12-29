@@ -5,7 +5,7 @@ edition = "2021"
 authors= ["Gaz Liddon"]
 
 [dependencies]
-gazm-ir = { path = "../gazm-ir" }
+gazm-ir = { path = "../gazm-ir", features = ["serde"] }
 miniz_oxide = "0.9"
 anyhow="1.0.104"
 ariadne = "0.6"

@@ -117,6 +117,12 @@ fn print_timing_report(rows: &[(Opts, TimingReport)]) {
             format_duration(total)
         );
         eprintln!("       {target} ({} plan entries)", report.plan_entries);
+        if opts.ir_cache {
+            eprintln!(
+                "         Disk IR hits: {}/{}",
+                report.ir_cache_hits, report.token_cache_misses
+            );
+        }
         if opts.ast_cache {
             eprintln!(
                 "         Disk AST hits: {}/{}",
@@ -143,6 +149,7 @@ struct TimingRecord<'a> {
     source_files: usize,
     source_lines: usize,
     ast_cache_hits: usize,
+    ir_cache_hits: usize,
     token_cache_hits: usize,
     token_cache_misses: usize,
     lexing_ms: Option<f64>,
@@ -186,6 +193,7 @@ fn append_timing_history(
             source_files: report.source_files,
             source_lines: report.source_lines,
             ast_cache_hits: report.ast_cache_hits,
+            ir_cache_hits: report.ir_cache_hits,
             token_cache_hits: report.token_cache_hits,
             token_cache_misses: report.token_cache_misses,
             lexing_ms: duration_ms("Lexing"),

@@ -2,6 +2,7 @@
 use super::{Context, Error, Value};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BinaryOp {
     Mul,
     Div,

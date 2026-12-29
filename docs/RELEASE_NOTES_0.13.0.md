@@ -23,7 +23,7 @@ emission. Repeated `EX AF,AF'` instructions assemble correctly. Indexed
 operands such as `LD A,(IX)` use a zero displacement, and `OUT0 (n),r`
 now accepts the register after the port.
 
-For trusted 6502, 6800, 6809 and Z80 projects, try the optional persistent cache.
+For trusted 6502, 6800, 6809, Z80, 68000 and JRISC projects, try the optional persistent cache.
 
 ```sh
 gazm check --ast-cache -v
@@ -32,8 +32,13 @@ gazm build --ast-cache -v
 
 The first command populates `.gazm/ast-v1/`. The second can reuse the parsed
 files. Gazm still reads source contents, resolves includes and symbols, sizes
-instructions, emits bytes and checks references. Omit the flag to bypass the
-cache. See the [benchmark results and limitations](CHECK_PERFORMANCE.md).
+instructions, emits bytes and checks references. Use `--no-cache` to skip both
+caches. See the [Stargate](CHECK_PERFORMANCE.md) and [T2K](T2K_AST_CACHE.md) results.
+
+By default, builds and checks share file IR in `.gazm/ir-v1/` beside the config.
+Set `GAZM_CACHE_DIR` to override the location. Use `--file-ir` to run the
+same lowering without persistence. See [file IR](FILE_IR.md) for trade-offs
+on warm and edited builds.
 
 ## Write and test assembly
 

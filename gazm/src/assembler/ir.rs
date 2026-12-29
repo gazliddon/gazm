@@ -1,6 +1,7 @@
 //! Standalone and differential assembly paths. Lower before the normal sizer binds any addresses.
 //! The verifier can consult the old plan, but IR layout and encoding cannot.
 use super::{Assembler, AssemblyPlan};
+use crate::frontend::file_ir::{Atom, Code};
 use crate::{
     cpu6502::ir::Mos6502,
     cpu6800::{
@@ -107,6 +108,23 @@ struct Lower<'a> {
     module: Module,
 }
 
+#[derive(Clone, Copy)]
+struct InstructionOptions {
+    madmac_compat: bool,
+    allow_undocumented: bool,
+    ignore_relative_offset_errors: bool,
+}
+
+impl From<&crate::opts::Opts> for InstructionOptions {
+    fn from(opts: &crate::opts::Opts) -> Self {
+        Self {
+            madmac_compat: opts.madmac_compat,
+            allow_undocumented: opts.allow_undocumented,
+            ignore_relative_offset_errors: opts.ignore_relative_offset_errors,
+        }
+    }
+}
+
 impl Lower<'_> {
     fn label(&mut self, id: SymbolScopeId) -> Result<Label, String> {
         self.labels
@@ -206,6 +224,182 @@ impl Lower<'_> {
         Ok(())
     }
 
+    #[inline]
+    fn jaguar(
+        form: Form,
+        operands: impl Iterator<Item = Result<Value, String>>,
+    ) -> Result<Target, String> {
+        let mut args = smallvec::SmallVec::new();
+        for operand in operands {
+            args.push(operand?);
+        }
+        Ok(Target::Jaguar(Box::new(Jaguar { form, args })))
+    }
+
+    // Stream operands directly for targets with zero or one value.
+    // Jaguar instructions retain their full operand list for width selection.
+    #[inline]
+    fn instruction(
+        opts: InstructionOptions,
+        cpu: &CpuSpecific,
+        mut args: impl Iterator<Item = Result<Value, String>>,
+    ) -> Result<Target, String> {
+        let ignore = opts.ignore_relative_offset_errors;
+        Ok(match cpu {
+            CpuSpecific::Cpu68000(crate::cpu68000::frontend::NodeKind68000::OpCode(row, ins)) => {
+                let form = Form::M68k {
+                    row: *row,
+                    ins: ins.clone(),
+                    madmac: opts.madmac_compat,
+                    ignore_relative_errors: ignore,
+                };
+                return Self::jaguar(form, args);
+            }
+            CpuSpecific::CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc::OpCode(ins)) => {
+                return Self::jaguar(Form::Jrisc(ins.clone()), args)
+            }
+            CpuSpecific::Cpu6502(op) => Target::Mos6502(Mos6502::new(
+                *op,
+                args.next().transpose()?,
+                opts.allow_undocumented,
+                ignore,
+            )),
+            CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, mode)) => Target::M6800(
+                M6800::new(
+                    *id,
+                    matches!(mode, Mode6800::Extended(true)),
+                    args.next().transpose()?,
+                    ignore,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            ),
+            CpuSpecific::Cpu6809(NodeKind6809::SetDp) => Target::M6809(M6809::SetDp(
+                args.next().transpose()?.ok_or("missing direct page")?,
+            )),
+            CpuSpecific::Cpu6809(NodeKind6809::OpCode(id, mode)) => Target::M6809(M6809::Op {
+                id: *id,
+                mode: *mode,
+                arg: args.next().transpose()?,
+                ignore_range: ignore,
+            }),
+            CpuSpecific::CpuZ80(NodeKindZ80::OpCode(id, operands)) => {
+                let pair = [args.next().transpose()?, args.next().transpose()?];
+                if args.next().is_some() {
+                    return Err("too many instruction arguments".into());
+                }
+                Target::Z80(Z80 {
+                    id: *id,
+                    operands: *operands,
+                    args: pair,
+                })
+            }
+            _ => return Err("unexpected CPU operand".into()),
+        })
+    }
+
+    fn bind_operand<'n>(
+        &mut self,
+        atoms: &[Atom],
+        inputs: &mut impl Iterator<Item = AstNodeRef<'n>>,
+    ) -> Result<Value, String> {
+        let mut input = || inputs.next().ok_or("missing file input");
+        match atoms {
+            [Atom::Integer(n)] => return Ok(Value::Constant(*n)),
+            [Atom::Input] => return self.value(input()?),
+            [Atom::Pc] => return Ok(Value::Pc),
+            _ => {}
+        }
+        let mut terms = smallvec::SmallVec::<[Term; 4]>::new();
+        for atom in atoms {
+            terms.push(match *atom {
+                Atom::Integer(n) => Term::Push(Value::Constant(n)),
+                Atom::Input => Term::Push(self.value(input()?)?),
+                Atom::Pc => Term::Push(Value::Pc),
+                Atom::Float(n) => Term::Float(n),
+                Atom::Negate => Term::Negate,
+                Atom::Binary(b) => Term::Binary(b),
+                Atom::Call(f) => Term::Call(f),
+                Atom::End => return Err("unexpected operand separator".into()),
+            });
+        }
+        self.module
+            .expression(&terms)
+            .map_err(|e| format!("IR expression: {e:?}"))
+    }
+
+    fn bind(
+        &mut self,
+        node: AstNodeRef,
+        code: &Code,
+        atoms: &[Atom],
+    ) -> Result<Op<AstNodeId, Target>, String> {
+        let mut inputs = node.children();
+        let options = InstructionOptions::from(&self.asm.opts);
+        let mut values = atoms
+            .split_inclusive(|a| matches!(a, Atom::End))
+            .map(|slice| {
+                let expr = slice
+                    .strip_suffix(&[Atom::End])
+                    .ok_or("unterminated file operand")?;
+                self.bind_operand(expr, &mut inputs)
+            });
+        let mut next = || {
+            values
+                .next()
+                .ok_or_else(|| "missing file operand".to_string())?
+        };
+        let result = match code {
+            Code::Instruction(cpu) => Op::Instruction(Self::instruction(options, cpu, values)?),
+            Code::Data(f) => {
+                let first = next()?;
+                if let Some(second) = values.next() {
+                    let mut data = Vec::with_capacity(atoms.len() / 2);
+                    data.extend([first, second?]);
+                    for value in values {
+                        data.push(value?)
+                    }
+                    Op::Data(*f, data.into_boxed_slice())
+                } else {
+                    Op::Scalar(*f, first)
+                }
+            }
+            Code::Reserve(width) => Op::Reserve {
+                width: *width as usize,
+                count: next()?,
+            },
+            Code::Origin => Op::Origin(next()?),
+            Code::Copy => Op::Copy {
+                source: next()?,
+                count: next()?,
+            },
+            Code::Fill(format) => Op::Fill {
+                format: *format,
+                count: next()?,
+                value: next()?,
+            },
+        };
+        if inputs.next().is_some() {
+            return Err("unused file operand".into());
+        }
+        Ok(result)
+    }
+
+    fn pad_word(&mut self, node: AstNodeRef) {
+        // MadMac binds an inline label after the implicit pad. A label
+        // on the preceding line still points at the unaligned address.
+        let inline = self.module.body.last().is_some_and(|stmt| {
+            matches!(stmt.op, Op::Label(_))
+                && self.tree.tree.get(stmt.source).is_some_and(|label| {
+                    label.value().pos.src() == node.value().pos.src()
+                        && label.value().pos.line() == node.value().pos.line()
+                })
+        });
+        self.module.push(node.id(), Op::Align(2));
+        if inline {
+            let len = self.module.body.len();
+            self.module.body.swap(len - 1, len - 2);
+        }
+    }
     fn action(&mut self, action: Action) -> Op<AstNodeId, Target> {
         let id = self.actions.len();
         self.actions.push(action);
@@ -235,22 +429,20 @@ impl Lower<'_> {
                     | DcbFill(2 | 4)
             )
         {
-            // MadMac binds an inline label after the implicit pad. A label
-            // on the preceding line still points at the unaligned address.
-            let inline = self.module.body.last().is_some_and(|stmt| {
-                matches!(stmt.op, Op::Label(_))
-                    && self.tree.tree.get(stmt.source).is_some_and(|label| {
-                        label.value().pos.src() == node.value().pos.src()
-                            && label.value().pos.line() == node.value().pos.line()
-                    })
-            });
-            self.module.push(node.id(), Op::Align(2));
-            if inline {
-                let len = self.module.body.len();
-                self.module.body.swap(len - 1, len - 2);
-            }
+            self.pad_word(node);
         }
         let op = match &node.value().item {
+            FileOp { index, .. } => {
+                let (code, atoms) = node
+                    .tree()
+                    .program_for(node.id())
+                    .and_then(|p| p.get(*index))
+                    .ok_or("invalid file IR index")?;
+                if self.asm.opts.madmac_compat && code.word_aligned() {
+                    self.pad_word(node);
+                }
+                self.bind(node, code, atoms)?
+            }
             GrabMem => {
                 let mut args = node.children();
                 Op::Copy {
@@ -451,72 +643,15 @@ impl Lower<'_> {
                     },
                 }
             }
-            TargetSpecific(cpu @ (CpuSpecific::Cpu68000(_) | CpuSpecific::CpuJagrisc(_))) => {
-                let form = match cpu {
-                    CpuSpecific::Cpu68000(crate::cpu68000::frontend::NodeKind68000::OpCode(
-                        row,
-                        ins,
-                    )) => Form::M68k {
-                        row: *row,
-                        ins: ins.clone(),
-                        madmac: self.asm.opts.madmac_compat,
-                        ignore_relative_errors: self.asm.opts.ignore_relative_offset_errors,
-                    },
-                    CpuSpecific::CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc::OpCode(
-                        ins,
-                    )) => Form::Jrisc(ins.clone()),
-                    _ => return Err("expected Jaguar instruction".into()),
-                };
-                let mut args = smallvec::SmallVec::new();
-                for child in node.children() {
-                    args.push(self.value(child)?);
-                }
-                Op::Instruction(Target::Jaguar(Box::new(Jaguar { form, args })))
-            }
-            TargetSpecific(CpuSpecific::Cpu6502(op)) => {
-                let arg = node.first_child().map(|n| self.value(n)).transpose()?;
-                Op::Instruction(Target::Mos6502(Mos6502::new(
-                    *op,
-                    arg,
-                    self.asm.opts.allow_undocumented,
-                    self.asm.opts.ignore_relative_offset_errors,
-                )))
-            }
-            TargetSpecific(CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, mode))) => {
-                let arg = node.first_child().map(|n| self.value(n)).transpose()?;
-                let ins = M6800::new(
-                    *id,
-                    matches!(mode, Mode6800::Extended(true)),
-                    arg,
-                    self.asm.opts.ignore_relative_offset_errors,
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                Op::Instruction(Target::M6800(ins))
-            }
-            TargetSpecific(CpuSpecific::Cpu6809(kind)) => {
-                let arg = || node.first_child().ok_or("missing operand");
-                let ins = match kind {
-                    NodeKind6809::SetDp => M6809::SetDp(self.value(arg()?)?),
-                    NodeKind6809::OpCode(id, mode) => {
-                        let value = match node.first_child() {
-                            Some(child) => Some(match &child.value().item {
-                                TargetSpecific(CpuSpecific::Cpu6809(
-                                    NodeKind6809::RegisterSet(regs),
-                                )) => Value::Constant(crate::cpu6809::ir::mask(regs) as i64),
-                                _ => self.value(child)?,
-                            }),
-                            None => None,
-                        };
-                        M6809::Op {
-                            id: *id,
-                            mode: *mode,
-                            arg: value,
-                            ignore_range: self.asm.opts.ignore_relative_offset_errors,
-                        }
+            TargetSpecific(cpu) => {
+                let opts = InstructionOptions::from(&self.asm.opts);
+                let args = node.children().map(|child| match &child.value().item {
+                    TargetSpecific(CpuSpecific::Cpu6809(NodeKind6809::RegisterSet(regs))) => {
+                        Ok(Value::Constant(crate::cpu6809::ir::mask(regs) as i64))
                     }
-                    _ => return Err("unexpected 6809 operand".into()),
-                };
-                Op::Instruction(Target::M6809(ins))
+                    _ => self.value(child),
+                });
+                Op::Instruction(Self::instruction(opts, cpu, args)?)
             }
             IncBin(path) => {
                 let data = match self.asm.read_binary_file(path) {
@@ -560,18 +695,6 @@ impl Lower<'_> {
                     }
                     Op::Data(format, values.into_boxed_slice())
                 }
-            }
-            TargetSpecific(CpuSpecific::CpuZ80(NodeKindZ80::OpCode(id, operands))) => {
-                let mut args = [None; 2];
-                for (i, child) in node.children().enumerate() {
-                    *args.get_mut(i).ok_or("too many instruction arguments")? =
-                        Some(self.value(child)?);
-                }
-                Op::Instruction(Target::Z80(Z80 {
-                    id: *id,
-                    operands: *operands,
-                    args,
-                }))
             }
             Assignment(_) | Comment(_) | Doc(_) | BlankLine => Op::Marker,
             other => {

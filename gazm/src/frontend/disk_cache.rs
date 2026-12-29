@@ -1,4 +1,4 @@
-//! Optional per-file syntax cache. Only the parser's immutable tree crosses
+//! Per-file frontend cache. Only immutable syntax or file IR crosses
 //! process boundaries. Rebuild include paths, scopes and outputs every run.
 use super::{AstNodeKind, NodeId, TokenizeRequest, TokenizeResult};
 use crate::{
@@ -19,6 +19,9 @@ use xxhash_rust::xxh3::xxh3_128;
 
 // Limit the cost of damaged files. A larger source can still assemble normally.
 const MAX_BYTES: u64 = 32 << 20;
+// A large record stream can be decoded in disjoint ranges. Small files
+// and the existing AST cache have no index or extra tasks.
+const CHUNK: usize = 2048;
 const MAX_NODES: usize = 256_000;
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -44,12 +47,29 @@ pub(super) struct Cache {
     target: u128,
 }
 
+fn ir_cache_dir(opts: &Opts) -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("GAZM_CACHE_DIR") {
+        let root = PathBuf::from(root);
+        return root.is_absolute().then(|| root.join("ir-v1"));
+    }
+    // Anchor the cache to the config even when invoked from another directory.
+    // Don't let a checkout redirect automatic cache writes through symlinks.
+    let root = opts.assemble_dir.as_ref()?.join(".gazm");
+    let dir = root.join("ir-v1");
+    (!root.is_symlink() && !dir.is_symlink()).then_some(dir)
+}
+
 impl Cache {
     pub(super) fn new(opts: &Opts) -> Option<Self> {
-        if !opts.ast_cache
+        if !(opts.ast_cache || opts.ir_cache)
             || !matches!(
                 opts.cpu,
-                CpuKind::Cpu6809 | CpuKind::Cpu6800 | CpuKind::Cpu6502 | CpuKind::CpuZ80
+                CpuKind::Cpu6809
+                    | CpuKind::Cpu6800
+                    | CpuKind::Cpu6502
+                    | CpuKind::CpuZ80
+                    | CpuKind::Cpu68000
+                    | CpuKind::CpuJagrisc
             )
         {
             return None;
@@ -67,7 +87,11 @@ impl Cache {
             opts.vars.sorted_entries(),
         ))
         .ok()?;
-        let dir = opts.assemble_dir.as_ref()?.join(".gazm/ast-v1");
+        let dir = if opts.ir_cache {
+            ir_cache_dir(opts)?
+        } else {
+            opts.assemble_dir.as_ref()?.join(".gazm/ast-v1")
+        };
         fs::create_dir_all(&dir).ok()?;
         Some(Self {
             dir,
@@ -85,9 +109,10 @@ impl Cache {
             options: self.options,
             source: xxh3_128(source.get_entire_source().as_bytes()),
         };
+        let suffix = if request.opts.ir_cache { "ir" } else { "ast" };
         let file = self
             .dir
-            .join(format!("{path_hash:032x}-{:032x}.ast", self.target));
+            .join(format!("{path_hash:032x}-{:032x}.{suffix}", self.target));
         if let Some(tree) = read(&file, &key, &request) {
             let errors = NewErrorCollector::new(request.opts.max_errors);
             return (request.finish(tree, errors), true);
@@ -128,7 +153,27 @@ fn encode(key: &Key, tree: &AstTree) -> Option<Vec<u8>> {
     }
     let mut buf = Vec::with_capacity(count * 48 + 80);
     bincode::serialize_into(&mut buf, &(key, count as u32)).ok()?;
-    for n in tree.nodes() {
+    if let Some(program) = &tree.program {
+        // Frame the two sections so large modules can be decoded in parallel.
+        let prefix = buf.len();
+        buf.extend_from_slice(&[0; 4]);
+        bincode::DefaultOptions::new()
+            .serialize_into(&mut buf, program)
+            .ok()?;
+        let size = u32::try_from(buf.len() - prefix - 4).ok()?;
+        buf[prefix..prefix + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    let indexed = tree.program.is_some() && count > CHUNK;
+    let offsets = buf.len();
+    if indexed {
+        buf.resize(offsets + 4 * count.div_ceil(CHUNK), 0);
+    }
+    for (i, n) in tree.nodes().enumerate() {
+        if indexed && i % CHUNK == 0 {
+            let index = offsets + 4 * (i / CHUNK);
+            let start = u32::try_from(buf.len() - offsets).ok()?;
+            buf[index..index + 4].copy_from_slice(&start.to_le_bytes());
+        }
         let v = n.value();
         let pos = v.pos;
         let range = pos.range();
@@ -174,33 +219,74 @@ fn decode(mut bytes: &[u8], key: &Key, req: &TokenizeRequest) -> Option<AstTree>
     if &stored != key || count == 0 || count > MAX_NODES {
         return None;
     }
-    let text = req.source_file.get_entire_source();
-    let mut node = || {
+    if !req.opts.ir_cache {
+        return decode_tree(bytes, count, req);
+    }
+    let size: u32 = bincode::deserialize_from(&mut bytes).ok()?;
+    let (program, records) = bytes.split_at_checked(size as usize)?;
+    let read_program = || {
+        let result: super::file_ir::Program = bincode::DefaultOptions::new()
+            .with_limit(size as u64)
+            .deserialize(program)
+            .ok()?;
+        result.validate(count)?;
+        Some(Box::new(result))
+    };
+    let read_records = || decode_tree(records, count, req);
+    let (program, tree) = if !req.opts.no_async && bytes.len() >= super::lexer::MIN_PARALLEL_BYTES {
+        rayon::join(read_program, read_records)
+    } else {
+        (read_program(), read_records())
+    };
+    let mut tree = tree?;
+    tree.program = Some(program?);
+    Some(tree)
+}
+
+pub(super) fn validate_instruction(cpu: &super::CpuSpecific) -> Option<()> {
+    use super::CpuSpecific;
+    use crate::{cpu6800::frontend::NodeKind6800, cpu6809::frontend::NodeKind6809};
+    match cpu {
+        CpuSpecific::Cpu68000(crate::cpu68000::frontend::NodeKind68000::OpCode(row, _)) => {
+            emu68000::isa::Dbase::get().entries.get(*row)?;
+        }
+        CpuSpecific::CpuZ80(op) => {
+            let crate::cpu_z80::frontend::NodeKindZ80::OpCode(id, _) = op else {
+                return None;
+            };
+            emuz80::isa::ROWS.get(id.0)?;
+        }
+        CpuSpecific::Cpu6809(NodeKind6809::OpCode(id, _)) => {
+            crate::cpu6809::assembler::ISA_DBASE
+                .instructions()
+                .get(id.0)?;
+        }
+        CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, _)) => {
+            emu6800::cpu_core::DBASE.get_instruction_info_from_opcode(id.0)?;
+        }
+        _ => {}
+    }
+
+    Some(())
+}
+
+fn decode_tree(mut bytes: &[u8], count: usize, req: &TokenizeRequest) -> Option<AstTree> {
+    let expanded = req.expanded_source();
+    let text = expanded
+        .as_deref()
+        .unwrap_or_else(|| req.source_file.get_entire_source());
+    let decode_node = |bytes: &mut &[u8]| {
         let record: Record<AstNodeKind> = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(bytes.len() as u64)
-            .deserialize_from(&mut bytes)
+            .deserialize_from(bytes)
             .ok()?;
         // The backends assume opcode IDs came from their current ISA tables.
         if let AstNodeKind::TargetSpecific(cpu) = &record.item {
-            use super::CpuSpecific;
-            use crate::{cpu6800::frontend::NodeKind6800, cpu6809::frontend::NodeKind6809};
-            match cpu {
-                CpuSpecific::CpuZ80(op) => {
-                    let crate::cpu_z80::frontend::NodeKindZ80::OpCode(id, _) = op else {
-                        return None;
-                    };
-                    emuz80::isa::ROWS.get(id.0)?;
-                }
-                CpuSpecific::Cpu6809(NodeKind6809::OpCode(id, _)) => {
-                    crate::cpu6809::assembler::ISA_DBASE
-                        .instructions()
-                        .get(id.0)?;
-                }
-                CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, _)) => {
-                    emu6800::cpu_core::DBASE.get_instruction_info_from_opcode(id.0)?;
-                }
-                _ => {}
+            validate_instruction(cpu)?;
+        } else if let AstNodeKind::FileOp { index, folded } = &record.item {
+            if !req.opts.ir_cache || *index as usize >= count || *folded as usize > MAX_NODES {
+                return None;
             }
         }
         let range = record.start as usize..record.end as usize;
@@ -216,19 +302,64 @@ fn decode(mut bytes: &[u8], key: &Key, req: &TokenizeRequest) -> Option<AstTree>
             pos,
         })
     };
+    // The edge list always has one fixed-width (parent, child) pair per
+    // non-root node. Decode only the payloads concurrently. Link them in
+    // traversal order below, after all chunk boundaries have been checked.
+    let mut tree = if req.opts.ir_cache && count > CHUNK {
+        use rayon::prelude::*;
+        let edge_size = (count - 1) * 8;
+        let (records, edges) = bytes.split_at_checked(bytes.len().checked_sub(edge_size)?)?;
+        bytes = edges;
+        let chunks = count.div_ceil(CHUNK);
+        let mut offsets: Vec<_> = records
+            .get(..4 * chunks)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b) as usize)
+            .collect();
+        if offsets[0] != 4 * chunks {
+            return None;
+        }
+        offsets.push(records.len());
+        let mut values = vec![
+            ItemWithPos {
+                item: AstNodeKind::BlankLine,
+                pos: Position::default()
+            };
+            count
+        ];
+        let read = |(i, items): (usize, &mut [ItemWithPos])| {
+            let mut stream = records.get(offsets[i]..offsets[i + 1])?;
+            for item in items {
+                *item = decode_node(&mut stream)?;
+            }
+            stream.is_empty().then_some(())
+        };
+        if req.opts.no_async {
+            values.chunks_mut(CHUNK).enumerate().try_for_each(read)?;
+        } else {
+            values
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .try_for_each(read)?;
+        }
+        AstTree::from_values(values)
+    } else {
+        let mut tree = AstTree::with_capacity(decode_node(&mut bytes)?, count);
+        for _ in 1..count {
+            tree.orphan(decode_node(&mut bytes)?);
+        }
+        tree
+    };
     // A file can move to another include site without its contents changing.
-    let mut root = node()?;
-    let AstNodeKind::TokenizedFile(path, parent) = &mut root.item else {
+    let AstNodeKind::TokenizedFile(path, parent) = &mut tree.value_mut(NodeId::at(0)).item else {
         return None;
     };
     if path != &req.source_file.file {
         return None;
     }
     parent.clone_from(&req.parent);
-    let mut tree = AstTree::with_capacity(root, count);
-    for _ in 1..count {
-        tree.orphan(node()?);
-    }
     // Only attach a fresh node below an already reachable parent.
     for _ in 1..count {
         let (p, c): (u32, u32) = bincode::deserialize_from(&mut bytes).ok()?;
@@ -316,8 +447,57 @@ mod tests {
         let (cached, hit) = parse(&opts, program);
         assert!(hit);
         assert_eq!(fresh.tree, cached.tree);
-        opts.cpu = CpuKind::Cpu68000;
+        opts.cpu = CpuKind::Cpu65c02;
         assert!(Cache::new(&opts).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn jaguar_cache_round_trips_instructions_and_expanded_positions() {
+        let dir = std::env::temp_dir().join(format!("gazm-ast-jaguar-{}", std::process::id()));
+        let gpu = r#"    MACRO twice
+    movei #$12345678,\1
+    addq #1,\1
+    ENDM
+    twice r4
+    twice r5
+    twice r6
+    nop
+"#;
+        for (cpu, text) in [
+            (
+                CpuKind::Cpu68000,
+                "start: move.l #7,d0\n    movem.l d0-d3/a1,-(sp)\n    bra start\n",
+            ),
+            (CpuKind::CpuJagrisc, gpu),
+        ] {
+            let opts = Opts {
+                cpu,
+                assemble_dir: Some(dir.clone()),
+                ast_cache: true,
+                madmac_compat: true,
+                ..Default::default()
+            };
+            let cache = Cache::new(&opts).unwrap();
+            let parse = |src: &str| {
+                cache.parse(TokenizeRequest::for_single_source_file(
+                    SourceFile::new("unit.s", src, AsmSource::FileId(1)),
+                    &opts,
+                ))
+            };
+            let (fresh, hit) = parse(text);
+            assert!(!hit && !fresh.has_errors(), "{cpu:?}");
+            if cpu == CpuKind::CpuJagrisc {
+                assert!(fresh
+                    .tree
+                    .nodes()
+                    .any(|node| node.value().pos.range().end > text.len()));
+            }
+            let (cached, hit) = parse(text);
+            assert!(hit, "{cpu:?}");
+            assert_eq!(fresh.tree, cached.tree);
+            assert!(!parse(&format!("{text}    nop\n")).1);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

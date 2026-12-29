@@ -10,7 +10,7 @@ An IR failure stops assembly. Gazm never retries an error with the legacy assemb
 ## Direct Rust producers
 
 The [gazm-ir crate](../gazm-ir/src/lib.rs) belongs to the Gazm workspace.
-It has no external dependencies. The [producer tests](../gazm-ir/tests/producer.rs)
+Its optional `serde` feature supports Gazm’s file cache. The [producer tests](../gazm-ir/tests/producer.rs)
 construct programs entirely in Rust, including a forward branch inside a
 repeat. The API is experimental.
 
@@ -355,26 +355,17 @@ T2K's updated standalone build had a 10.098 ms 90th percentile. The
 default assembler measured 9.029 ms median in the same run. The cartridge
 checks and all 12 targets' symbols and instruction boundaries still matched.
 
-### Per-file IR cache feasibility
+### Per-file IR and parallel decoding
 
-The existing [disk cache](../gazm/src/frontend/disk_cache.rs) stores
-immutable parsed trees for 6800, 6809, 6502 and Z80. It bypasses the
-Jaguar targets. No lowered IR is persisted. A file hash and parse options
-alone cannot identify a reusable instance of today's lowered program.
-It already contains project-specific symbol IDs, macro slots, source
-handles, resolved equates and binary include contents.
-
-A reusable object would store local labels, unresolved symbol references,
-expressions, relative source positions and include requests. Rebind those
-to each inclusion context, then run layout and emission. Version the
-record against the ISA tables and dialect. Defer binary reads or track
-those dependencies as well. Measure decode and rebinding against fresh
-lowering before adding another cache format. Test edits to caller equates,
-macro definitions and binary inputs with the including file unchanged.
+[File-local IR](FILE_IR.md) describes `--file-ir`, `--ir-cache`, binding,
+validation and measurements. The default batch path preserves unresolved
+name uses in an indexed tree and lowers instruction and data operands on
+Rayon workers. [Allocation hints](ALLOCATION_HINTS.md) and the
+[Jaguar AST cache study](T2K_AST_CACHE.md) cover the earlier experiments.
 
 ## Next milestones
 
-- Compare per-file rebinding and decode costs with the measured lowering times before committing to an IR cache.
+- Investigate the cost of rebuilding the largest file after a small edit.
 - Preserve include and macro call chains for diagnostics and broaden
   directive and failure coverage.
 

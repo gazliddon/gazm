@@ -42,8 +42,16 @@ fn load_opts_with_build_type(m: &ArgMatches, build_type: BuildType) -> ConfigErr
     };
     for target in &mut opts {
         target.build_type = build_type.clone();
-        target.ast_cache =
-            matches!(build_type, BuildType::Check | BuildType::Build) && m.get_flag("ast-cache");
+        let batch = matches!(build_type, BuildType::Check | BuildType::Build);
+        target.ast_cache = batch && m.get_flag("ast-cache");
+        target.file_ir = batch && m.get_flag("file-ir");
+        target.ir_cache = batch
+            && (m.get_flag("ir-cache")
+                || (!m.get_flag("no-cache")
+                    && !target.ast_cache
+                    && !target.file_ir
+                    && target.ast_file.is_none()
+                    && crate::assembler::supports_file_ir(target.cpu)));
         target.update_vars();
     }
     Ok(opts)
@@ -132,11 +140,36 @@ impl Opts {
     }
 }
 
+fn no_cache_arg() -> Arg {
+    Arg::new("no-cache")
+        .long("no-cache")
+        .visible_alias("no-ir-cache")
+        .action(ArgAction::SetTrue)
+        .conflicts_with_all(["ast-cache", "ir-cache"])
+        .help("Skip reading and writing the persistent frontend cache")
+}
+
+fn ir_cache_arg() -> Arg {
+    Arg::new("ir-cache")
+        .long("ir-cache")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("ast-cache")
+        .help("Require file IR mode with caching (automatic on supported targets)")
+}
+
+fn file_ir_arg() -> Arg {
+    Arg::new("file-ir")
+        .long("file-ir")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("ast-cache")
+        .help("Lower files in memory without the default disk cache")
+}
+
 fn ast_cache_arg() -> Arg {
     Arg::new("ast-cache")
         .long("ast-cache")
         .action(ArgAction::SetTrue)
-        .help("Cache parsed 6502/6800/6809/Z80 files in .gazm (trusted projects only)")
+        .help("Cache parsed 6502/6800/6809/Z80/68000/JRISC files in .gazm (trusted projects only)")
 }
 
 fn make_config_file_arg() -> Arg {
@@ -228,6 +261,9 @@ pub fn parse_command_line() -> ArgMatches {
         .subcommand(
             Command::new("build")
                 .arg(ast_cache_arg())
+                .arg(file_ir_arg())
+                .arg(ir_cache_arg())
+                .arg(no_cache_arg())
                 .arg(trace_arg())
                 .about("build using the config file")
                 .arg(make_config_file_arg()),
@@ -235,6 +271,9 @@ pub fn parse_command_line() -> ArgMatches {
         .subcommand(
             Command::new("check")
                 .arg(ast_cache_arg())
+                .arg(file_ir_arg())
+                .arg(ir_cache_arg())
+                .arg(no_cache_arg())
                 .arg(trace_arg())
                 .about("Check syntax using the config file")
                 .arg(make_config_file_arg()),

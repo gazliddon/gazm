@@ -62,9 +62,21 @@ cargo run -p gazm -- check path/to/gazm.toml
 cargo run -p gazm -- build path/to/gazm.toml
 ```
 
+### Reusing file IR
+
+Gazm automatically shares file IR between `gazm check` and `gazm build`
+for 6502, 6800, 6809, Z80, 68000 and JRISC targets. Run `gazm -v build`
+to see disk hits. The first run fills `.gazm/ir-v1/` beside the config file.
+Keep `.gazm/` in `.gitignore`. Use `--no-cache` if the checkout contains
+cache files you do not trust. Set `GAZM_CACHE_DIR` to an absolute path
+to override the IR cache root.
+
+Use `--no-cache` to skip cache reads and writes. This can help when editing
+one large file repeatedly. See [file IR and measurements](docs/FILE_IR.md).
+
 ### Reusing parsed files
 
-On trusted 6502, 6800, 6809 and Z80 projects, opt in per invocation. Both commands
+On trusted 6502, 6800, 6809, Z80, 68000 and JRISC projects, opt in per invocation. Both commands
 share the same cache. The first run pays the cost of saving parsed files.
 
 ```sh
@@ -77,7 +89,10 @@ variables, parser settings and Gazm executable stamp. A hit skips lexing
 and parsing that file. Include discovery, symbol resolution, sizing,
 emission and binary checks still run. Only `build` writes project outputs.
 The verbose report shows disk hits separately from in-memory token reuse.
-JSONL timing records include `ast_cache_hits`. See the [Stargate performance notes](docs/CHECK_PERFORMANCE.md) for cold, warm and edited-file measurements.
+JSONL timing records include `ast_cache_hits`. See the
+[Stargate](docs/CHECK_PERFORMANCE.md) and [T2K](docs/T2K_AST_CACHE.md)
+comparisons for cold, warm and edited-file measurements. Large files can
+parse faster in parallel than they decode from disk.
 
 The cache stores one revision per source path and target name under
 `.gazm/ast-v1/` beside the config file. Entries for renamed or deleted
