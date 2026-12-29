@@ -65,6 +65,8 @@ pub struct ExprId {
 
 #[derive(Debug, Copy, Clone)]
 pub enum Term {
+    Float(f64),
+    Call(crate::Builtin),
     Push(Value),
     Negate,
     Binary(BinaryOp),
@@ -80,7 +82,8 @@ impl Expressions {
         for term in terms {
             match term {
                 Term::Push(Value::Expr(_)) => return Err(Error::InvalidExpression),
-                Term::Push(_) => depth += 1usize,
+                Term::Push(_) | Term::Float(_) => depth += 1usize,
+                Term::Call(f) if depth >= f.arity() => depth = depth - f.arity() + 1,
                 Term::Binary(_) if depth >= 2 => depth -= 1,
                 Term::Negate if depth >= 1 => {}
                 _ => return Err(Error::InvalidExpression),
@@ -104,20 +107,41 @@ impl Expressions {
             .0
             .get(id.start as usize..id.end as usize)
             .ok_or(Error::InvalidExpression)?;
-        let mut stack = Vec::<i64>::new();
+        use crate::Number::{Float, Int};
+        let mut stack = Vec::new();
         for &term in terms {
             let n = match term {
                 Term::Push(Value::Expr(_)) => return Err(Error::InvalidExpression),
-                Term::Push(v) => ctx.resolve(v)?,
-                Term::Negate => stack.pop().ok_or(Error::InvalidExpression)?.wrapping_neg(),
+                Term::Push(v) => Int(ctx.resolve(v)?),
+                Term::Float(f) => Float(f),
+                Term::Call(f) => {
+                    let start = stack
+                        .len()
+                        .checked_sub(f.arity())
+                        .ok_or(Error::InvalidExpression)?;
+                    let result = f.apply(&stack[start..]).ok_or(Error::ExpectedInteger)?;
+                    stack.truncate(start);
+                    result
+                }
+                Term::Negate => match stack.pop().ok_or(Error::InvalidExpression)? {
+                    Int(n) => Int(n.wrapping_neg()),
+                    Float(n) => Float(-n),
+                },
                 Term::Binary(op) => {
                     let rhs = stack.pop().ok_or(Error::InvalidExpression)?;
                     let lhs = stack.pop().ok_or(Error::InvalidExpression)?;
-                    op.apply(lhs, rhs).map_err(Error::Arithmetic)?
+                    match (lhs, rhs) {
+                        (Int(a), Int(b)) => Int(op.apply(a, b).map_err(Error::Arithmetic)?),
+                        _ => crate::apply_float(op, lhs.as_float(), rhs.as_float())
+                            .ok_or(Error::FloatBitwiseOp)?,
+                    }
                 }
             };
             stack.push(n);
         }
-        stack.pop().ok_or(Error::InvalidExpression)
+        match stack.pop().ok_or(Error::InvalidExpression)? {
+            Int(v) => Ok(v),
+            Float(_) => Err(Error::FloatResult),
+        }
     }
 }

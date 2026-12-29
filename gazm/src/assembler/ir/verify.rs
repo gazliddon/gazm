@@ -11,6 +11,16 @@ pub(in crate::assembler) fn verify(
     tree: &Ast,
     plan: &AssemblyPlan,
 ) -> GResult<()> {
+    // Only grabmem needs to observe the memory image before later overwrites.
+    let mut memory = plan
+        .entries()
+        .iter()
+        .any(|entry| {
+            tree.tree
+                .get(entry.node_id)
+                .is_some_and(|n| matches!(n.value().item, GrabMem))
+        })
+        .then(|| asm.get_binary().data.to_vec());
     let mut bytes = Vec::new();
     let mut writes = Vec::new();
     phase("emission", || {
@@ -28,6 +38,7 @@ pub(in crate::assembler) fn verify(
                     | EmitWords(_)
                     | EmitLongs(_)
                     | EmitQuads(_)
+                    | GrabMem
                     | Fill
                     | ZeroWords
                     | DcbFill(_)
@@ -62,6 +73,17 @@ pub(in crate::assembler) fn verify(
                     }
                     _ => {}
                 }
+                let copy;
+                let data = if let Op::Copy { source, .. } = stmt.op {
+                    copy = super::output::snapshot(
+                        memory.as_deref().ok_or("missing grabmem image")?,
+                        ctx,
+                        source,
+                    )?;
+                    Some(copy.as_slice())
+                } else {
+                    data
+                };
                 let Some(data) = data else {
                     return Ok(());
                 };
@@ -82,6 +104,10 @@ pub(in crate::assembler) fn verify(
                     return Err(format!(
                         "IR write mismatch {actual:?} vs {expected:?}, byte {diff:?}"
                     ));
+                }
+                if let Some(image) = &mut memory {
+                    // The matched legacy write above already checked this range.
+                    image[physical..physical + data.len()].copy_from_slice(data);
                 }
                 start = end;
                 Ok(())

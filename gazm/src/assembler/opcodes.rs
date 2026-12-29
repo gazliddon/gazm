@@ -10,6 +10,42 @@ use super::{binary::BinaryError, Assembler};
 use crate::error::GResult;
 use crate::semantic::AstNodeRef;
 
+pub(crate) fn branch_error(
+    asm: &Assembler,
+    node: AstNodeRef,
+    val: i64,
+) -> crate::error::GazmErrorKind {
+    let message = if val < 0 {
+        format!(
+            "Branch out of range by {} bytes ({val})",
+            (128 + val).unsigned_abs()
+        )
+    } else {
+        format!("Branch out of range by {} bytes ({val})", val - 127)
+    };
+    asm.make_user_error(message, node, true)
+        .with_explanation(crate::help::ErrCode::BranchOutOfRange)
+        .into()
+}
+
+/// Only a short displacement may be replaced by zero. Operand evaluation
+/// and invalid addresses still fail when range checking is disabled.
+pub(crate) fn encode_branch(
+    target: i64,
+    next_pc: usize,
+    ignore_range: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), gazm_ir::Error> {
+    use gazm_ir::{Error, Format};
+    match Format::Relative8.encode(target, next_pc, out) {
+        Err(Error::Range(_, _)) if ignore_range => {
+            out.push(0);
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Write the opcode value: one byte, or a word for prefixed opcodes
 /// (0x10xx on the 6809, 0xEDxx on the Z80).
 pub fn write_opcode(asm: &mut Assembler, node: AstNodeRef, opcode: usize) -> GResult<()> {
@@ -68,17 +104,7 @@ pub fn write_relative_byte(
             asm.binary_error_map(node, res)?;
             Ok(())
         }
-        Err(BinaryError::DoesNotFit { .. }) => {
-            let message = if val < 0 {
-                format!("Branch out of range by {} bytes ({val})", (128 + val).abs())
-            } else {
-                format!("Branch out of range by {} bytes ({val})", val - 127)
-            };
-            Err(asm
-                .make_user_error(message, node, true)
-                .with_explanation(crate::help::ErrCode::BranchOutOfRange)
-                .into())
-        }
+        Err(BinaryError::DoesNotFit { .. }) => Err(branch_error(asm, node, val)),
         Err(e) => asm.binary_error_map(node, Err(e)),
     }
 }
@@ -133,7 +159,19 @@ pub(crate) fn try_direct_page_lazy(
 
 #[cfg(test)]
 mod tests {
-    use super::try_direct_page_lazy;
+    use super::{encode_branch, try_direct_page_lazy};
+
+    #[test]
+    fn relaxed_branches_zero_only_out_of_range_displacements() {
+        for (delta, expected) in [(-129, 0), (-128, 128), (127, 127), (128, 0)] {
+            let mut bytes = Vec::new();
+            encode_branch(0x1002 + delta, 0x1002, true, &mut bytes).unwrap();
+            assert_eq!(bytes, [expected]);
+        }
+        let mut bytes = Vec::new();
+        assert!(encode_branch(i64::MIN, 2, true, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn direct_page_only_evaluates_eligible_operands() {

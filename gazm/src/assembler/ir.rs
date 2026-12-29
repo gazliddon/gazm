@@ -65,7 +65,6 @@ type Module = Program<AstNodeId, Target>;
 use crate::frontend::MsgPart;
 use std::path::PathBuf;
 mod output;
-pub(super) use output::emit;
 
 enum Action {
     Write(PathBuf, Value, Value),
@@ -97,6 +96,7 @@ impl Lowered {
 struct Lower<'a> {
     asm: &'a mut Assembler,
     tree: &'a Ast,
+    current: AstNodeId,
     slots: Vec<u32>,
     symbols: Vec<SymbolScopeId>,
     actions: Vec<Action>,
@@ -163,6 +163,21 @@ impl Lower<'_> {
                     .eval_node(node, self.scope)
                     .map_err(|e| e.to_string())?,
             )),
+            Call(name) => {
+                let function = gazm_ir::Builtin::lookup(name)
+                    .ok_or_else(|| format!("Unknown function {name}"))?;
+                if node.children().count() != function.arity() {
+                    return Err(format!(
+                        "Function {name} takes {} arguments",
+                        function.arity()
+                    ));
+                }
+                for arg in node.children() {
+                    self.terms(arg, terms)?;
+                }
+                Term::Call(function)
+            }
+            Fnum(n, _) => Term::Float(*n),
             Num(n, _) => Term::Push(Value::Constant(*n)),
             Pc => Term::Push(Value::Pc),
             PostFixExpr => {
@@ -207,6 +222,7 @@ impl Lower<'_> {
         Ok(self.module.body.split_off(start).into_boxed_slice())
     }
     fn lower(&mut self, node: AstNodeRef) -> Result<(), String> {
+        self.current = node.id();
         use AstNodeKind::*;
         if self.asm.opts.madmac_compat
             && matches!(
@@ -235,6 +251,13 @@ impl Lower<'_> {
             }
         }
         let op = match &node.value().item {
+            GrabMem => {
+                let mut args = node.children();
+                Op::Copy {
+                    source: self.value(args.next().ok_or("missing grabmem source")?)?,
+                    count: self.value(args.next().ok_or("missing grabmem count")?)?,
+                }
+            }
             Align(n) => Op::Align(*n),
             Fill | DcbFill(_) | ZeroWords => {
                 let mut args = node.children();
@@ -456,12 +479,18 @@ impl Lower<'_> {
                     *op,
                     arg,
                     self.asm.opts.allow_undocumented,
+                    self.asm.opts.ignore_relative_offset_errors,
                 )))
             }
             TargetSpecific(CpuSpecific::Cpu6800(NodeKind6800::OpCode(id, mode))) => {
                 let arg = node.first_child().map(|n| self.value(n)).transpose()?;
-                let ins = M6800::new(*id, matches!(mode, Mode6800::Extended(true)), arg)
-                    .map_err(|e| format!("{e:?}"))?;
+                let ins = M6800::new(
+                    *id,
+                    matches!(mode, Mode6800::Extended(true)),
+                    arg,
+                    self.asm.opts.ignore_relative_offset_errors,
+                )
+                .map_err(|e| format!("{e:?}"))?;
                 Op::Instruction(Target::M6800(ins))
             }
             TargetSpecific(CpuSpecific::Cpu6809(kind)) => {
@@ -482,6 +511,7 @@ impl Lower<'_> {
                             id: *id,
                             mode: *mode,
                             arg: value,
+                            ignore_range: self.asm.opts.ignore_relative_offset_errors,
                         }
                     }
                     _ => return Err("unexpected 6809 operand".into()),
@@ -489,7 +519,14 @@ impl Lower<'_> {
                 Op::Instruction(Target::M6809(ins))
             }
             IncBin(path) => {
-                let (_, data) = self.asm.read_binary_file(path).map_err(|e| e.to_string())?;
+                let data = match self.asm.read_binary_file(path) {
+                    Ok((_, data)) => data,
+                    Err(e) => {
+                        // A skipped branch may name a platform-specific file that isn't present.
+                        self.module.push(node.id(), Op::Fail(e.to_string().into()));
+                        return Ok(());
+                    }
+                };
                 let bytes = data.into();
                 let mut args = node.children();
                 match (args.next(), args.next()) {
@@ -552,12 +589,13 @@ impl Lower<'_> {
     }
 }
 
-pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> {
+pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> GResult<Lowered> {
     let scope = asm.get_symbols().get_root_scope_id();
     let labels = LabelIndex::new(scope, asm.get_symbols().symbols().len());
     let mut lower = Lower {
         asm,
         tree,
+        current: tree.tree.root().id(),
         slots: Vec::new(),
         symbols: Vec::new(),
         actions: Vec::new(),
@@ -571,7 +609,13 @@ pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> 
     // to statements. Never size from a loop's potential trip count.
     let nodes = tree.tree.nodes().len();
     lower.module.body.reserve(nodes - nodes / 3);
-    lower.lower(tree.tree.root())?;
+    if let Err(message) = lower.lower(tree.tree.root()) {
+        let node = tree
+            .tree
+            .get(lower.current)
+            .unwrap_or_else(|| tree.tree.root());
+        return Err(lower.asm.make_user_error(message, node, true).into());
+    }
     Ok(Lowered {
         module: lower.module,
         symbols: lower.symbols,
@@ -582,4 +626,128 @@ pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> 
 }
 
 mod verify;
-pub(super) use verify::verify;
+
+use crate::{
+    cpukind::CpuKind,
+    error::{GResult, GazmErrorKind},
+    messages::{phase, record_plan_entries},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Ir,
+    Verify,
+    Legacy,
+}
+
+impl Mode {
+    pub(super) fn select(cpu: CpuKind) -> GResult<Self> {
+        let enabled =
+            |name: &str| std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"));
+        let strict = enabled("GAZM_IR_ONLY");
+        let verify = enabled("GAZM_VERIFY_IR");
+        let legacy = enabled("GAZM_LEGACY");
+        if (strict && verify) || (legacy && (strict || verify)) {
+            return Err(
+                "Choose only one of GAZM_IR_ONLY, GAZM_VERIFY_IR or GAZM_LEGACY"
+                    .to_string()
+                    .into(),
+            );
+        }
+        if cpu == CpuKind::Cpu65c02 && (strict || verify) {
+            return Err(format!("IR-only mode does not support {cpu:?}").into());
+        }
+        if legacy || cpu == CpuKind::Cpu65c02 {
+            return Ok(Self::Legacy);
+        }
+        if verify || (!strict && cfg!(all(test, feature = "ir-verify"))) {
+            return Ok(Self::Verify);
+        }
+        Ok(Self::Ir)
+    }
+}
+
+pub(super) fn assemble(asm: &mut Assembler, tree: &Ast, mode: Mode) -> GResult<()> {
+    let size = |asm: &mut Assembler| -> GResult<AssemblyPlan> {
+        let plan = phase("sizing", || super::sizer::size(asm, tree))?;
+        record_plan_entries(plan.entries().len());
+        if asm.asm_out.errors.has_errors() {
+            return Err(GazmErrorKind::Diagnostics(asm.asm_out.errors.clone()));
+        }
+        Ok(plan)
+    };
+    if mode == Mode::Legacy {
+        let plan = size(asm)?;
+        return phase("emission", || super::compile::compile(asm, tree, &plan));
+    }
+    let ir = phase("ir_lower", || lower(asm, tree))?;
+    let layout = phase("ir_layout", || ir.module.layout(1_000_000))
+        .map_err(|e| ir.diagnostic(asm, tree, e))?;
+    if mode == Mode::Verify {
+        let plan = size(asm)?;
+        return verify::verify(&ir, &layout, asm, tree, &plan);
+    }
+    record_plan_entries(layout.visits());
+    phase("ir_emission", || output::emit(asm, tree, &ir, &layout))
+}
+
+impl Lowered {
+    fn diagnostic(
+        &self,
+        asm: &Assembler,
+        tree: &Ast,
+        failure: gazm_ir::Failure<AstNodeId>,
+    ) -> GazmErrorKind {
+        let Some(node) = tree.tree.get(failure.source) else {
+            return GazmErrorKind::from(format!("{:?}", failure.error));
+        };
+        let message = match failure.error {
+            Error::SectionOverflow(id) => format!(
+                "Section '{}' overflowed",
+                self.section_name(id).unwrap_or("<unknown>")
+            ),
+            Error::InvalidByteRange => "incbin range outside file".to_string(),
+            Error::UndocumentedOpcode => {
+                "Undocumented opcode. Set allow-undocumented = true to enable it".to_string()
+            }
+            Error::OutsideLoop => "break or continue outside a loop".to_string(),
+            Error::WhileLimit => "while exceeded 65536 iterations".to_string(),
+            Error::Budget => "Assembly exceeded its work budget".to_string(),
+            Error::Encoding(message) => message,
+            Error::FloatResult => {
+                "Expression evaluates to a float, use round() to convert it to an integer"
+                    .to_string()
+            }
+            Error::FloatBitwiseOp => {
+                "Bitwise and shift operators require integer operands".to_string()
+            }
+            Error::ExpectedInteger => "Expected an integer operand".to_string(),
+            Error::Arithmetic(gazm_ir::ArithmeticError::DivisionByZero) => {
+                "Integer division by zero".to_string()
+            }
+            Error::Arithmetic(gazm_ir::ArithmeticError::DivisionOverflow) => {
+                "Integer division overflow".to_string()
+            }
+            Error::Range(Format::Relative8, val) => return super::branch_error(asm, node, val),
+            Error::Range(format, val) => {
+                let dest_type = match format {
+                    Format::Byte => "i8 or u8",
+                    Format::UnsignedByte => "u8",
+                    Format::SignedByte | Format::Relative8 => "i8",
+                    Format::WordLe | Format::WordBe => "i16 or u16",
+                    Format::LongBe => "i32 or u32",
+                    Format::QuadBe => "i64",
+                };
+                return asm.binary_error(
+                    node,
+                    super::BinaryError::DoesNotFit {
+                        dest_type: dest_type.to_string(),
+                        val,
+                    },
+                );
+            }
+            other => format!("Assembly error: {other:?}"),
+        };
+        asm.make_user_error(message, node, true).into()
+    }
+}

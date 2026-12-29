@@ -6,14 +6,21 @@ pub(crate) struct Mos6502 {
     op: Op,
     operand: Option<Value>,
     allow_undocumented: bool,
+    ignore_range: bool,
 }
 
 impl Mos6502 {
-    pub(crate) fn new(op: Op, operand: Option<Value>, allow_undocumented: bool) -> Self {
+    pub(crate) fn new(
+        op: Op,
+        operand: Option<Value>,
+        allow_undocumented: bool,
+        ignore_range: bool,
+    ) -> Self {
         Self {
             op,
             operand,
             allow_undocumented,
+            ignore_range,
         }
     }
 }
@@ -54,9 +61,10 @@ impl Instruction for Mos6502 {
         let info = &builtin::OPCODES[self.op.opcode as usize];
         if info.addr_mode == Mode::Relative {
             // The branch displacement uses the wrapping 16-bit PC.
-            let dest = u16::try_from(value).map_err(|_| Error::Range(Format::Relative8, value))?;
+            let dest = u16::try_from(value)
+                .map_err(|_| Error::Encoding(format!("Invalid 6502 branch address {value}")))?;
             let delta = dest.wrapping_sub(ctx.next_pc as u16) as i16;
-            Format::SignedByte.encode(i64::from(delta), ctx.next_pc, out)
+            crate::assembler::encode_branch(i64::from(delta), 0, self.ignore_range, out)
         } else if self.size() == 2 {
             Format::Byte.encode(value, ctx.next_pc, out)
         } else {

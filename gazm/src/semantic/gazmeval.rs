@@ -84,21 +84,7 @@ impl GetPriority for AstNodeKind {
     }
 }
 
-/// Computed values need no token spelling, source location or AST payload.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Value {
-    Int(i64),
-    Float(f64),
-}
-
-impl Value {
-    fn as_float(self) -> f64 {
-        match self {
-            Self::Int(i) => i as f64,
-            Self::Float(f) => f,
-        }
-    }
-}
+use gazm_ir::{apply_float, Builtin, Number as Value};
 
 /// Recursively evaluate an operand. Floats are allowed internally.
 /// `struct_sizes` maps struct scope ids to their total byte size
@@ -156,11 +142,8 @@ fn eval_internal(
         // set is in one place, keyed by name, with per-builtin arity.
         Call(name) => {
             let args: SmallVec<[AstNodeRef; 2]> = n.children().collect();
-            let (arity_min, arity_max) = match name.as_str() {
-                "min" | "max" | "atan2" | "pow" => (2, 2),
-                _ => (1, 1),
-            };
-            if args.len() < arity_min || args.len() > arity_max {
+            let builtin = Builtin::lookup(name);
+            if args.len() != builtin.map_or(1, Builtin::arity) {
                 return Err(EvalError::new(EvalErrorEnum::WrongArity(name.clone()), n));
             }
 
@@ -186,67 +169,16 @@ fn eval_internal(
                 })?;
                 Value::Int(size as i64)
             } else {
-                // 1-arg and 2-arg math/bit builtins.
-                let a = eval_internal(symbols, struct_sizes, args[0])?;
-                match name.as_str() {
-                    "sin" => Value::Float(a.as_float().sin()),
-                    "cos" => Value::Float(a.as_float().cos()),
-                    "sqrt" => Value::Float(a.as_float().sqrt()),
-                    "abs" => match a {
-                        Value::Int(x) => Value::Int(x.abs()),
-                        Value::Float(x) => Value::Float(x.abs()),
-                    },
-                    "floor" | "ceil" | "round" => match a {
-                        Value::Int(_) => a,
-                        Value::Float(x) => Value::Int(match name.as_str() {
-                            "floor" => x.floor(),
-                            "ceil" => x.ceil(),
-                            _ => x.round(),
-                        } as i64),
-                    },
-                    "hi" | "lo" => {
-                        let Value::Int(x) = a else {
-                            return Err(EvalError::new(EvalErrorEnum::ExpectedANumber, n));
-                        };
-                        Value::Int(if name == "hi" {
-                            (x >> 8) & 0xff
-                        } else {
-                            x & 0xff
-                        })
-                    }
-                    // 2-arg: min/max keep ints ints (promoting when a
-                    // float is involved); atan2/pow are float math.
-                    "min" | "max" => {
-                        let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        match (a, b) {
-                            (Value::Int(x), Value::Int(y)) => {
-                                let v = if name == "min" { x.min(y) } else { x.max(y) };
-                                Value::Int(v)
-                            }
-                            _ => {
-                                let (x, y) = (a.as_float(), b.as_float());
-                                let v = if name == "min" { x.min(y) } else { x.max(y) };
-                                Value::Float(v)
-                            }
-                        }
-                    }
-                    "atan2" => {
-                        let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        let (y, x) = (a.as_float(), b.as_float());
-                        Value::Float(y.atan2(x))
-                    }
-                    "pow" => {
-                        let b = eval_internal(symbols, struct_sizes, args[1])?;
-                        let (x, y) = (a.as_float(), b.as_float());
-                        Value::Float(x.powf(y))
-                    }
-                    _ => {
-                        return Err(EvalError::new(
-                            EvalErrorEnum::UnknownFunction(name.clone()),
-                            n,
-                        ))
-                    }
+                let function = builtin.ok_or_else(|| {
+                    EvalError::new(EvalErrorEnum::UnknownFunction(name.clone()), n)
+                })?;
+                let mut values = SmallVec::<[Value; 2]>::new();
+                for arg in args {
+                    values.push(eval_internal(symbols, struct_sizes, arg)?);
                 }
+                function
+                    .apply(&values)
+                    .ok_or_else(|| EvalError::new(EvalErrorEnum::ExpectedANumber, n))?
             }
         }
 
@@ -278,8 +210,9 @@ fn eval_postfix(
         let lhs = stack.pop().ok_or_else(underflow)?;
         let result = match (lhs, rhs) {
             (Value::Int(l), Value::Int(r)) => apply_int(op, l, r).map(Value::Int),
-            _ => apply_float(op, lhs.as_float(), rhs.as_float())
-                .map_err(|_| EvalErrorEnum::FloatBitwiseOp),
+            _ => {
+                apply_float(op, lhs.as_float(), rhs.as_float()).ok_or(EvalErrorEnum::FloatBitwiseOp)
+            }
         };
         match result {
             Ok(value) => stack.push(value),
@@ -322,28 +255,6 @@ fn apply_int(op: BinaryOp, l: i64, r: i64) -> Result<i64, EvalErrorEnum> {
     op.apply(l, r).map_err(|e| match e {
         gazm_ir::ArithmeticError::DivisionByZero => EvalErrorEnum::DivisionByZero,
         gazm_ir::ArithmeticError::DivisionOverflow => EvalErrorEnum::DivisionOverflow,
-    })
-}
-
-/// The float semantics of a binary operator. Comparisons and logicals
-/// yield integer 0/1 (usable in conditions); bitwise/shift operators
-/// have no float meaning and are rejected.
-fn apply_float(op: BinaryOp, l: f64, r: f64) -> Result<Value, ()> {
-    use BinaryOp::*;
-    Ok(match op {
-        Mul => Value::Float(l * r),
-        Div => Value::Float(l / r),
-        Add => Value::Float(l + r),
-        Sub => Value::Float(l - r),
-        Equal => Value::Int((l == r) as i64),
-        NotEqual => Value::Int((l != r) as i64),
-        LessThan => Value::Int((l < r) as i64),
-        LessThanEqual => Value::Int((l <= r) as i64),
-        GreaterThan => Value::Int((l > r) as i64),
-        GreaterThanEqual => Value::Int((l >= r) as i64),
-        LogicalAnd => Value::Int((l != 0.0 && r != 0.0) as i64),
-        LogicalOr => Value::Int((l != 0.0 || r != 0.0) as i64),
-        ShiftL | ShiftR | BitAnd | BitXor | BitOr => return Err(()),
     })
 }
 

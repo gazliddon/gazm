@@ -18,7 +18,7 @@ CLI / gazm.toml
   Shared file trees + assembly view
         |
         v
-  Assembler (scopes, symbols, sizing, fixups)
+  Assembler (scopes, symbols, IR lowering and layout)
         |
         v
   In-memory emission and checks, then optional output writers
@@ -86,13 +86,12 @@ makes the config directory the assembly working directory.
   bare names as `Text`, so resolution can use the appropriate lookup directly.
 - `assembler/`: the central `Assembler` type and its compilation pipeline.
   `binary.rs` models memory and output ranges; `scopes.rs` and `scopetracker.rs`
-  handle symbol scope. `sizer.rs` walks the AST and records an `AssemblyPlan`
-  in emission order. Each entry identifies an AST node, its scope, logical PC
-  and any active loop bindings. Only statements that need a replacement
-  encoding store a fixup in the plan's separate vector. Each visit has its
-  own fixup because a loop can select different indexed widths for the same
-  node. `compile.rs` replays the plan against the same AST and verifies the
-  PC before each statement. `writers.rs` emits outputs.
+  handle symbol scope. `ir.rs` lowers the semantic tree into a
+  `gazm-ir` program. Layout records the selected encoding for each visit,
+  so loop iterations can choose different indexed widths. `ir/output.rs`
+  replays the layout into the binary and source map. `writers.rs` emits
+  outputs. The older `sizer.rs`, `AssemblyPlan` and `compile.rs` path
+  remains available for differential tests and legacy builds.
 - `error.rs`: shared user-error and diagnostic collection. Preserve this path
   when adding diagnostics so CLI output remains consistent.
 - `lsp/`: the language server runs project analysis on a worker and tracks
@@ -182,7 +181,7 @@ The encoder writes each header and payload into its own vector, records
 the lengths in the reserved fields, then appends the symbols to the source
 vector. Readers see the same two consecutive versioned envelopes.
 
-## Experimental assembly IR
+## Assembly IR
 
 See [Assembly IR](ASSEMBLY_IR.md) for the source-independent library, standalone and
 differential builds for Z80, NMOS 6502, 6809, 6800, 68000 and JRISC,

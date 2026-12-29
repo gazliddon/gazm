@@ -5,7 +5,6 @@ mod bytesizes;
 mod compile;
 mod edit;
 mod evaluator;
-#[cfg(feature = "ir-verify")]
 mod ir;
 mod opcodes;
 mod plan;

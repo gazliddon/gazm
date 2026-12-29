@@ -18,6 +18,19 @@ pub(super) fn put_offset(ctx: &Context<'_>, arg: Value) -> Result<isize, String>
     isize::try_from(addr as i128 - ctx.pc as i128).map_err(|_| "put offset overflow".to_string())
 }
 
+// Snapshot before writing so overlapping ranges behave like the legacy assembler.
+pub(super) fn snapshot(memory: &[u8], ctx: &Context<'_>, source: Value) -> Result<Vec<u8>, String> {
+    let start = ctx
+        .resolve(source)
+        .map_err(|e| format!("grabmem source: {e:?}"))?;
+    usize::try_from(start)
+        .ok()
+        .and_then(|i| memory.get(i..))
+        .and_then(|tail| tail.get(..ctx.next_pc - ctx.pc))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| "grabmem range outside binary".to_string())
+}
+
 fn action(
     asm: &mut Assembler,
     node: AstNodeRef,
@@ -134,52 +147,66 @@ pub(in crate::assembler) fn emit(
     layout
         .for_each_binding(&mut bind)
         .map_err(|e| format!("IR binding: {e:?}"))?;
-    layout.replay(
-        |e| {
-            GazmErrorKind::from(format!(
-                "IR encoding at {:?}: {:?}",
-                tree.tree.get(e.source).map(|n| n.value().pos),
-                e.error
-            ))
-        },
-        |stmt, ctx, data| {
-            let node = tree
-                .tree
-                .get(stmt.source)
-                .ok_or_else(|| "missing IR source".to_string())?;
-            ctx.for_each_index(&mut bind);
-            let mut kind = ItemType::Command;
-            match &stmt.op {
-                Op::Section { .. } | Op::Origin(_) => {
-                    asm.get_binary_mut().set_write_address(ctx.pc, 0)
+    enum ReplayError {
+        Encoding(gazm_ir::Failure<AstNodeId>),
+        Output(GazmErrorKind),
+    }
+    let mut write = |stmt: &gazm_ir::Statement<AstNodeId, Target>,
+                     ctx: &Context<'_>,
+                     data: Option<&[u8]>|
+     -> GResult<()> {
+        let node = tree
+            .tree
+            .get(stmt.source)
+            .ok_or_else(|| "missing IR source".to_string())?;
+        ctx.for_each_index(&mut bind);
+        let mut kind = ItemType::Command;
+        match &stmt.op {
+            Op::Section { .. } | Op::Origin(_) => asm.get_binary_mut().set_write_address(ctx.pc, 0),
+            Op::Align(_) | Op::Reserve { .. } => asm.get_binary_mut().skip(ctx.next_pc - ctx.pc),
+            Op::Action(i) => {
+                action(asm, node, ctx, &ir.actions[*i])?;
+                if matches!(ir.actions[*i], Action::Message { .. }) {
+                    return Ok(());
                 }
-                Op::Align(_) | Op::Reserve { .. } => {
-                    asm.get_binary_mut().skip(ctx.next_pc - ctx.pc)
-                }
-                Op::Action(i) => {
-                    action(asm, node, ctx, &ir.actions[*i])?;
-                    if matches!(ir.actions[*i], Action::Message { .. }) {
-                        return Ok(());
-                    }
-                }
-                Op::Instruction(_) => kind = ItemType::OpCode,
-                _ => {}
             }
-            if let Some(bytes) = data {
-                let result = asm.get_binary_mut().write_bytes(bytes);
+            Op::Copy { source, .. } => {
+                let bytes = snapshot(&asm.get_binary().data, ctx, *source)
+                    .map_err(|msg| asm.make_user_error(msg, node, true))?;
+                let result = asm.get_binary_mut().write_bytes(&bytes);
                 asm.binary_error_map(node, result)?;
             }
-            if asm.get_binary().get_write_address() != ctx.next_pc {
-                return Err(asm
-                    .make_user_error("IR output address differs from layout", node, true)
-                    .into());
+            Op::Instruction(Target::M6809(crate::cpu6809::ir::M6809::SetDp(page))) => {
+                let n = ctx.resolve(*page).map_err(|e| format!("setdp: {e:?}"))?;
+                asm.asm_out
+                    .set_dp(u8::try_from(n).map_err(|_| "invalid direct page".to_string())?);
+                kind = ItemType::OpCode;
             }
-            if !asm.opts.skip_source_map {
-                asm.add_source_mapping(&node.value().pos, ctx.pc, kind);
-            }
-            Ok(())
-        },
-    )?;
+            Op::Instruction(_) => kind = ItemType::OpCode,
+            _ => {}
+        }
+        if let Some(bytes) = data {
+            let result = asm.get_binary_mut().write_bytes(bytes);
+            asm.binary_error_map(node, result)?;
+        }
+        if asm.get_binary().get_write_address() != ctx.next_pc {
+            return Err(asm
+                .make_user_error("IR output address differs from layout", node, true)
+                .into());
+        }
+        if !asm.opts.skip_source_map {
+            asm.add_source_mapping(&node.value().pos, ctx.pc, kind);
+        }
+        Ok(())
+    };
+    layout
+        .replay(ReplayError::Encoding, |stmt, ctx, data| {
+            write(stmt, ctx, data).map_err(ReplayError::Output)
+        })
+        .map_err(|err| match err {
+            ReplayError::Output(e) => e,
+            ReplayError::Encoding(e) => ir.diagnostic(asm, tree, e),
+        })?;
     for (&symbol, value) in ir.symbols.iter().zip(values) {
         if let Some(n) = value {
             asm.get_symbols_mut()

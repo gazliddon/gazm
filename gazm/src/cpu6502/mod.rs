@@ -174,7 +174,6 @@ pub fn compile_node(asm: &mut Assembler, node: AstNodeRef, op: Op, scope: u64) -
     Ok(())
 }
 
-#[cfg(feature = "ir-verify")]
 pub(crate) mod ir;
 
 #[cfg(test)]

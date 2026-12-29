@@ -636,116 +636,11 @@ impl Assembler {
     }
 
     fn assemble_project(&mut self) -> GResult<()> {
-        let standalone =
-            std::env::var_os("GAZM_IR_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
-        #[cfg(not(feature = "ir-verify"))]
-        if standalone {
-            return Err("GAZM_IR_ONLY requires the ir-verify build feature"
-                .to_string()
-                .into());
-        }
-        #[cfg(feature = "ir-verify")]
-        let use_ir = {
-            use crate::cpukind::CpuKind::*;
-            let verify =
-                std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1"));
-            if standalone && verify {
-                return Err("choose either GAZM_IR_ONLY or GAZM_VERIFY_IR"
-                    .to_string()
-                    .into());
-            }
-            let supported = matches!(
-                self.opts.cpu,
-                CpuZ80 | Cpu6809 | Cpu6800 | Cpu6502 | Cpu68000 | CpuJagrisc
-            );
-            if standalone && !supported {
-                return Err(format!("IR-only mode does not support {:?}", self.opts.cpu).into());
-            }
-            supported
-                && (standalone
-                    || verify
-                    || (cfg!(test)
-                        && matches!(self.opts.cpu, CpuZ80 | Cpu6502 | Cpu68000 | CpuJagrisc)))
-        };
+        let mode = super::ir::Mode::select(self.opts.cpu)?;
         self.tokenize_project()?;
         let file = self.get_project_file()?;
         let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, &file)?;
-        #[cfg(feature = "ir-verify")]
-        let ir = if use_ir {
-            Some(crate::messages::phase("ir_lower", || {
-                super::ir::lower(self, &ast_tree)
-            })?)
-        } else {
-            None
-        };
-        #[cfg(feature = "ir-verify")]
-        let ir_layout = ir
-            .as_ref()
-            .map(|program| {
-                crate::messages::phase("ir_layout", || {
-                    program.module.layout(1_000_000).map_err(|e| {
-                        let message = match e.error {
-                            gazm_ir::Error::SectionOverflow(id) => format!(
-                                "Section '{}' overflowed",
-                                program.section_name(id).unwrap_or("<unknown>")
-                            ),
-                            gazm_ir::Error::InvalidByteRange => {
-                                "incbin range outside file".to_string()
-                            }
-                            gazm_ir::Error::UndocumentedOpcode => {
-                                "Undocumented opcode. Set allow-undocumented = true to enable it"
-                                    .to_string()
-                            }
-                            gazm_ir::Error::OutsideLoop => {
-                                "break or continue outside a loop".to_string()
-                            }
-                            gazm_ir::Error::WhileLimit => {
-                                "while exceeded 65536 iterations".to_string()
-                            }
-                            gazm_ir::Error::Budget => {
-                                "IR layout exceeded its work budget".to_string()
-                            }
-                            other => format!("IR layout: {other:?}"),
-                        };
-                        match ast_tree.tree.get(e.source) {
-                            Some(node) => {
-                                GazmErrorKind::from(self.make_user_error(message, node, true))
-                            }
-                            None => GazmErrorKind::from(message),
-                        }
-                    })
-                })
-            })
-            .transpose()?;
-
-        status("Compiling", |_| {
-            #[cfg(feature = "ir-verify")]
-            if standalone {
-                let (Some(ir), Some(layout)) = (&ir, &ir_layout) else {
-                    return Err(GazmErrorKind::from("IR layout missing".to_string()));
-                };
-                crate::messages::record_plan_entries(layout.visits());
-                return crate::messages::phase("ir_emission", || {
-                    super::ir::emit(self, &ast_tree, ir, layout)
-                });
-            }
-            let plan = crate::messages::phase("sizing", || super::sizer::size(self, &ast_tree))?;
-            crate::messages::record_plan_entries(plan.entries().len());
-            // Non-fatal diagnostics raised during sizing (e.g. a failed
-            // `assert`) must still fail the build, like semantic-phase
-            // diagnostics do.
-            if self.asm_out.errors.has_errors() {
-                return Err(GazmErrorKind::Diagnostics(self.asm_out.errors.clone()));
-            }
-            #[cfg(feature = "ir-verify")]
-            if let (Some(ir), Some(layout)) = (&ir, &ir_layout) {
-                return super::ir::verify(ir, layout, self, &ast_tree, &plan);
-            }
-            crate::messages::phase("emission", || {
-                super::compile::compile(self, &ast_tree, &plan)
-            })?;
-            Ok::<(), GazmErrorKind>(())
-        })?;
+        status("Compiling", |_| super::ir::assemble(self, &ast_tree, mode))?;
 
         if !self.opts.skip_lookup {
             self.asm_out.lookup = Some(status("Lookup", |_| {

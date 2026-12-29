@@ -3,6 +3,7 @@ use emu6800::cpu_core::{AddrModeEnum as Mode, OpcodeId, DBASE};
 use gazm_ir::{Context, Error, Format, Instruction, Value};
 
 pub(crate) struct M6800 {
+    ignore_range: bool,
     opcode: u8,
     size: usize,
     format: Option<Format>,
@@ -10,7 +11,12 @@ pub(crate) struct M6800 {
     direct: Option<OpcodeId>,
 }
 impl M6800 {
-    pub(crate) fn new(id: OpcodeId, forced: bool, arg: Option<Value>) -> Result<Self, Error> {
+    pub(crate) fn new(
+        id: OpcodeId,
+        forced: bool,
+        arg: Option<Value>,
+        ignore_range: bool,
+    ) -> Result<Self, Error> {
         let row = DBASE
             .get_instruction_info_from_opcode(id.0)
             .ok_or(Error::InvalidInstruction)?;
@@ -29,6 +35,7 @@ impl M6800 {
             None
         };
         Ok(Self {
+            ignore_range,
             opcode: row.opcode_data.opcode as u8,
             size: row.opcode_data.size,
             format,
@@ -42,7 +49,9 @@ impl Instruction for M6800 {
     fn select(&self, ctx: &Context<'_>, _: &mut ()) -> Result<Option<Self>, Error> {
         if let (Some(id), Some(arg)) = (self.direct, self.arg) {
             match ctx.resolve(arg) {
-                Ok(n) if (n >> 8) as u8 == 0 => return Self::new(id, true, self.arg).map(Some),
+                Ok(n) if (n >> 8) as u8 == 0 => {
+                    return Self::new(id, true, self.arg, self.ignore_range).map(Some)
+                }
                 Ok(_) | Err(Error::Undefined(_)) => {}
                 Err(e) => return Err(e),
             }
@@ -56,6 +65,9 @@ impl Instruction for M6800 {
         out.push(self.opcode);
         if let Some(format) = self.format {
             let n = ctx.resolve(self.arg.ok_or(Error::InvalidInstruction)?)?;
+            if matches!(format, Format::Relative8) {
+                return crate::assembler::encode_branch(n, ctx.next_pc, self.ignore_range, out);
+            }
             format.encode(n, ctx.next_pc, out)?;
         }
         Ok(())

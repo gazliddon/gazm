@@ -16,6 +16,7 @@ pub(crate) use super::regutils::registers_to_flags as mask;
 pub(crate) enum M6809 {
     SetDp(Value),
     Op {
+        ignore_range: bool,
         id: InstructionId,
         mode: Mode,
         arg: Option<Value>,
@@ -31,18 +32,19 @@ impl Instruction for M6809 {
                 *dp = Some(u8::try_from(value).map_err(|_| Error::Range(Format::Byte, value))?);
                 return Ok(None);
             }
-            Self::Op { id, mode, arg } => (id, mode, arg),
+            Self::Op { id, mode, arg, .. } => (id, mode, arg),
         };
         let value = || ctx.resolve(arg.ok_or(Error::InvalidInstruction)?);
         match mode {
             Mode::Indexed(index @ (Index::ConstantOffset(..) | Index::PCOffset(_)), indirect) => {
                 let n = value()?;
-                let resolved =
-                    resolve_indexed(index, indirect, n).map_err(|_| Error::InvalidInstruction)?;
+                let resolved = resolve_indexed(index, indirect, n)
+                    .map_err(|e| Error::Encoding(e.to_string()))?;
                 Ok(Some(Self::Op {
                     id,
                     mode: Mode::Indexed(resolved, indirect),
                     arg: None,
+                    ignore_range: false,
                 }))
             }
             Mode::Extended(false) => {
@@ -55,6 +57,7 @@ impl Instruction for M6809 {
                                 id: direct,
                                 mode: Mode::Direct,
                                 arg,
+                                ignore_range: false,
                             }))
                         }
                         Ok(_) | Err(Error::Undefined(_)) => {}
@@ -81,7 +84,13 @@ impl Instruction for M6809 {
     }
 
     fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        let Self::Op { id, mode, arg } = *self else {
+        let Self::Op {
+            id,
+            mode,
+            arg,
+            ignore_range,
+        } = *self
+        else {
             return Ok(());
         };
         let row = builtin::instruction(id);
@@ -127,7 +136,9 @@ impl Instruction for M6809 {
             Address::Immediate16 | Address::Extended => {
                 Format::WordBe.encode(value()?, ctx.next_pc, out)?
             }
-            Address::Relative => Format::Relative8.encode(value()?, ctx.next_pc, out)?,
+            Address::Relative => {
+                crate::assembler::encode_branch(value()?, ctx.next_pc, ignore_range, out)?
+            }
             Address::Relative16 => out.extend(
                 (value()? as u16)
                     .wrapping_sub(ctx.next_pc as u16)

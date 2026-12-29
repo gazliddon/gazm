@@ -1,5 +1,3 @@
-#![cfg(feature = "ir-verify")]
-
 use std::{fs, process::Command};
 
 // Exercise both pipelines with a real driver and a separately specified image.
@@ -20,13 +18,18 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
     .unwrap();
     fs::write(dir.join("data.bin"), [1, 2, 3, 4]).unwrap();
     let mut previous = None;
-    for mode in ["GAZM_VERIFY_IR", "GAZM_IR_ONLY"] {
+    for mode in ["GAZM_LEGACY", "GAZM_VERIFY_IR", "default"] {
         let times = format!("{mode}.jsonl");
-        let result = Command::new(env!("CARGO_BIN_EXE_gazm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gazm"));
+        command
             .current_dir(&dir)
-            .env_remove("GAZM_VERIFY_IR")
+            .env_remove("GAZM_LEGACY")
             .env_remove("GAZM_IR_ONLY")
-            .env(mode, "1")
+            .env_remove("GAZM_VERIFY_IR");
+        if mode != "default" {
+            command.env(mode, "1");
+        }
+        let result = command
             .args(["build", "--timings", &times])
             .output()
             .unwrap();
@@ -68,8 +71,12 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
         if let Some(expected) = previous.replace(metadata.clone()) {
             assert_eq!(metadata, expected);
         }
-        let standalone = mode == "GAZM_IR_ONLY";
-        for phase in ["sizing", "emission", "ir_verify"] {
+        let standalone = mode == "default";
+        assert_eq!(
+            report["phases_ms"]["ir_verify"].is_number(),
+            mode == "GAZM_VERIFY_IR"
+        );
+        for phase in ["sizing", "emission"] {
             assert_eq!(
                 report["phases_ms"][phase].is_number(),
                 !standalone,
@@ -78,7 +85,10 @@ fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
         }
         assert_eq!(report["phases_ms"]["ir_emission"].is_number(), standalone);
         for phase in ["ir_lower", "ir_layout"] {
-            assert!(report["phases_ms"][phase].is_number());
+            assert_eq!(
+                report["phases_ms"][phase].is_number(),
+                mode != "GAZM_LEGACY"
+            );
         }
     }
     fs::remove_dir_all(dir).unwrap();
@@ -256,6 +266,10 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
             "Section 'tiny' overflowed",
         ),
         ("Cpu6809", "put $10000\n    fcb 1", "physical: $10000"),
+        ("Cpu6809", "bra $1800", "Branch out of range"),
+        ("Cpu6800", "bra $1800", "Branch out of range"),
+        ("Cpu6502", "bne $1800", "Branch out of range"),
+        ("Cpu6809", "grabmem $ffff,2", "grabmem range outside binary"),
         ("Cpu6809", "break", "outside a loop"),
     ] {
         fs::write(
@@ -268,10 +282,15 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
             format!("    org $1000\n    {body}\n    writebin \"out.bin\",$1000,1\n"),
         )
         .unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_gazm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gazm"));
+        command.env_remove("GAZM_IR_ONLY");
+        if cpu == "Cpu65c02" {
+            command.env("GAZM_IR_ONLY", "1");
+        }
+        let result = command
             .current_dir(&dir)
             .env_remove("GAZM_VERIFY_IR")
-            .env("GAZM_IR_ONLY", "1")
+            .env_remove("GAZM_LEGACY")
             .arg("build")
             .output()
             .unwrap();
@@ -397,5 +416,25 @@ start: movei #$12345678,r3
         &[
             0x98, 3, 0x56, 0x78, 0x12, 0x34, 0x8c, 0xa4, 0xd7, 0x60, 0xe4, 0,
         ],
+    );
+}
+
+#[test]
+fn grabmem_snapshots_overlapping_writes() {
+    verify(
+        "Cpu6809",
+        "grab",
+        "    fcb $11,$22,$33\n    org $1001\n    grabmem $1000,3",
+        &[0x11, 0x11, 0x22, 0x33],
+    );
+}
+
+#[test]
+fn skipped_binary_include_can_be_missing() {
+    verify(
+        "Cpu6809",
+        "skip-file",
+        r#"    if 0 { incbin "absent.bin" } else { fcb 42 }"#,
+        &[42],
     );
 }

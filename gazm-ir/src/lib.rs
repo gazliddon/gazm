@@ -2,7 +2,9 @@
 //! instructions. Layout and emission have no dependency on the producer.
 use std::sync::Arc;
 mod expr;
+mod math;
 pub use expr::{ArithmeticError, BinaryOp, ExprId, Term};
+pub use math::{apply_float, Builtin, Number};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(u32);
@@ -90,6 +92,9 @@ pub enum Error {
     UndocumentedOpcode,
     InvalidByteRange,
     InvalidExpression,
+    FloatResult,
+    FloatBitwiseOp,
+    ExpectedInteger,
     Arithmetic(ArithmeticError),
     SizeMismatch,
 }
@@ -198,6 +203,8 @@ pub type Block<S, I> = Box<[Statement<S, I>]>;
 pub enum Op<S, I> {
     /// Producer-specific directive. The sink receives its context in source order.
     Action(usize),
+    /// Report a deferred input error only if layout visits this statement.
+    Fail(Box<str>),
     Marker,
     If {
         condition: Value,
@@ -240,6 +247,11 @@ pub enum Op<S, I> {
     },
     Scalar(Format, Value),
     Data(Format, Box<[Value]>),
+    /// Snapshot physical memory at replay time. Requires a host memory sink.
+    Copy {
+        source: Value,
+        count: Value,
+    },
     Reserve {
         count: Value,
         width: usize,
@@ -508,6 +520,7 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                     }
                     0
                 }
+                Op::Fail(msg) => return Err(fail(Error::Encoding(msg.to_string()))),
                 Op::Action(_) | Op::Marker => 0,
                 Op::Call { args, body } => {
                     if depth >= 64 {
@@ -599,6 +612,8 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                     .width()
                     .checked_mul(values.len())
                     .ok_or_else(|| fail(Error::Overflow))?,
+                Op::Copy { count, .. } => usize::try_from(ctx.resolve(*count).map_err(fail)?)
+                    .map_err(|_| fail(Error::Overflow))?,
                 Op::Reserve { count, width } => {
                     let count = usize::try_from(ctx.resolve(*count).map_err(fail)?)
                         .map_err(|_| fail(Error::Overflow))?;
@@ -671,6 +686,12 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
         self.replay(
             |e| e,
             |stmt, ctx, data| {
+                if matches!(stmt.op, Op::Copy { .. }) {
+                    return Err(Failure {
+                        source: stmt.source,
+                        error: Error::InvalidInstruction,
+                    });
+                }
                 if let Some(bytes) = data {
                     write(stmt.source, ctx.pc, bytes).map_err(|error| Failure {
                         source: stmt.source,

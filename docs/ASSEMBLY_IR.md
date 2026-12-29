@@ -1,18 +1,11 @@
-# Assembly IR experiment
+# Assembly IR
 
-## Why start here
-
-The production sizer walks the semantic AST, binds labels, selects addressing
-modes and expands macros and loops. Each visit records its source node, scope,
-logical PC, loop bindings and an optional replacement node in AssemblyPlan.
-The compiler reopens the AST to interpret each entry, evaluate expressions,
-write bytes, map addresses to source and queue files.
-
-The first experiment separates fixed-width layout and encoding from that
-tree. Z80 forms have a known size once the parser chooses the instruction
-row. This lets us compare addresses and bytes before changing any variable
-width decisions. The second experiment adds 6809 addressing choices and
-resolves indexed repeats and macro parameters at each visit.
+Gazm lowers the semantic AST to the same intermediate representation for
+Z80, NMOS 6502, 6800, 6809, 68000 and Jaguar RISC. Layout resolves labels,
+selects instruction widths and records visits to active statements. Emission
+replays those visits through the target encoder and binary writer. Source
+handles connect diagnostics and metadata to the original statements.
+An IR failure stops assembly. Gazm never retries an error with the legacy assembler.
 
 ## Direct Rust producers
 
@@ -66,11 +59,12 @@ later lands on the current direct page. This is a single layout pass.
 
 ## Running Gazm with the IR
 
-Build a separate test binary from the workspace root.
+Build the release binary from the workspace root.
 
 ```sh
-cargo test -p gazm-ir -p gazm --features ir-verify
-cargo build --release -p gazm --bin gazm --features ir-verify
+cargo test -p gazm-ir -p gazm
+cargo test -p gazm --features ir-verify
+cargo build --release -p gazm --bin gazm
 gazm_bin="$PWD/target/release/gazm"
 ```
 
@@ -86,16 +80,19 @@ cmp maincpu.bin rebuilt.bin
 To run the IR alone in the same directory, use a separate timing log.
 
 ```sh
-GAZM_IR_ONLY=1 "$gazm_bin" build --timings only.jsonl
+"$gazm_bin" build --timings only.jsonl
 cmp maincpu.bin rebuilt.bin
-GAZM_IR_ONLY=1 "$gazm_bin" build modular.toml --timings only.jsonl
+"$gazm_bin" build modular.toml --timings only.jsonl
 cmp maincpu.bin rebuilt.bin
 ```
 
-With neither variable set the CLI uses the existing assembler. The two
-switches are mutually exclusive. The feature also enables differential
-checking in Z80, 6502, 68000 and JRISC unit tests.
+Ordinary builds use the IR. The following diagnostic switches are mutually
+exclusive. The optional Cargo feature `ir-verify` turns on differential
+checking in Gazm unit tests only.
 
+- `GAZM_LEGACY=1` runs the AST sizer and compiler for comparison.
+- `GAZM_IR_ONLY=1` retains the old strict switch and rejects the unsupported
+  65C02 CPU setting. This setting otherwise keeps its legacy path.
 - `GAZM_VERIFY_IR=1` lowers and lays out the IR before the existing sizer
   binds addresses. The existing compiler writes the files. The verifier
   records each write before a later statement can overwrite it. It checks
@@ -103,9 +100,8 @@ checking in Z80, 6502, 68000 and JRISC unit tests.
   contents in order, then section ranges and the final PC and offset. This
   extra write trace exists only during verification. Look for
   `ir_lower`, `ir_layout` and `ir_verify` alongside `sizing` and `emission`.
-- `GAZM_IR_ONLY=1` bypasses the existing sizer, AssemblyPlan and compiler.
+- The default path bypasses the existing sizer, AssemblyPlan and compiler.
   Look for `ir_lower`, `ir_layout` and `ir_emission` on every target.
-  It fails explicitly on an unsupported CPU or missing build feature.
   The frontend still produces a semantic AST. The [output adapter](../gazm/src/assembler/ir/output.rs)
   uses source handles for diagnostics and mappings and shares Gazm's
   binary writer and output queue. The IR library itself has no AST dependency.
@@ -113,9 +109,9 @@ checking in Z80, 6502, 68000 and JRISC unit tests.
 The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809,
 [NMOS 6502](../gazm/src/cpu6502/ir.rs), [6800](../gazm/src/cpu6800/ir.rs),
 68000 and Jaguar RISC.
-It handles integer operands, resolved equates, labels, sections, origins,
+It handles integer and floating-point expressions, built-in maths functions, resolved equates, labels, sections, origins,
 byte and word data, big-endian longs and quads, alignment, fills, strings,
-reservations, macros and indexed repeats.
+reservations, overlapping `grabmem` copies, macros and indexed repeats.
 Layout selects one conditional arm, walks half-open ranges and retests
 while conditions at the current PC. Break and continue propagate through
 nested blocks to the nearest loop. Gazm gives each target a million units
@@ -143,8 +139,7 @@ target setting `allow-undocumented = true`. Round-trip tests exercise all
 
 Lowering reads the entire file for `incbin`, including for a partial
 include. A slice evaluates its offset and count in the current loop or
-macro frame and checks the half-open range. File contents must be
-available at lowering time, even in a conditional arm that layout skips.
+macro frame and checks the half-open range. A read failure is reported only if layout visits the include.
 A future per-file IR cache would need to track those inputs or defer
 loading them. The current `--ast-cache` stores parsed trees.
 
@@ -153,9 +148,33 @@ In a disposable copy of the Dropzone project run
 ```sh
 GAZM_VERIFY_IR=1 "$gazm_bin" build
 cmp expected.bin rebuilt.bin
-GAZM_IR_ONLY=1 "$gazm_bin" build --timings only.jsonl
+"$gazm_bin" build --timings only.jsonl
 cmp expected.bin rebuilt.bin
 ```
+
+## Default rollout
+
+Fresh release CLI processes, default Rayon settings, five warmups and 60
+shuffled measurements per mode. These medians include output writes.
+Each run recreated and checked every output file. Separate timing runs
+confirmed the normal builds ran only IR phases after semantic analysis.
+
+| Project | Legacy (ms) | IR default (ms) |
+| --- | ---: | ---: |
+| Dropzone | 6.36 | 6.22 |
+| Stargate including sound | 10.22 | 10.27 |
+| Pac-Man single file | 5.79 | 5.74 |
+| Pac-Man modular | 4.23 | 4.19 |
+| T2K | 9.33 | 10.02 |
+
+The main T2K target spent 0.86 ms lowering, 0.52 ms in layout and 0.55 ms
+emitting. All 12 targets matched legacy symbols and instruction boundaries.
+The ROM check covers 117,210 bytes. Missing DIGITS.S and OBJ2D.DAT account
+for the 5,808 bytes excluded from the comparison.
+
+## Historical measurements
+
+In the benchmark tables below, “Default” refers to the legacy assembler at the time of measurement. “IR only” is now the normal build path.
 
 ## Initial fixed-width measurement
 
@@ -256,7 +275,7 @@ the [T2K validator](../scripts/check-t2k.py) checks an independent cartridge.
 With the feature-enabled executable built above, run from the workspace root
 
 ```sh
-GAZM_IR_ONLY=1 python3 scripts/check-t2k.py "$source" "$sdk_inc" "$rom" --gazm "$gazm_bin"
+python3 scripts/check-t2k.py "$source" "$sdk_inc" "$rom" --gazm "$gazm_bin"
 GAZM_VERIFY_IR=1 python3 scripts/check-t2k.py "$source" "$sdk_inc" "$rom" --gazm "$gazm_bin"
 ```
 
@@ -357,7 +376,7 @@ macro definitions and binary inputs with the including file unchanged.
 
 - Compare per-file rebinding and decode costs with the measured lowering times before committing to an IR cache.
 - Preserve include and macro call chains for diagnostics and broaden
-  directive and failure coverage before changing defaults.
+  directive and failure coverage.
 
 ### Later work on speed diagnostics
 
