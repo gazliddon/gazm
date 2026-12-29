@@ -17,7 +17,11 @@ use crate::{
 use gazm_ir::{Context, Error, Format, Instruction, Label, Op, Program, Term, Value};
 use std::collections::HashMap;
 
+mod jaguar;
+use jaguar::{Form, Jaguar};
+
 pub(super) enum Target {
+    Jaguar(Box<Jaguar>),
     Z80(Z80),
     Mos6502(Mos6502),
     M6800(M6800),
@@ -27,6 +31,9 @@ impl Instruction for Target {
     type State = Option<u8>;
     fn select(&self, ctx: &Context<'_>, state: &mut Self::State) -> Result<Option<Self>, Error> {
         match self {
+            Self::Jaguar(i) => Ok(i
+                .select(ctx, &mut ())?
+                .map(|ins| Self::Jaguar(Box::new(ins)))),
             Self::Z80(_) => Ok(None),
             Self::Mos6502(i) => Ok(i.select(ctx, &mut ())?.map(Self::Mos6502)),
             Self::M6800(i) => Ok(i.select(ctx, &mut ())?.map(Self::M6800)),
@@ -35,6 +42,7 @@ impl Instruction for Target {
     }
     fn size(&self) -> usize {
         match self {
+            Self::Jaguar(i) => i.size(),
             Self::Z80(i) => i.size(),
             Self::Mos6502(i) => i.size(),
             Self::M6800(i) => i.size(),
@@ -43,6 +51,7 @@ impl Instruction for Target {
     }
     fn encode(&self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
+            Self::Jaguar(i) => i.encode(ctx, out),
             Self::Z80(i) => i.encode(ctx, out),
             Self::Mos6502(i) => i.encode(ctx, out),
             Self::M6800(i) => i.encode(ctx, out),
@@ -106,7 +115,37 @@ impl Lower<'_> {
         Ok(label)
     }
 
+    fn label_operand(&mut self, def: &LabelDefinition) -> Result<Value, String> {
+        let reader = self.asm.get_symbols().get_reader(self.scope);
+        let symbol = match def {
+            LabelDefinition::Scoped(id) => reader.get_symbol_info_from_id(*id),
+            LabelDefinition::Text(name) | LabelDefinition::TextScoped(name) => {
+                reader.get_symbol_info(name)
+            }
+        }
+        .map_err(|e| format!("{e:?}"))?;
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .rev()
+            .find(|&&i| self.symbols[i as usize] == symbol.symbol_id)
+        {
+            return Ok(Value::Binding(*slot));
+        }
+        Ok(match symbol.value {
+            Some(n) => Value::Constant(n),
+            None => Value::Address(self.label(symbol.symbol_id)?),
+        })
+    }
+
     fn value(&mut self, node: AstNodeRef) -> Result<Value, String> {
+        // Literal and symbol operands need no postfix scratch buffer.
+        match &node.value().item {
+            AstNodeKind::Num(n, _) => return Ok(Value::Constant(*n)),
+            AstNodeKind::Pc => return Ok(Value::Pc),
+            AstNodeKind::Label(def) => return self.label_operand(def),
+            _ => {}
+        }
         let mut terms = smallvec::SmallVec::<[Term; 4]>::new();
         self.terms(node, &mut terms)?;
         self.module
@@ -119,7 +158,6 @@ impl Lower<'_> {
         terms: &mut smallvec::SmallVec<[Term; 4]>,
     ) -> Result<(), String> {
         use AstNodeKind::*;
-        let reader = self.asm.get_symbols().get_reader(self.scope);
         let term = match &node.value().item {
             Call(name) if name == "sizeof" => Term::Push(Value::Constant(
                 self.asm
@@ -142,28 +180,7 @@ impl Lower<'_> {
                 self.terms(children.next().ok_or("missing unary operand")?, terms)?;
                 Term::Negate
             }
-            Label(def) => {
-                let symbol = match def {
-                    LabelDefinition::Scoped(id) => reader.get_symbol_info_from_id(*id),
-                    LabelDefinition::Text(name) | LabelDefinition::TextScoped(name) => {
-                        reader.get_symbol_info(name)
-                    }
-                }
-                .map_err(|e| format!("{e:?}"))?;
-                if let Some(slot) = self
-                    .slots
-                    .iter()
-                    .rev()
-                    .find(|&&i| self.symbols[i as usize] == symbol.symbol_id)
-                {
-                    terms.push(Term::Push(Value::Binding(*slot)));
-                    return Ok(());
-                }
-                Term::Push(match symbol.value {
-                    Some(n) => Value::Constant(n),
-                    None => Value::Address(self.label(symbol.symbol_id)?),
-                })
-            }
+            Label(def) => Term::Push(self.label_operand(def)?),
             other => Term::Binary(
                 other
                     .binary_operator()
@@ -192,9 +209,58 @@ impl Lower<'_> {
     }
     fn lower(&mut self, node: AstNodeRef) -> Result<(), String> {
         use AstNodeKind::*;
+        if self.asm.opts.madmac_compat
+            && matches!(
+                node.value().item,
+                EmitWords(_)
+                    | EmitLongs(_)
+                    | EmitQuads(_)
+                    | ReserveWords
+                    | ReserveLongs
+                    | DcbFill(2 | 4)
+            )
+        {
+            // MadMac binds an inline label after the implicit pad. A label
+            // on the preceding line still points at the unaligned address.
+            let inline = self.module.body.last().is_some_and(|stmt| {
+                matches!(stmt.op, Op::Label(_))
+                    && self.tree.tree.get(stmt.source).is_some_and(|label| {
+                        label.value().pos.src() == node.value().pos.src()
+                            && label.value().pos.line() == node.value().pos.line()
+                    })
+            });
+            self.module.push(node.id(), Op::Align(2));
+            if inline {
+                let len = self.module.body.len();
+                self.module.body.swap(len - 1, len - 2);
+            }
+        }
         let op = match &node.value().item {
+            Align(n) => Op::Align(*n),
+            Fill | DcbFill(_) | ZeroWords => {
+                let mut args = node.children();
+                let count = self.value(args.next().ok_or("missing fill count")?)?;
+                let format = match node.value().item {
+                    DcbFill(2) | ZeroWords => Format::WordBe,
+                    DcbFill(4) => Format::LongBe,
+                    _ => Format::UnsignedByte,
+                };
+                let value = if matches!(node.value().item, ZeroWords) {
+                    Value::Constant(0)
+                } else {
+                    self.value(args.next().ok_or("missing fill value")?)?
+                };
+                Op::Fill {
+                    format,
+                    count,
+                    value,
+                }
+            }
+
             TokenizedFile(..) | Block => {
-                self.module.push(node.id(), Op::Marker);
+                if !self.asm.opts.skip_source_map {
+                    self.module.push(node.id(), Op::Marker);
+                }
                 for child in node.children() {
                     self.lower(child)?;
                 }
@@ -238,7 +304,7 @@ impl Lower<'_> {
                     Action::Put(value)
                 })
             }
-            Import | StructDef(_) => Op::Marker,
+            Extern(_) | Import | StructDef(_) => Op::Marker,
             Section(name) => {
                 let next = self.sections.len() as u32;
                 let id = *self.sections.entry(name.clone()).or_insert(next);
@@ -363,6 +429,28 @@ impl Lower<'_> {
                     },
                 }
             }
+            TargetSpecific(cpu @ (CpuSpecific::Cpu68000(_) | CpuSpecific::CpuJagrisc(_))) => {
+                let form = match cpu {
+                    CpuSpecific::Cpu68000(crate::cpu68000::frontend::NodeKind68000::OpCode(
+                        row,
+                        ins,
+                    )) => Form::M68k {
+                        row: *row,
+                        ins: ins.clone(),
+                        madmac: self.asm.opts.madmac_compat,
+                        ignore_relative_errors: self.asm.opts.ignore_relative_offset_errors,
+                    },
+                    CpuSpecific::CpuJagrisc(crate::cpujrisc::frontend::NodeKindJrisc::OpCode(
+                        ins,
+                    )) => Form::Jrisc(ins.clone()),
+                    _ => return Err("expected Jaguar instruction".into()),
+                };
+                let args = node
+                    .children()
+                    .map(|n| self.value(n))
+                    .collect::<Result<_, _>>()?;
+                Op::Instruction(Target::Jaguar(Box::new(Jaguar { form, args })))
+            }
             TargetSpecific(CpuSpecific::Cpu6502(op)) => {
                 let arg = node.first_child().map(|n| self.value(n)).transpose()?;
                 Op::Instruction(Target::Mos6502(Mos6502::new(
@@ -416,17 +504,26 @@ impl Lower<'_> {
             }
             LiteralBytes(bytes) => Op::Bytes(bytes.clone()),
             EmitString(text) => Op::Bytes(text.as_bytes().into()),
-            EmitBytes(_) | EmitWords(_) => {
+            EmitBytes(n) | EmitWords(n) | EmitLongs(n) | EmitQuads(n) => {
                 let format = match (&node.value().item, self.asm.opts.cpu.endianness()) {
                     (EmitBytes(_), _) => Format::Byte,
+                    (EmitLongs(_), _) => Format::LongBe,
+                    (EmitQuads(_), _) => Format::QuadBe,
                     (_, crate::cpukind::Endianness::Big) => Format::WordBe,
                     _ => Format::WordLe,
                 };
-                let values = node
-                    .children()
-                    .map(|child| self.value(child))
-                    .collect::<Result<Box<[_]>, _>>()?;
-                Op::Data(format, values)
+                if *n == 1 {
+                    Op::Scalar(
+                        format,
+                        self.value(node.first_child().ok_or("missing data operand")?)?,
+                    )
+                } else {
+                    let values = node
+                        .children()
+                        .map(|child| self.value(child))
+                        .collect::<Result<Box<[_]>, _>>()?;
+                    Op::Data(format, values)
+                }
             }
             TargetSpecific(CpuSpecific::CpuZ80(NodeKindZ80::OpCode(id, operands))) => {
                 let mut args = [None; 2];
@@ -448,7 +545,10 @@ impl Lower<'_> {
                 ))
             }
         };
-        self.module.push(node.id(), op);
+        // Source-only statements have no effect on layout or emitted bytes.
+        if !self.asm.opts.skip_source_map || !matches!(op, Op::Marker) {
+            self.module.push(node.id(), op);
+        }
         Ok(())
     }
 }
@@ -467,6 +567,10 @@ pub(super) fn lower(asm: &mut Assembler, tree: &Ast) -> Result<Lowered, String> 
         sections: HashMap::new(),
         module: Module::default(),
     };
+    // The measured workloads lower roughly 35-65% of semantic nodes
+    // to statements. Never size from a loop's potential trip count.
+    let nodes = tree.tree.nodes().len();
+    lower.module.body.reserve(nodes - nodes / 3);
     lower.lower(tree.tree.root())?;
     Ok(Lowered {
         module: lower.module,

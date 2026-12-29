@@ -153,7 +153,9 @@ pub(in crate::assembler) fn emit(
                 Op::Section { .. } | Op::Origin(_) => {
                     asm.get_binary_mut().set_write_address(ctx.pc, 0)
                 }
-                Op::Reserve { .. } => asm.get_binary_mut().skip(ctx.next_pc - ctx.pc),
+                Op::Align(_) | Op::Reserve { .. } => {
+                    asm.get_binary_mut().skip(ctx.next_pc - ctx.pc)
+                }
                 Op::Action(i) => {
                     action(asm, node, ctx, &ir.actions[*i])?;
                     if matches!(ir.actions[*i], Action::Message { .. }) {
@@ -164,9 +166,8 @@ pub(in crate::assembler) fn emit(
                 _ => {}
             }
             if let Some(bytes) = data {
-                for &byte in bytes {
-                    asm.write_byte(byte, node)?;
-                }
+                let result = asm.get_binary_mut().write_bytes(bytes);
+                asm.binary_error_map(node, result)?;
             }
             if asm.get_binary().get_write_address() != ctx.next_pc {
                 return Err(asm

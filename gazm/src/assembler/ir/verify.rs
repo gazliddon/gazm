@@ -26,6 +26,11 @@ pub(in crate::assembler) fn verify(
                     | LiteralBytes(_)
                     | EmitBytes(_)
                     | EmitWords(_)
+                    | EmitLongs(_)
+                    | EmitQuads(_)
+                    | Fill
+                    | ZeroWords
+                    | DcbFill(_)
                     | EmitString(_)
                     | IncBinResolved { .. }
             ) {

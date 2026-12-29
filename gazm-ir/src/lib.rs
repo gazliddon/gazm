@@ -24,12 +24,17 @@ pub enum Format {
     Relative8,
     WordLe,
     WordBe,
+    LongBe,
+    QuadBe,
+    UnsignedByte,
 }
 
 impl Format {
     pub fn width(self) -> usize {
         match self {
             Self::WordLe | Self::WordBe => 2,
+            Self::LongBe => 4,
+            Self::QuadBe => 8,
             _ => 1,
         }
     }
@@ -38,6 +43,13 @@ impl Format {
     pub fn encode(self, value: i64, next_pc: usize, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Self::Byte if (-128..=255).contains(&value) => out.push(value as u8),
+            Self::UnsignedByte => {
+                out.push(u8::try_from(value).map_err(|_| Error::Range(self, value))?)
+            }
+            Self::LongBe if (i32::MIN as i64..=u32::MAX as i64).contains(&value) => {
+                out.extend((value as u32).to_be_bytes())
+            }
+            Self::QuadBe => out.extend(value.to_be_bytes()),
             Self::SignedByte => {
                 out.push(i8::try_from(value).map_err(|_| Error::Range(self, value))? as u8)
             }
@@ -74,6 +86,7 @@ pub enum Error {
     SectionOverflow(u32),
     Depth,
     InvalidInstruction,
+    Encoding(String),
     UndocumentedOpcode,
     InvalidByteRange,
     InvalidExpression,
@@ -204,6 +217,12 @@ pub enum Op<S, I> {
     Break,
     Continue,
     Origin(Value),
+    Align(usize),
+    Fill {
+        format: Format,
+        count: Value,
+        value: Value,
+    },
     Section {
         id: u32,
         start: Option<Value>,
@@ -219,6 +238,7 @@ pub enum Op<S, I> {
         offset: Value,
         count: Value,
     },
+    Scalar(Format, Value),
     Data(Format, Box<[Value]>),
     Reserve {
         count: Value,
@@ -322,7 +342,7 @@ impl<S: Copy, I: Instruction> Program<S, I> {
             replacements: Vec::new(),
             expressions: &self.expressions,
             labels: vec![None; self.labels as usize],
-            visits: Vec::new(),
+            visits: Vec::with_capacity(self.body.len().min(budget)),
             end: 0,
             section: None,
             counters: Default::default(),
@@ -551,12 +571,30 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                         ins.size()
                     }
                 }
+                Op::Align(boundary) => {
+                    let rem = pc
+                        .checked_rem(*boundary)
+                        .ok_or_else(|| fail(Error::Overflow))?;
+                    if rem == 0 {
+                        continue;
+                    }
+                    boundary - rem
+                }
+                Op::Fill { format, count, .. } => {
+                    let n = usize::try_from(ctx.resolve(*count).map_err(fail)?)
+                        .map_err(|_| fail(Error::Overflow))?;
+                    // Bound repeated data just as we bound a repeated statement.
+                    *budget = budget.checked_sub(n).ok_or_else(|| fail(Error::Budget))?;
+                    n.checked_mul(format.width())
+                        .ok_or_else(|| fail(Error::Overflow))?
+                }
                 Op::Bytes(data) => data.len(),
                 Op::Slice {
                     bytes,
                     offset,
                     count,
                 } => ctx.slice(bytes, *offset, *count).map_err(fail)?.len(),
+                Op::Scalar(fmt, _) => fmt.width(),
                 Op::Data(fmt, values) => fmt
                     .width()
                     .checked_mul(values.len())
@@ -665,6 +703,14 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
             };
             out.clear();
             let bytes = match &visit.stmt.op {
+                Op::Fill { format, value, .. } => {
+                    let n = (visit.end - visit.pc) / format.width();
+                    let v = ctx.resolve(*value).map_err(&mut fail)?;
+                    for _ in 0..n {
+                        format.encode(v, ctx.next_pc, &mut out).map_err(&mut fail)?;
+                    }
+                    &out[..]
+                }
                 Op::Bytes(bytes) => bytes.as_ref(),
                 Op::Slice {
                     bytes,
@@ -674,6 +720,15 @@ impl<'a, S: Copy, I: Instruction> Layout<'a, S, I> {
                 Op::Instruction(ins) => {
                     let selected = visit.replacement.map_or(ins, |i| &self.replacements[i]);
                     selected.encode(&ctx, &mut out).map_err(&mut fail)?;
+                    &out[..]
+                }
+                Op::Scalar(fmt, value) => {
+                    fmt.encode(
+                        ctx.resolve(*value).map_err(&mut fail)?,
+                        ctx.next_pc,
+                        &mut out,
+                    )
+                    .map_err(&mut fail)?;
                     &out[..]
                 }
                 Op::Data(fmt, values) => {

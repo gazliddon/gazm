@@ -10,7 +10,6 @@ use crate::assembler::{Assembler, Sizer};
 use crate::cpujrisc::frontend::{JriscInsnAst, JriscOperand, JriscReg, NodeKindJrisc};
 use crate::cpujrisc::isa::{JriscType, INDEX_REGS};
 use crate::error::GResult;
-use crate::frontend::CpuSpecific;
 use crate::semantic::{AstNodeId, AstNodeRef};
 
 use NodeKindJrisc::OpCode;
@@ -24,44 +23,16 @@ pub fn size_node_internal(
     node_kind: NodeKindJrisc,
 ) -> GResult<()> {
     let OpCode(ins) = node_kind;
-    let size = if ins.op.typ == JriscType::Movei { 6 } else { 2 };
-    sizer.advance_pc(size);
+    sizer.advance_pc(instruction_size(&ins));
     Ok(())
 }
 
-/// Evaluate the next expression child of the instruction node.
-fn eval_child(asm: &mut Assembler, node: AstNodeRef, scope: u64, child: &mut usize) -> Option<i64> {
-    let c = node.children().nth(*child)?;
-    *child += 1;
-    asm.try_eval_node(c, scope).ok()
-}
-
-/// Resolve a register operand to a number; `what` describes the operand
-/// for the error message (rmac: "missing register R0...R31").
-fn eval_reg(
-    asm: &mut Assembler,
-    node: AstNodeRef,
-    scope: u64,
-    child: &mut usize,
-    op: &JriscOperand,
-    what: &str,
-) -> GResult<u8> {
-    let v = match op {
-        JriscOperand::RegLit(n) => *n as i64,
-        JriscOperand::RegExpr(_) => eval_child(asm, node, scope, child)
-            .ok_or_else(|| asm.make_user_error("missing register R0...R31", node, true))?,
-        _ => return Err(asm.make_user_error("register expected", node, true).into()),
-    };
-    if !(0..=31).contains(&v) {
-        return Err(asm
-            .make_user_error(
-                format!("{what}: missing register R0...R31 ({v})"),
-                node,
-                true,
-            )
-            .into());
+pub(crate) fn instruction_size(ins: &JriscInsnAst) -> usize {
+    if ins.op.typ == JriscType::Movei {
+        6
+    } else {
+        2
     }
-    Ok(v as u8)
 }
 
 /// Compile a JRISC node (registry entry: `crate::cpujrisc::assembler::compile_node`).
@@ -73,74 +44,92 @@ pub fn compile_node(
 ) -> GResult<()> {
     let OpCode(ins) = node_kind;
     let pc = asm.get_binary().get_write_address();
-    let mut child = 0usize;
-    if ins.op.typ == JriscType::Movei {
-        // Children are in source order: the immediate expression comes
-        // first, then the destination register.
-        let imm = eval_child(asm, node, current_scope_id, &mut child)
-            .ok_or_else(|| asm.make_user_error("missing movei immediate", node, true))?;
-        let word = encode(asm, node, &ins, pc, current_scope_id, &mut child)?;
-        asm.write_word(word, node)?;
-        // Low word first, then the high word (rmac WORDSWAP32 long).
-        asm.write_word((imm & 0xffff) as u16, node)?;
-        asm.write_word(((imm >> 16) & 0xffff) as u16, node)?;
-    } else {
-        let word = encode(asm, node, &ins, pc, current_scope_id, &mut child)?;
+
+    let mut values = node
+        .children()
+        .map_while(|n| asm.try_eval_node(n, current_scope_id).ok());
+    let words = instruction_words(&ins, pc, &mut values)
+        .map_err(|msg| asm.make_user_error(msg, node, true))?;
+    for word in words {
         asm.write_word(word, node)?;
     }
     Ok(())
 }
 
-fn encode(
-    asm: &mut Assembler,
-    node: AstNodeRef,
+/// Both assembly paths supply resolved operands in source order.
+pub(crate) fn instruction_words(
     ins: &JriscInsnAst,
     pc: usize,
-    scope: u64,
-    child: &mut usize,
-) -> GResult<u16> {
+    values: &mut impl Iterator<Item = i64>,
+) -> Result<smallvec::SmallVec<[u16; 3]>, String> {
+    let imm = if ins.op.typ == JriscType::Movei {
+        Some(values.next().ok_or("missing movei immediate")?)
+    } else {
+        None
+    };
+    let mut words = smallvec::SmallVec::new();
+    words.push(encode(ins, pc, values)?);
+    // Jaguar MOVEI stores the low word first.
+    if let Some(v) = imm {
+        words.push(v as u16);
+        words.push((v >> 16) as u16);
+    }
+    Ok(words)
+}
+
+/// Resolve a register operand to a number; `what` describes the operand
+/// for the error message (rmac: "missing register R0...R31").
+fn eval_reg(
+    values: &mut impl Iterator<Item = i64>,
+    op: &JriscOperand,
+    what: &str,
+) -> Result<u8, String> {
+    let v = match op {
+        JriscOperand::RegLit(n) => *n as i64,
+        JriscOperand::RegExpr(_) => values
+            .next()
+            .ok_or_else(|| "missing register R0...R31".to_string())?,
+        _ => return Err("register expected".to_string()),
+    };
+    if !(0..=31).contains(&v) {
+        return Err(format!("{what}: missing register R0...R31 ({v})"));
+    }
+    Ok(v as u8)
+}
+
+fn encode(
+    ins: &JriscInsnAst,
+    pc: usize,
+    values: &mut impl Iterator<Item = i64>,
+) -> Result<u16, String> {
     use JriscOperand::*;
     let op = ins.op;
     let base = (op.op & 0x3f) << 10;
 
-    // Register fields from the operands (order varies by type).
-    macro_rules! regs {
-        ($o1:expr, $o2:expr) => {{
-            let r1 = eval_reg(asm, node, scope, child, $o1, "operand 1")?;
-            let r2 = eval_reg(asm, node, scope, child, $o2, "operand 2")?;
-            (r1, r2)
-        }};
-    }
+    let first = || ins.op1.as_ref().ok_or("missing first operand");
+    let second = || ins.op2.as_ref().ok_or("missing second operand");
 
     match op.typ {
         JriscType::None => Ok(base),
 
         JriscType::One => {
-            let rd = match ins.op2.as_ref().unwrap() {
-                RegLit(n) => *n as i64,
-                RegExpr(_) => eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing register", node, true))?,
-                _ => return Err(asm.make_user_error("register expected", node, true).into()),
-            };
-            if !(0..=31).contains(&rd) {
-                return Err(asm
-                    .make_user_error(format!("missing register R0...R31 ({rd})"), node, true)
-                    .into());
-            }
+            let rd = eval_reg(values, second()?, "destination")?;
             // rmac stores bit 6 of the opcode parameter in reg1 (pack).
             Ok(base | (((op.op >> 6) & 0x1f) << 5) | rd as u16)
         }
 
         JriscType::Two => {
-            let (r1, r2) = regs!(ins.op1.as_ref().unwrap(), ins.op2.as_ref().unwrap());
+            let r1 = eval_reg(values, first()?, "operand 1")?;
+            let r2 = eval_reg(values, second()?, "operand 2")?;
             Ok(base | ((r1 as u16) << 5) | r2 as u16)
         }
 
         JriscType::Num15 | JriscType::Num31 | JriscType::Num32 => {
-            let imm = match ins.op1.as_ref().unwrap() {
-                Imm(_) => eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing immediate", node, true))?,
-                _ => return Err(asm.make_user_error("immediate expected", node, true).into()),
+            let imm = match first()? {
+                Imm(_) => values
+                    .next()
+                    .ok_or_else(|| "missing immediate".to_string())?,
+                _ => return Err("immediate expected".to_string()),
             };
             let (lo, hi, what) = match op.typ {
                 JriscType::Num15 => (-16i64, 15i64, "constant out of range (-16 to 15)"),
@@ -148,9 +137,7 @@ fn encode(
                 _ => (1i64, 32i64, "constant out of range (1 to 32)"),
             };
             if !(lo..=hi).contains(&imm) {
-                return Err(asm
-                    .make_user_error(format!("{what} ({imm})"), node, true)
-                    .into());
+                return Err(format!("{what} ({imm})"));
             }
             let field = if op.sub32 {
                 32 - imm
@@ -159,54 +146,23 @@ fn encode(
             } else {
                 imm
             };
-            let rd = match ins.op2.as_ref().unwrap() {
-                RegLit(n) => *n as i64,
-                RegExpr(_) => eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing register", node, true))?,
-                _ => return Err(asm.make_user_error("register expected", node, true).into()),
-            };
-            if !(0..=31).contains(&rd) {
-                return Err(asm
-                    .make_user_error(format!("missing register R0...R31 ({rd})"), node, true)
-                    .into());
-            }
+            let rd = eval_reg(values, second()?, "destination")?;
             Ok(base | (((field as u16) & 0x1f) << 5) | rd as u16)
         }
 
         JriscType::Movei => {
             // First word: opcode with reg2 = destination, reg1 = 0.
-            let rd = match ins.op2.as_ref().unwrap() {
-                RegLit(n) => *n as i64,
-                RegExpr(_) => eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing register", node, true))?,
-                _ => return Err(asm.make_user_error("register expected", node, true).into()),
-            };
-            if !(0..=31).contains(&rd) {
-                return Err(asm
-                    .make_user_error(format!("missing register R0...R31 ({rd})"), node, true)
-                    .into());
-            }
+            let rd = eval_reg(values, second()?, "destination")?;
             Ok(base | rd as u16)
         }
 
         JriscType::Move => {
             // `move pc,rd` -> opcode 51; `move rs,rd` -> opcode 34.
-            let (opcode, r1) = match ins.op1.as_ref().unwrap() {
+            let (opcode, r1) = match first()? {
                 Pc => (51u16, 0u16),
-                _ => {
-                    let rs =
-                        eval_reg(asm, node, scope, child, ins.op1.as_ref().unwrap(), "source")?;
-                    (34u16, rs as u16)
-                }
+                reg => (34u16, eval_reg(values, reg, "source")? as u16),
             };
-            let rd = eval_reg(
-                asm,
-                node,
-                scope,
-                child,
-                ins.op2.as_ref().unwrap(),
-                "destination",
-            )?;
+            let rd = eval_reg(values, second()?, "destination")?;
             Ok((opcode << 10) | (r1 << 5) | rd as u16)
         }
 
@@ -219,29 +175,20 @@ fn encode(
             } else {
                 41
             };
-            let (opcode, r1) =
-                load_store_index(asm, node, scope, child, ins.op1.as_ref().unwrap(), plain)?;
-            let rd = eval_reg(
-                asm,
-                node,
-                scope,
-                child,
-                ins.op2.as_ref().unwrap(),
-                "destination",
-            )?;
+            let (opcode, r1) = load_store_index(values, first()?, plain)?;
+            let rd = eval_reg(values, second()?, "destination")?;
             Ok((opcode << 10) | ((r1 as u16) << 5) | rd as u16)
         }
 
         JriscType::Store | JriscType::Storen => {
             // Rs,(Rn) — note the swapped register fields.
-            let rs = eval_reg(asm, node, scope, child, ins.op1.as_ref().unwrap(), "source")?;
+            let rs = eval_reg(values, first()?, "source")?;
             let plain = if op.typ == JriscType::Storen {
                 op.op
             } else {
                 47
             };
-            let (opcode, r1) =
-                load_store_index(asm, node, scope, child, ins.op2.as_ref().unwrap(), plain)?;
+            let (opcode, r1) = load_store_index(values, second()?, plain)?;
             Ok((opcode << 10) | ((r1 as u16) << 5) | rs as u16)
         }
 
@@ -250,17 +197,14 @@ fn encode(
                 Some(Cond(n)) => *n as u16,
                 _ => 0,
             };
-            let target = eval_child(asm, node, scope, child)
-                .ok_or_else(|| asm.make_user_error("missing jump target", node, true))?;
-            let disp = (target - (pc as i64 + 2)) / 2;
+            let target = values
+                .next()
+                .ok_or_else(|| "missing jump target".to_string())?;
+            let disp = target.wrapping_sub(pc as i64 + 2) / 2;
             if !(-16..=15).contains(&disp) {
-                return Err(asm
-                    .make_user_error(
-                        format!("PC relative overflow in JR (outside of -16 to 15): {disp}"),
-                        node,
-                        true,
-                    )
-                    .into());
+                return Err(format!(
+                    "PC relative overflow in JR (outside of -16 to 15): {disp}"
+                ));
             }
             Ok(base | (((disp as u16) & 0x1f) << 5) | cc)
         }
@@ -272,8 +216,7 @@ fn encode(
             };
             // The ROM's encoding puts the register in reg1 and the
             // condition in reg2 (`jump mi,(r0)` = $D018: reg1=0, reg2=24).
-            let (opcode, rn) =
-                load_store_index(asm, node, scope, child, ins.op2.as_ref().unwrap(), 52)?;
+            let (opcode, rn) = load_store_index(values, second()?, 52)?;
             Ok((opcode << 10) | ((rn as u16) << 5) | cc)
         }
     }
@@ -284,13 +227,10 @@ fn encode(
 /// form; `store_like` swaps the meaning of the field for stores (the field
 /// holds the destination base, the other operand the source).
 fn load_store_index(
-    asm: &mut Assembler,
-    node: AstNodeRef,
-    scope: u64,
-    child: &mut usize,
+    values: &mut impl Iterator<Item = i64>,
     op: &JriscOperand,
     plain_op: u16,
-) -> GResult<(u16, u8)> {
+) -> Result<(u16, u8), String> {
     // Indexed opcodes follow the plain form: load 41 -> 43/44 (R14/R15),
     // store 47 -> 49/50; register-indexed load 58/59, store 60/61.
     let (disp_op, reg_op) = match plain_op {
@@ -304,12 +244,11 @@ fn load_store_index(
         // (Rn)
         RegLit(n) => Ok((plain_op, *n)),
         RegExpr(_) => {
-            let v = eval_child(asm, node, scope, child)
-                .ok_or_else(|| asm.make_user_error("missing register", node, true))?;
+            let v = values
+                .next()
+                .ok_or_else(|| "missing register".to_string())?;
             if !(0..=31).contains(&v) {
-                return Err(asm
-                    .make_user_error(format!("missing register R0...R31 ({v})"), node, true)
-                    .into());
+                return Err(format!("missing register R0...R31 ({v})"));
             }
             Ok((plain_op, v as u8))
         }
@@ -318,19 +257,14 @@ fn load_store_index(
             let is_index = matches!(op, ParenIndex { .. });
             let base_v = match base {
                 JriscReg::Lit(n) => *n as i64,
-                JriscReg::Expr(_) => eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing base register", node, true))?,
+                JriscReg::Expr(_) => values
+                    .next()
+                    .ok_or_else(|| "missing base register".to_string())?,
             };
             if !INDEX_REGS.contains(&(base_v as u8)) {
-                return Err(asm
-                    .make_user_error(
-                        format!(
-                            "Attempted index reference with non-indexable register (r{base_v})"
-                        ),
-                        node,
-                        true,
-                    )
-                    .into());
+                return Err(format!(
+                    "Attempted index reference with non-indexable register (r{base_v})"
+                ));
             }
             let r14 = INDEX_REGS[0] as u16;
             if is_index {
@@ -346,20 +280,13 @@ fn load_store_index(
                 };
                 Ok((opcode, idx))
             } else {
-                let off = eval_child(asm, node, scope, child)
-                    .ok_or_else(|| asm.make_user_error("missing offset", node, true))?;
+                let off = values.next().ok_or_else(|| "missing offset".to_string())?;
                 if off == 0 {
                     // rmac: "NULL offset in LOAD/STORE ignored" — plain form.
                     return Ok((plain_op, base_v as u8));
                 }
                 if !(1..=32).contains(&off) {
-                    return Err(asm
-                        .make_user_error(
-                            format!("constant in LOAD out of range (1-32): {off}"),
-                            node,
-                            true,
-                        )
-                        .into());
+                    return Err(format!("constant in LOAD out of range (1-32): {off}"));
                 }
                 let field = if off == 32 { 0 } else { off as u8 };
                 let opcode = if base_v as u16 == r14 {
@@ -370,11 +297,6 @@ fn load_store_index(
                 Ok((opcode, field))
             }
         }
-        _ => Err(asm
-            .make_user_error("expected (register)", node, true)
-            .into()),
+        _ => Err("expected (register)".to_string()),
     }
 }
-
-#[allow(unused_imports)]
-use CpuSpecific::CpuJagrisc as CpuSpec;

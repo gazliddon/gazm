@@ -594,12 +594,6 @@ impl Assembler {
         })
     }
 
-    fn assemble_project(&mut self) -> GResult<()> {
-        self.tokenize_project()?;
-        let file = self.get_project_file()?;
-        self.assemble_tokens(&file)
-    }
-
     fn to_diagnostic(&self, err: FrontEndError) -> Diagnostic {
         match self.get_source_info(&err.position) {
             Ok(source_info) => to_user_error(err, source_info.source_file).into(),
@@ -641,9 +635,7 @@ impl Assembler {
         }
     }
 
-    fn assemble_tokens(&mut self, file: &Path) -> GResult<()> {
-        let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, file)?;
-
+    fn assemble_project(&mut self) -> GResult<()> {
         let standalone =
             std::env::var_os("GAZM_IR_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
         #[cfg(not(feature = "ir-verify"))]
@@ -653,7 +645,7 @@ impl Assembler {
                 .into());
         }
         #[cfg(feature = "ir-verify")]
-        let ir = {
+        let use_ir = {
             use crate::cpukind::CpuKind::*;
             let verify =
                 std::env::var_os("GAZM_VERIFY_IR").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -662,23 +654,30 @@ impl Assembler {
                     .to_string()
                     .into());
             }
-            let supported = matches!(self.opts.cpu, CpuZ80 | Cpu6809 | Cpu6800 | Cpu6502);
+            let supported = matches!(
+                self.opts.cpu,
+                CpuZ80 | Cpu6809 | Cpu6800 | Cpu6502 | Cpu68000 | CpuJagrisc
+            );
             if standalone && !supported {
                 return Err(format!("IR-only mode does not support {:?}", self.opts.cpu).into());
             }
-            if supported
+            supported
                 && (standalone
                     || verify
-                    || (cfg!(test) && matches!(self.opts.cpu, CpuZ80 | Cpu6502)))
-            {
-                Some(crate::messages::phase("ir_lower", || {
-                    super::ir::lower(self, &ast_tree)
-                })?)
-            } else {
-                None
-            }
+                    || (cfg!(test)
+                        && matches!(self.opts.cpu, CpuZ80 | Cpu6502 | Cpu68000 | CpuJagrisc)))
         };
-
+        self.tokenize_project()?;
+        let file = self.get_project_file()?;
+        let AstCtx { docs, ast_tree, .. } = AstCtx::from_file(self, &file)?;
+        #[cfg(feature = "ir-verify")]
+        let ir = if use_ir {
+            Some(crate::messages::phase("ir_lower", || {
+                super::ir::lower(self, &ast_tree)
+            })?)
+        } else {
+            None
+        };
         #[cfg(feature = "ir-verify")]
         let ir_layout = ir
             .as_ref()

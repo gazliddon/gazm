@@ -85,7 +85,7 @@ the current format).
 ```rust
 pub struct TargetInfo {
     pub target_name: String,        // e.g. "stargate", "sound"
-    pub cpu: CpuKind,               // serde enum: 6809 / 6800 / 6502 / 65c02 / Z80
+    pub cpu: CpuKind,               // serde enum: 6809 / 6800 / 6502 / 65c02 / Z80 / 68000 / Jagrisc
     pub mem_size: usize,            // e.g. 94208, 65536
     pub exec_addr: Option<usize>,   // entry point (already in SourceDatabase; lift it)
     pub bin_references: Vec<BinReference>,  // { file: PathBuf, addr: usize }

@@ -125,6 +125,8 @@ pub enum CpuKind {
     Cpu6502,
     Cpu65c02,
     CpuZ80,
+    Cpu68000,
+    CpuJagrisc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

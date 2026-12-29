@@ -1,7 +1,7 @@
 #![deny(unused_imports)]
 use crate::assembler::{Assembler, Sizer};
 use crate::cpu68000::{
-    frontend::{Ea68000, NodeKind68000, Operand68000},
+    frontend::{Ea68000, Instr68000, NodeKind68000, Operand68000},
     isa::table,
 };
 use crate::error::GResult;
@@ -43,120 +43,105 @@ pub fn size_node_internal(
     node_kind: NodeKind68000,
 ) -> GResult<()> {
     let current_scope_id = sizer.scopes.scope();
-    if let OpCode(row, mut ins) = node_kind {
-        let insn = table().row(row);
+    let OpCode(row, ins) = node_kind else {
+        return Err("expected 68000 instruction".to_string().into());
+    };
+    let node = sizer.get_node(id);
+    let form = select_form(row, &ins, sizer.get_pc(), |index| {
+        let expr = node.children().nth(index)?;
+        asm.try_eval_node(expr, current_scope_id).ok()
+    });
+    let size = if let Some((row, ins)) = form {
+        let size = instruction_size(row, &ins);
+        sizer.set_node_fixup(id, OpCode(row, ins));
+        size
+    } else {
+        instruction_size(row, &ins)
+    };
+    sizer.advance_pc(size);
+    Ok(())
+}
 
-        // Branches: the displacement is never an EA extension word.
-        // Bare branches (MadMac m_br): with a defined target, use the
-        // 8-bit form when `v != 0 && v+0x80 < 0x100` (v = target-(pc+2)),
-        // otherwise auto-extend to the 16-bit form; forward references
-        // stay 16-bit. An explicit `.s`/`.b` forces 8-bit (no extend).
-        match insn.form {
-            Form::Bcc8 => {
-                if ins.short {
-                    sizer.advance_pc(2);
-                    return Ok(());
-                }
-                let node = sizer.get_node(id);
-                if let Some(target) = asm.try_eval_first_arg(node, current_scope_id) {
-                    // MadMac computes v in 32-bit unsigned arithmetic, so
-                    // the range check is unsigned: -128..127 (minus zero).
-                    let v = target - (sizer.get_pc() as i64 + 2);
-                    if v != 0 && ((v + 0x80) as u64) < 0x100 {
-                        sizer.advance_pc(2);
-                        return Ok(());
-                    }
-                }
-                // out of range or forward: widen to the 16-bit form
-                if let Some(wrow) = table().branch_w_row(insn.mnemonic) {
-                    sizer.set_node_fixup(id, OpCode(wrow, ins));
-                }
-                sizer.advance_pc(4);
-                return Ok(());
+/// Resolve only operands known at this visit. Forward references keep
+/// the conservative width even if a later pass could shorten them.
+pub(crate) fn select_form(
+    row: usize,
+    ins: &Instr68000,
+    pc: usize,
+    mut value: impl FnMut(usize) -> Option<i64>,
+) -> Option<(usize, Instr68000)> {
+    let insn = table().row(row);
+    match insn.form {
+        Form::Bcc8 if !ins.short => {
+            if value(0).is_some_and(|target| {
+                let disp = target.wrapping_sub(pc as i64 + 2);
+                disp != 0 && i8::try_from(disp).is_ok()
+            }) {
+                return None;
             }
-            Form::Bcc16 | Form::Dbcc => {
-                sizer.advance_pc(4);
-                return Ok(());
-            }
-            // MadMac OPT_MOVEL_MOVEQ: `move.l #imm,Dn` with a defined
-            // immediate that fits signed 8 bits assembles as `moveq`
-            // (forward references stay `move.l`, exactly like rmac).
-            Form::Move if insn.size == Size::L => {
-                if let (
-                    Some(Operand68000::Ea(Ea68000::Imm)),
-                    Some(Operand68000::Ea(Ea68000::Dn(_))),
-                ) = (&ins.op1, &ins.op2)
-                {
-                    let node = sizer.get_node(id);
-                    if let Some(v) = asm.try_eval_first_arg(node, current_scope_id) {
-                        if ((v + 0x80) as u64) < 0x100 {
-                            if let Some(qrow) = table().lookup("moveq", None).and_then(|rows| {
-                                rows.iter()
-                                    .copied()
-                                    .find(|&i| table().row(i).form == Form::Moveq)
-                            }) {
-                                sizer.set_node_fixup(id, OpCode(qrow, ins));
-                                sizer.advance_pc(2);
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+            return Some((table().branch_w_row(insn.mnemonic)?, ins.clone()));
         }
-
-        let mut size = 2;
-        let mut fixup = false;
-        // forms whose immediate lives in the opcode word, not an
-        // extension word
-        let imm_in_word = matches!(
-            insn.form,
-            Form::Addq | Form::ShiftImm | Form::Moveq | Form::Trap
-        );
-
-        // Resolve bare-absolute widths (MadMac: long by default, short
-        // only for a defined absolute that fits signed 16 bits; forward
-        // references stay long) and count extension words.
-        let mut child = 0usize;
-        for op in [&mut ins.op1, &mut ins.op2] {
-            let mut has_expr = false;
-            if let Some(Operand68000::Ea(Ea68000::Abs)) = op {
-                let node = sizer.get_node(id);
-                let value = node
-                    .children()
-                    .nth(child)
-                    .and_then(|c| asm.try_eval_node(c, current_scope_id).ok());
-                let short = match value {
-                    Some(v) => (v + 0x8000) < 0x10000, // signed 16 bits
-                    None => false,                     // forward reference -> long
-                };
-                *op = Some(Operand68000::Ea(if short {
-                    Ea68000::AbsW
-                } else {
-                    Ea68000::AbsL
-                }));
-                fixup = true;
-            }
-            if let Some(Operand68000::Ea(ea)) = op {
-                if !(imm_in_word && matches!(ea, Ea68000::Imm)) {
-                    size += 2 * ea_ext_words(ea, insn.size);
-                }
-                has_expr = Operand68000::Ea(*ea).has_expr();
-            }
-            if matches!(op, Some(Operand68000::Movem(_))) {
-                size += 2; // the register mask word
-            }
-            if has_expr {
-                child += 1;
-            }
+        Form::Move
+            if insn.size == Size::L
+                && matches!(
+                    (&ins.op1, &ins.op2),
+                    (
+                        Some(Operand68000::Ea(Ea68000::Imm)),
+                        Some(Operand68000::Ea(Ea68000::Dn(_)))
+                    )
+                )
+                && value(0).is_some_and(|v| i8::try_from(v).is_ok()) =>
+        {
+            let quick = table()
+                .lookup("moveq", None)?
+                .iter()
+                .copied()
+                .find(|&i| table().row(i).form == Form::Moveq)?;
+            return Some((quick, ins.clone()));
         }
-
-        if fixup {
-            sizer.set_node_fixup(id, OpCode(row, ins));
-        }
-        sizer.advance_pc(size);
-        return Ok(());
+        _ => {}
     }
-    panic!("size_node_internal: unexpected node kind")
+    let mut selected = None;
+    let mut child = 0;
+    for (index, operand) in [&ins.op1, &ins.op2].into_iter().enumerate() {
+        let Some(operand) = operand else { continue };
+        if matches!(operand, Operand68000::Ea(Ea68000::Abs)) {
+            let short = value(child).is_some_and(|v| v < 0x8000);
+            let updated = selected.get_or_insert_with(|| ins.clone());
+            let dest = if index == 0 {
+                &mut updated.op1
+            } else {
+                &mut updated.op2
+            };
+            *dest = Some(Operand68000::Ea(if short {
+                Ea68000::AbsW
+            } else {
+                Ea68000::AbsL
+            }));
+        }
+        child += usize::from(operand.has_expr());
+    }
+    selected.map(|ins| (row, ins))
+}
+
+pub(crate) fn instruction_size(row: usize, ins: &Instr68000) -> usize {
+    let insn = table().row(row);
+    match insn.form {
+        Form::Bcc8 => return 2,
+        Form::Bcc16 | Form::Dbcc => return 4,
+        _ => {}
+    }
+    let mut size = 2;
+    let imm_in_word = matches!(
+        insn.form,
+        Form::Addq | Form::ShiftImm | Form::Moveq | Form::Trap
+    );
+    for operand in [&ins.op1, &ins.op2].into_iter().flatten() {
+        match operand {
+            Operand68000::Ea(Ea68000::Imm) if imm_in_word => {}
+            Operand68000::Ea(ea) => size += 2 * ea_ext_words(ea, insn.size),
+            Operand68000::Movem(_) => size += 2,
+        }
+    }
+    size
 }

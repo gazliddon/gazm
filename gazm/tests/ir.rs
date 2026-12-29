@@ -5,11 +5,12 @@ use std::{fs, process::Command};
 // Exercise both pipelines with a real driver and a separately specified image.
 // Check the timing phases too so a disabled verifier cannot silently pass.
 fn verify(cpu: &str, name: &str, body: &str, expected: &[u8]) {
+    let madmac = matches!(cpu, "Cpu68000" | "CpuJagrisc");
     let dir = std::env::temp_dir().join(format!("gazm-ir-{}-{name}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("gazm.toml"),
-        format!("[[targets]]\nname='main'\nproject-file='main.asm'\ncpu='{cpu}'\nmetadata='main.meta'\n"),
+        format!("[[targets]]\nname='main'\nproject-file='main.asm'\ncpu='{cpu}'\nmetadata='main.meta'\nmadmac-compat={madmac}\n"),
     )
     .unwrap();
     fs::write(
@@ -240,7 +241,9 @@ fn standalone_errors_do_not_fall_back_or_write_an_image() {
             "incbin \"data.bin\",3,2",
             "incbin range outside file",
         ),
-        ("Cpu68000", "nop", "IR-only mode does not support"),
+        ("Cpu68000", "bra.s $1800", "branch out of range"),
+        ("CpuJagrisc", "jr $1100", "PC relative overflow"),
+        ("Cpu65c02", "nop", "IR-only mode does not support"),
         ("Cpu6809", "assert 0, \"bad count\"", "bad count"),
         (
             "Cpu6809",
@@ -341,6 +344,58 @@ later: rts
 "#,
         &[
             0xb5, 0xff, 1, 2, 0xbd, 0, 1, 2, 3, 0xad, 0x20, 0, 0xad, 0x0f, 0x10, 0x60, 1, 2, 3, 4,
+        ],
+    );
+}
+
+#[test]
+fn m68k_selects_quick_moves_and_branch_widths() {
+    verify(
+        "Cpu68000",
+        "m68k",
+        r#"
+start: move.l #7,d0
+    bra start
+    bra next
+next: move.l #$12345678,d1
+    rts
+"#,
+        &[
+            0x70, 7, 0x60, 0xfc, 0x60, 0, 0, 2, 0x22, 0x3c, 0x12, 0x34, 0x56, 0x78, 0x4e, 0x75,
+        ],
+    );
+}
+
+#[test]
+fn madmac_inline_label_tracks_padding_and_phrase_alignment() {
+    verify(
+        "Cpu68000",
+        "madmac",
+        r#"
+    dc.b $aa
+aligned: dc.w aligned
+    .phrase
+    dcb.l 2,$12345678
+"#,
+        &[
+            0xaa, 0, 0x10, 2, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78,
+        ],
+    );
+}
+
+#[test]
+fn jrisc_movei_stores_low_word_first_and_jump_counts_words() {
+    verify(
+        "CpuJagrisc",
+        "jrisc",
+        r#"
+start: movei #$12345678,r3
+    moveq #5,r4
+    jr start
+    nop
+"#,
+        &[
+            0x98, 3, 0x56, 0x78, 0x12, 0x34, 0x8c, 0xa4, 0xd7, 0x60, 0xe4, 0,
         ],
     );
 }

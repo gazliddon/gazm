@@ -185,4 +185,5 @@ vector. Readers see the same two consecutive versioned envelopes.
 ## Experimental assembly IR
 
 See [Assembly IR](ASSEMBLY_IR.md) for the source-independent library, standalone and
-differential builds for Z80, NMOS 6502, 6809 and 6800, measurements and remaining migration work.
+differential builds for Z80, NMOS 6502, 6809, 6800, 68000 and JRISC,
+measurements and remaining migration work.

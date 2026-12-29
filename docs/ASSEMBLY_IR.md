@@ -34,7 +34,7 @@ repeat. The API is experimental.
    rejects zero and signed overflow.
 4. Call `layout(budget)` to assign addresses. A repeat owns its body once.
    A visit stores a reference and its address range. Memory for visits grows
-   with visited statements. The budget charges statements and iterations
+   with visited statements. The budget charges statements, fill elements and iterations
    as they run, including non-emitting work. Nesting is limited to 64 levels.
    A while loop also has a limit of 65,536 iterations.
 5. Call `Layout::emit` with a sink receiving the source handle, logical PC
@@ -94,7 +94,7 @@ cmp maincpu.bin rebuilt.bin
 
 With neither variable set the CLI uses the existing assembler. The two
 switches are mutually exclusive. The feature also enables differential
-checking in Z80 and 6502 unit tests.
+checking in Z80, 6502, 68000 and JRISC unit tests.
 
 - `GAZM_VERIFY_IR=1` lowers and lays out the IR before the existing sizer
   binds addresses. The existing compiler writes the files. The verifier
@@ -110,10 +110,12 @@ checking in Z80 and 6502 unit tests.
   uses source handles for diagnostics and mappings and shares Gazm's
   binary writer and output queue. The IR library itself has no AST dependency.
 
-The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809, [NMOS 6502](../gazm/src/cpu6502/ir.rs) and
-[6800](../gazm/src/cpu6800/ir.rs), including both Stargate targets.
+The [lowerer](../gazm/src/assembler/ir.rs) supports Z80, 6809,
+[NMOS 6502](../gazm/src/cpu6502/ir.rs), [6800](../gazm/src/cpu6800/ir.rs),
+68000 and Jaguar RISC.
 It handles integer operands, resolved equates, labels, sections, origins,
-byte and word data, strings, reservations, macros and indexed repeats.
+byte and word data, big-endian longs and quads, alignment, fills, strings,
+reservations, macros and indexed repeats.
 Layout selects one conditional arm, walks half-open ranges and retests
 while conditions at the current PC. Break and continue propagate through
 nested blocks to the nearest loop. Gazm gives each target a million units
@@ -237,12 +239,94 @@ Dropzone took 0.663 ms to lower, 0.126 ms to lay out and 0.272 ms to
 emit in a separate 24-run sample. A build with metadata enabled matched
 2,139 scoped symbols and 9,086 instruction boundaries.
 
+## Jaguar CPU support
+
+The [Jaguar adapter](../gazm/src/assembler/ir/jaguar.rs) passes resolved
+operands to the same word encoders as the existing compiler. The IR
+resolves the operands and the PC independently for each visit. 68000
+selection handles branch widening, absolute width and the MOVEQ shortcut.
+The JRISC encoder stores the MOVEI immediate low word first. Branches
+use word displacements from the following instruction. MadMac padding
+precedes a data label on the same line. A label on its own line retains
+the original address.
+
+The paths share CPU rules, so differential comparison alone cannot catch
+an error in a shared encoder. The driver tests specify expected bytes and
+the [T2K validator](../scripts/check-t2k.py) checks an independent cartridge.
+With the feature-enabled executable built above, run from the workspace root
+
+```sh
+GAZM_IR_ONLY=1 python3 scripts/check-t2k.py "$source" "$sdk_inc" "$rom" --gazm "$gazm_bin"
+GAZM_VERIFY_IR=1 python3 scripts/check-t2k.py "$source" "$sdk_inc" "$rom" --gazm "$gazm_bin"
+```
+
+Both modes verified 117,210 cartridge bytes from three 68000 and nine
+JRISC targets. The January 1994 archive lacks DIGITS.S and OBJ2D.DAT,
+leaving 5,808 bytes outside this check. With metadata enabled separately,
+all 6,964 scoped symbols and 22,714 instruction boundaries matched between
+the default and standalone paths across those targets.
+
+### Release comparison with Jaguar support
+
+Median milliseconds for 60 shuffled fresh builds per mode after five
+warmups, default Rayon settings, disk cache off. Output files were removed
+before timing and checked afterwards. The prepared T2K benchmark listed
+the nine GPU targets before the loader, video and main targets. Each
+build reproduced all 14 output files. The previous default at 7388bc1
+measured 9.209 ms for T2K in the same run.
+
+| Project | Default | IR only | Both paths |
+| --- | ---: | ---: | ---: |
+| T2K | 9.148 | 10.314 | 11.954 |
+| Stargate | 9.051 | 9.328 | 10.634 |
+| Dropzone | 6.065 | 6.150 | 6.893 |
+| Pac-Man single | 4.484 | 4.543 | 4.882 |
+| Pac-Man modular | 4.237 | 4.245 | 4.571 |
+
+A separate 24-run sample for the T2K main target gave 1.194 ms to lower,
+0.511 ms for layout and 0.587 ms for emission. The default sizer and
+compiler took 0.681 and 0.744 ms.
+
+### Storage and lowering
+
+The statement vector reserves two slots per three semantic nodes, rounded
+up. The measured ratio ranged from about 35% to 65%. T2K main produced
+25,874 statements from 57,817 nodes. A one-third estimate still needed
+a reallocation. Layout reserves one visit per top-level statement up to
+the work budget. Loop counts never determine initial capacity.
+
+Single-value data directives store a value inline. Simple operands bypass
+the postfix scratch buffer. Batch builds omit source-only markers when
+source maps are disabled. The binary writer copies complete blocks when
+safe and retains byte checks for reference files and watches. Together
+these changes reduced main-target lowering from 1.456 to 1.247 ms and
+emission from 0.824 to 0.605 ms in a separate paired run. Increasing the
+reservation alone accounted for about 0.08 ms of that lowering improvement.
+Jaguar instructions remain boxed to keep the common statement small.
+Inlining the whole instruction made little difference to elapsed time.
+
+### Per-file IR cache feasibility
+
+The existing [disk cache](../gazm/src/frontend/disk_cache.rs) stores
+immutable parsed trees for 6800, 6809, 6502 and Z80. It bypasses the
+Jaguar targets. No lowered IR is persisted. A file hash and parse options
+alone cannot identify a reusable instance of today's lowered program.
+It already contains project-specific symbol IDs, macro slots, source
+handles, resolved equates and binary include contents.
+
+A reusable object would store local labels, unresolved symbol references,
+expressions, relative source positions and include requests. Rebind those
+to each inclusion context, then run layout and emission. Version the
+record against the ISA tables and dialect. Defer binary reads or track
+those dependencies as well. Measure decode and rebinding against fresh
+lowering before adding another cache format. Test edits to caller equates,
+macro definitions and binary inputs with the including file unchanged.
+
 ## Next milestones
 
-- Expand CPU coverage to 68000 and JRISC and validate against T2K.
-- Preserve include and macro call chains for diagnostics. Exercise
-  additional directives and failure paths before changing defaults.
-- Profile lowering, including binary input and expression allocation.
+- Profile remaining lowering costs before committing to an IR cache.
+- Preserve include and macro call chains for diagnostics and broaden
+  directive and failure coverage before changing defaults.
 
 ### Later work on speed diagnostics
 
